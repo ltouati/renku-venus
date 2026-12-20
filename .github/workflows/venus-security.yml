@@ -29,13 +29,25 @@ concurrency:
 env:
   LINUX_VERSION: '7.3.10'
   HPKG_ARCH: 'x86_64'
-  HPKG_VENDOR: 'intel'
+  HPKG_VENDORS: 'intel,amd,nvidia,virtio'
 
 jobs:
   build-guest:
-    name: Build Linux guest kernel, kmod & initramfs
+    name: Build Linux guest kernel, kmod & initramfs (${{ matrix.vendor }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - vendor: intel
+            config: guest/linux_microvm_intel.config
+          - vendor: amd
+            config: guest/linux_microvm_amd.config
+          - vendor: nvidia
+            config: guest/linux_microvm_nvidia.config
+          - vendor: virtio
+            config: guest/linux_microvm_virtio.config
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,20 +58,25 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            gcc make bc bison flex cpio gzip zstd xz-utils \
+            gcc make bc bison flex cpio gzip zstd xz-utils kmod pkg-config \
             libssl-dev libelf-dev curl \
-            libvulkan1 mesa-vulkan-drivers libvirglrenderer1
+            libdrm2 libvulkan1 mesa-vulkan-drivers libvirglrenderer1 \
+            libavcodec-dev libavutil-dev libswscale-dev libva-dev \
+            intel-media-va-driver i965-va-driver mesa-va-drivers
           sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
 
-      - name: Restore cached guest kernel & renku_venus.ko
+      - name: Restore cached guest kernel & renku_venus.ko (${{ matrix.vendor }})
         id: cache-guest-kernel
         uses: actions/cache@v4
         with:
           path: /tmp/venus-guest-kernel-out
-          key: venus-guest-kernel-${{ env.LINUX_VERSION }}-${{ hashFiles('guest/linux_microvm_intel.config', 'guest/kmod/renku_venus.c', 'guest/kmod/Makefile') }}
+          key: venus-guest-kernel-v2-${{ matrix.vendor }}-${{ env.LINUX_VERSION }}-${{ hashFiles(matrix.config, 'guest/kmod/renku_venus.c', 'guest/kmod/Makefile') }}
 
-      - name: Build minimal Linux bzImage & renku_venus.ko
+      - name: Build minimal Linux bzImage & renku_venus.ko (${{ matrix.vendor }})
         if: steps.cache-guest-kernel.outputs.cache-hit != 'true'
+        env:
+          VENDOR: ${{ matrix.vendor }}
+          KERNEL_CONFIG: ${{ matrix.config }}
         run: |
           set -euo pipefail
           MAJOR="${LINUX_VERSION%%.*}"
@@ -73,28 +90,107 @@ jobs:
 
           make -C "$SRC_DIR" allnoconfig
           "$SRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$SRC_DIR" \
-            "$SRC_DIR/.config" "$GITHUB_WORKSPACE/guest/linux_microvm_intel.config"
+            "$SRC_DIR/.config" "$GITHUB_WORKSPACE/${KERNEL_CONFIG}"
           make -C "$SRC_DIR" olddefconfig
+
+          # Assert critical hardening and vendor DRM symbols survived olddefconfig
+          grep -qx 'CONFIG_SECCOMP_FILTER=y' "$SRC_DIR/.config"
+          grep -qx 'CONFIG_STRICT_KERNEL_RWX=y' "$SRC_DIR/.config"
+          grep -qx 'CONFIG_MODULES=y' "$SRC_DIR/.config"
+          case "${VENDOR}" in
+            intel)
+              grep -qx 'CONFIG_DRM_I915=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_DRM_XE=m' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_DRM_XE_DISPLAY=y' "$SRC_DIR/.config"
+              ;;
+            amd)
+              grep -qx 'CONFIG_DRM_AMDGPU=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_DRM_AMD_DC=y' "$SRC_DIR/.config"
+              ;;
+            nvidia)
+              grep -qx 'CONFIG_DRM_NOUVEAU=y' "$SRC_DIR/.config"
+              ;;
+            virtio)
+              grep -qx 'CONFIG_DRM_VIRTIO_GPU=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_DRM_VIRTIO_GPU_KMS=y' "$SRC_DIR/.config"
+              ;;
+          esac
+
           make -C "$SRC_DIR" -j"$(nproc)" bzImage modules
           make -C "$GITHUB_WORKSPACE/guest/kmod" KDIR="$SRC_DIR" all
 
           cp "$SRC_DIR/arch/x86/boot/bzImage" "$OUT_DIR/bzImage"
           cp "$GITHUB_WORKSPACE/guest/kmod/renku_venus.ko" "$OUT_DIR/renku_venus.ko"
+          if [ -f "$SRC_DIR/drivers/gpu/drm/xe/xe.ko" ]; then
+            mkdir -p "$OUT_DIR/extra_kmods"
+            : > "$OUT_DIR/extra_kmods/order.txt"
+            declare -A MOD_INDEX=()
+            while IFS= read -r rel_ko; do
+              [ -n "$rel_ko" ] || continue
+              rel_ko="${rel_ko%.o}.ko"
+              [ -f "$SRC_DIR/$rel_ko" ] || continue
+              key="$(basename "$rel_ko" .ko)"
+              MOD_INDEX["${key//-/_}"]="$SRC_DIR/$rel_ko"
+            done < "$SRC_DIR/modules.order"
+            declare -A SEEN_MODS=()
+            resolve_kmod_deps() {
+              local mod_path="$1"
+              local mod_base mod_key deps dep dep_key dep_path
+              local -a dep_arr=()
+              mod_base="$(basename "$mod_path")"
+              mod_key="${mod_base%.ko}"
+              mod_key="${mod_key//-/_}"
+              [ -n "${SEEN_MODS[$mod_key]:-}" ] && return 0
+              SEEN_MODS["$mod_key"]=1
+              deps="$(modinfo -F depends "$mod_path" 2>/dev/null || true)"
+              if [ -n "$deps" ]; then
+                IFS=',' read -ra dep_arr <<< "$deps"
+                for dep in "${dep_arr[@]}"; do
+                  [ -n "$dep" ] || continue
+                  dep_key="${dep//-/_}"
+                  dep_path="${MOD_INDEX[$dep_key]:-}"
+                  if [ -z "$dep_path" ]; then
+                    echo "Error: missing dependency module '${dep}' for ${mod_base}" >&2
+                    exit 1
+                  fi
+                  resolve_kmod_deps "$dep_path"
+                done
+              fi
+              cp "$mod_path" "$OUT_DIR/extra_kmods/$mod_base"
+              echo "$mod_base" >> "$OUT_DIR/extra_kmods/order.txt"
+            }
+            resolve_kmod_deps "$SRC_DIR/drivers/gpu/drm/xe/xe.ko"
+            cat "$OUT_DIR/extra_kmods/order.txt"
+          elif [ "${VENDOR}" = "intel" ]; then
+            echo "Error: expected drivers/gpu/drm/xe/xe.ko for intel kernel build" >&2
+            exit 1
+          fi
 
-      - name: Build hardened guest initramfs
+      - name: Build hardened guest initramfs (${{ matrix.vendor }})
+        env:
+          VENDOR: ${{ matrix.vendor }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/venus-guest-image
           cp /tmp/venus-guest-kernel-out/bzImage /tmp/venus-guest-image/bzImage
+          KMOD_ARGS=(--kmod /tmp/venus-guest-kernel-out/renku_venus.ko)
+          if [ -f /tmp/venus-guest-kernel-out/extra_kmods/order.txt ]; then
+            while IFS= read -r kmod_name; do
+              [ -n "$kmod_name" ] || continue
+              KMOD_ARGS+=(--kmod "/tmp/venus-guest-kernel-out/extra_kmods/${kmod_name}")
+            done < /tmp/venus-guest-kernel-out/extra_kmods/order.txt
+          fi
           ./guest/build-guest-initramfs.sh \
-            --kmod /tmp/venus-guest-kernel-out/renku_venus.ko \
+            --vendor "${VENDOR}" \
+            --vaapi \
+            "${KMOD_ARGS[@]}" \
             /tmp/venus-guest-image/initramfs.cpio.gz
           ls -lh /tmp/venus-guest-image/
 
-      - name: Upload guest image artifact
+      - name: Upload guest image artifact (${{ matrix.vendor }})
         uses: actions/upload-artifact@v4
         with:
-          name: venus-guest-image
+          name: venus-guest-image-${{ matrix.vendor }}
           path: |
             /tmp/venus-guest-image/bzImage
             /tmp/venus-guest-image/initramfs.cpio.gz
@@ -110,35 +206,51 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download guest image artifact
+      - name: Download guest image artifacts (intel, amd, nvidia, virtio)
         uses: actions/download-artifact@v4
         with:
-          name: venus-guest-image
-          path: /tmp/venus-guest-image
+          pattern: venus-guest-image-*
+          path: /tmp/venus-guest-images
 
       - name: Install runtime graphics, QEMU, and compiler dependencies
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            gcc make python3 cpio gzip \
+            gcc make python3 cpio gzip pkg-config \
             libvulkan1 mesa-vulkan-drivers libvirglrenderer1 \
+            libavcodec-dev libavutil-dev libswscale-dev libva-dev \
             qemu-system-x86 ovmf
           sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
 
       - name: Build guest & transport libraries
-        run: make all
+        run: |
+          make all
+          make -C guest libvenus_vaapi.so
 
-      - name: Run Reverse Venus security CI harness (Mode C + QEMU Mode B2)
+      - name: Run Reverse Venus security CI harness (Mode C + QEMU Mode B2 for intel, amd, nvidia, virtio)
         env:
           CI_MODE: ${{ inputs.mode || 'strict' }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/venus-sec-ci-work
+          mkdir -p \
+            /tmp/venus-sec-ci-work/intel \
+            /tmp/venus-sec-ci-work/amd \
+            /tmp/venus-sec-ci-work/nvidia \
+            /tmp/venus-sec-ci-work/virtio
           ./scripts/venus-security-ci.sh \
             --mode "${CI_MODE}" \
-            --guest-image-dir /tmp/venus-guest-image \
-            --work-dir /tmp/venus-sec-ci-work
+            --guest-image-dir /tmp/venus-guest-images/venus-guest-image-intel \
+            --work-dir /tmp/venus-sec-ci-work/intel
+
+          for vendor in amd nvidia virtio; do
+            echo "=== Running QEMU Mode B2 verification for ${vendor} guest image ==="
+            ./scripts/venus-security-ci.sh \
+              --mode "${CI_MODE}" \
+              --skip-mode-c \
+              --guest-image-dir "/tmp/venus-guest-images/venus-guest-image-${vendor}" \
+              --work-dir "/tmp/venus-sec-ci-work/${vendor}"
+          done
 
       - name: Upload security CI logs
         if: always()
@@ -146,10 +258,10 @@ jobs:
         with:
           name: venus-security-logs-${{ github.run_id }}
           path: |
-            /tmp/venus-sec-ci-work/sec_results.log
-            /tmp/venus-sec-ci-work/mode_c/*.run.log
-            /tmp/venus-sec-ci-work/mode_b2/serial_b2.log
-            /tmp/venus-sec-ci-work/mode_b2/serial_b2_sec24.log
+            /tmp/venus-sec-ci-work/*/sec_results.log
+            /tmp/venus-sec-ci-work/intel/mode_c/*.run.log
+            /tmp/venus-sec-ci-work/*/mode_b2/serial_b2.log
+            /tmp/venus-sec-ci-work/*/mode_b2/serial_b2_sec24.log
           if-no-files-found: ignore
           retention-days: 7
 
@@ -203,11 +315,11 @@ jobs:
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
           echo "Version: ${NEXT_VERSION} (previous tag: ${PREV_TAG:-<none>}, should_release=${SHOULD_RELEASE})"
 
-      - name: Download guest image artifact
+      - name: Download guest image artifacts (intel, amd, nvidia, virtio)
         uses: actions/download-artifact@v4
         with:
-          name: venus-guest-image
-          path: /tmp/venus-guest-image
+          pattern: venus-guest-image-*
+          path: /tmp/venus-guest-images
 
       - name: Install Haiku host package tool build dependencies
         run: |
@@ -249,7 +361,7 @@ jobs:
           install -m 0755 "$PKG_BIN" /tmp/haiku-host-tools/package
           cp -a objects/linux/lib/*.so* /tmp/haiku-host-tools/lib/ 2>/dev/null || true
 
-      - name: Build Haiku .hpkg packages
+      - name: Build Haiku .hpkg packages (intel, amd, nvidia, virtio + meta)
         env:
           PKG_VER: ${{ steps.version.outputs.version }}-1
           LD_LIBRARY_PATH: /tmp/haiku-host-tools/lib
@@ -263,20 +375,30 @@ jobs:
           OUT_DIR="/tmp/venus-hpkg-out"
           mkdir -p "$OUT_DIR"
 
-          ./guest/build_guest_hpkg.sh \
-            --vendor "${HPKG_VENDOR}" \
-            --version "${PKG_VER}" \
-            --arch "${HPKG_ARCH}" \
-            --kernel /tmp/venus-guest-image/bzImage \
-            --initrd /tmp/venus-guest-image/initramfs.cpio.gz \
-            --kernel-desc "Linux ${LINUX_VERSION} guest kernel" \
-            --driver-desc "Hardened guest_init + venus_guestd + renku_venus.ko + Mesa Lavapipe" \
-            --package-bin /tmp/haiku-host-tools/package \
-            --outdir "$OUT_DIR"
+          build_vendor_pkg() {
+            local vendor="$1"
+            local driver_desc="$2"
+            local img_dir="/tmp/venus-guest-images/venus-guest-image-${vendor}"
+            ./guest/build_guest_hpkg.sh \
+              --vendor "${vendor}" \
+              --version "${PKG_VER}" \
+              --arch "${HPKG_ARCH}" \
+              --kernel "${img_dir}/bzImage" \
+              --initrd "${img_dir}/initramfs.cpio.gz" \
+              --kernel-desc "Linux ${LINUX_VERSION} ${vendor} guest kernel" \
+              --driver-desc "${driver_desc}" \
+              --package-bin /tmp/haiku-host-tools/package \
+              --outdir "$OUT_DIR"
+          }
+
+          build_vendor_pkg intel  "Hardened guest_init + venus_guestd + renku_venus.ko + i915/xe.ko + Mesa ANV/Lavapipe"
+          build_vendor_pkg amd    "Hardened guest_init + venus_guestd + renku_venus.ko + amdgpu + Mesa RADV/Lavapipe"
+          build_vendor_pkg nvidia "Hardened guest_init + venus_guestd + renku_venus.ko + nouveau + Mesa NVK/Lavapipe"
+          build_vendor_pkg virtio "Hardened guest_init + venus_guestd + renku_venus.ko + virtio-gpu + Mesa VirtIO/Lavapipe"
 
           ./guest/build_guest_hpkg.sh \
             --meta \
-            --vendors "${HPKG_VENDOR}" \
+            --vendors "${HPKG_VENDORS}" \
             --version "${PKG_VER}" \
             --arch "${HPKG_ARCH}" \
             --package-bin /tmp/haiku-host-tools/package \

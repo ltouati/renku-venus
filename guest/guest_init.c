@@ -34,26 +34,99 @@
 #define GUEST_INIT_GPU_MODE "auto"
 #endif
 
-static void
+static bool
 write_sysctl(const char *path, const char *val)
 {
 	int fd = open(path, O_WRONLY | O_CLOEXEC);
 	if (fd < 0)
-		return;
-	ssize_t wr = write(fd, val, strlen(val));
-	(void)wr;
+		return false;
+	size_t len = strlen(val);
+	ssize_t wr = write(fd, val, len);
 	close(fd);
+	return wr == (ssize_t)len;
 }
 
 static bool
 load_module_file(const char *path)
 {
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return false;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return false;
+	}
 	long rc = syscall(SYS_finit_module, fd, "", 0);
+	int saved_errno = errno;
 	close(fd);
-	return rc == 0 || errno == EEXIST;
+	if (rc != 0 && saved_errno != EEXIST) {
+		fprintf(stderr, "renku-venus-init: finit_module(%s) failed (errno=%d)\n",
+			path, saved_errno);
+		return false;
+	}
+	return true;
+}
+
+static bool
+is_safe_kmod_name(const char *name)
+{
+	size_t len = strlen(name);
+	if (len < 4 || len >= 128)
+		return false;
+	if (strcmp(name + len - 3, ".ko") != 0)
+		return false;
+	if (name[0] == '.' || strstr(name, "..") != NULL)
+		return false;
+	for (size_t i = 0; i < len; i++) {
+		char c = name[i];
+		bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+		if (!ok)
+			return false;
+	}
+	return true;
+}
+
+static void
+load_initramfs_modules(void)
+{
+	bool loaded_renku = false;
+	int fd = open("/lib/modules/load.order", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd >= 0) {
+		struct stat st;
+		FILE *fp = NULL;
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+			fp = fdopen(fd, "r");
+		if (fp != NULL) {
+			char line[160];
+			while (fgets(line, sizeof(line), fp) != NULL) {
+				size_t len = strlen(line);
+				if (len > 0 && line[len - 1] != '\n' && !feof(fp)) {
+					int ch;
+					while ((ch = fgetc(fp)) != EOF && ch != '\n')
+						;
+					continue;
+				}
+				while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+					line[--len] = '\0';
+				if (!is_safe_kmod_name(line))
+					continue;
+				char path[192];
+				int n = snprintf(path, sizeof(path), "/lib/modules/%s", line);
+				if (n > 0 && (size_t)n < sizeof(path)) {
+					(void)load_module_file(path);
+					if (strcmp(line, "renku_venus.ko") == 0)
+						loaded_renku = true;
+				}
+			}
+			fclose(fp);
+		} else {
+			close(fd);
+		}
+	}
+	if (!loaded_renku)
+		(void)load_module_file("/lib/modules/renku_venus.ko");
 }
 
 static void
@@ -125,9 +198,15 @@ probe_pci_presence(bool *has_gpu, bool *has_hda)
 		if (de->d_name[0] == '.')
 			continue;
 		char path[384];
-		uint32_t cls = 0;
+		uint32_t cls = 0, vid = 0, did = 0;
 		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/class", de->d_name);
 		if (!read_hex_u32(path, &cls))
+			continue;
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", de->d_name);
+		(void)read_hex_u32(path, &vid);
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/device", de->d_name);
+		(void)read_hex_u32(path, &did);
+		if (vid == 0x1B36U && did == 0x5645U)
 			continue;
 		if (((cls >> 16) & 0xFFU) == 0x03U)
 			*has_gpu = true;
@@ -254,18 +333,22 @@ main(int argc, char **argv)
 	(void)mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NOEXEC | MS_NODEV,
 		"mode=1777,size=64M");
 
-	/* Load Renku Venus WB SHM PCI driver if shipped in initramfs */
-	(void)load_module_file("/lib/modules/renku_venus.ko");
+	/* Load Renku Venus WB SHM PCI driver and any bundled GPU modules (e.g. xe.ko) */
+	load_initramfs_modules();
 
 	/* Lock kernel module loading permanently before dropping privileges */
-	write_sysctl("/proc/sys/kernel/modules_disabled", "1\n");
-	write_sysctl("/proc/sys/kernel/kptr_restrict", "2\n");
-	write_sysctl("/proc/sys/kernel/dmesg_restrict", "1\n");
-	write_sysctl("/proc/sys/kernel/yama/ptrace_scope", "2\n");
+	if (access("/proc/sys/kernel/modules_disabled", F_OK) == 0 &&
+	    !write_sysctl("/proc/sys/kernel/modules_disabled", "1\n")) {
+		fprintf(stderr, "renku-venus-init: failed to lock modules_disabled\n");
+		return 1;
+	}
+	(void)write_sysctl("/proc/sys/kernel/kptr_restrict", "2\n");
+	(void)write_sysctl("/proc/sys/kernel/dmesg_restrict", "1\n");
+	(void)write_sysctl("/proc/sys/kernel/yama/ptrace_scope", "2\n");
 
-	/* Wait briefly for async GPU (i915) / HDA (snd_hda_intel azx_probe_work)
-	 * device node creation before chowning and dropping privileges. Zero delay
-	 * on VMs without passthrough GPU/HDA devices. */
+	/* Wait briefly for async GPU (i915/xe/amdgpu/nouveau/virtio-gpu) / HDA
+	 * (snd_hda_intel azx_probe_work) device node creation before chowning
+	 * and dropping privileges. Zero delay on VMs without passthrough GPU/HDA. */
 	bool has_gpu = false, has_hda = false;
 	probe_pci_presence(&has_gpu, &has_hda);
 	if (has_gpu) {
@@ -286,8 +369,8 @@ main(int argc, char **argv)
 	delegate_backlight_sysfs(GUESTD_UID, GUESTD_GID);
 
 	/* Drop all root privileges and capabilities before execing venus_guestd */
-	(void)setgroups(0, NULL);
-	if (setresgid(GUESTD_GID, GUESTD_GID, GUESTD_GID) != 0 ||
+	if (setgroups(0, NULL) != 0 ||
+	    setresgid(GUESTD_GID, GUESTD_GID, GUESTD_GID) != 0 ||
 	    setresuid(GUESTD_UID, GUESTD_UID, GUESTD_UID) != 0) {
 		fprintf(stderr, "renku-venus-init: failed to drop privileges (errno=%d)\n", errno);
 		return 1;

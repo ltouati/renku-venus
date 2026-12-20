@@ -14,7 +14,7 @@ VERSION="1.0.0-2"
 ARCH="x86_64"
 LAYOUT="modular"
 META_MODE=0
-META_VENDORS="intel,amd,nvidia"
+META_VENDORS="intel,amd,nvidia,virtio"
 KERNEL=""
 INITRD=""
 OUT_DIR="."
@@ -26,14 +26,14 @@ usage() {
 	cat <<EOF
 Usage:
   $0 --kernel <bzImage> --initrd <initramfs.cpio.gz> [options]
-  $0 --meta [--vendors intel,amd,nvidia] --version <ver> [options]
+  $0 --meta [--vendors intel,amd,nvidia,virtio] --version <ver> [options]
 
 Options:
-  --vendor <name>        GPU vendor profile (intel|amd|nvidia, default: intel)
+  --vendor <name>        GPU vendor profile (intel|amd|nvidia|virtio, default: intel)
   --layout <mode>        Install layout: modular (/data/venus/<vendor>, default)
                          or legacy (/data/venus, conflicts across vendors)
   --meta                 Build renku_venus_guest meta-package requiring vendors
-  --vendors <csv>        Comma-separated vendor list for --meta (default: intel,amd,nvidia)
+  --vendors <csv>        Comma-separated vendor list for --meta (default: intel,amd,nvidia,virtio)
   --version <ver>        Package version (default: 1.0.0-2)
   --arch <arch>          Package architecture (default: x86_64)
   --outdir <dir>         Output directory (default: .)
@@ -180,8 +180,9 @@ Drivers: ${DRIVER_DESC} (sha256=${I_SHA})
 
 Licensing Notice:
 This external firmware package contains a Linux guest kernel (GNU GPL v2),
-initramfs userland utilities (GNU GPL v2 / MIT), Mesa Vulkan/DRM drivers (MIT),
-and RenkuOS venus_guestd / renku_venus.ko guest components (MIT / GPL v2).
+initramfs userland libraries (GNU GPL v2 / GNU LGPL v2.1 / MIT), Mesa Vulkan/DRM
+and VA-API drivers (MIT), FFmpeg VA-API libraries (GNU LGPL v2.1), and RenkuOS
+venus_guestd / renku_venus.ko guest components (MIT / GPL v2).
 It is shipped independently from the MIT-licensed RenkuOS kernel and NVMM
 hypervisor and loaded exclusively into an isolated NVMM guest VM.
 EOF
@@ -203,6 +204,7 @@ copyrights {
 }
 licenses {
 	"GNU GPL v2"
+	"GNU LGPL v2.1"
 	"MIT"
 }
 
