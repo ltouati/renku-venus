@@ -29,6 +29,7 @@ concurrency:
 env:
   LINUX_VERSION: '7.3.10'
   FFMPEG_VERSION: '7.1.1'
+  VIRGLRENDERER_VERSION: '1.2.0'
   HPKG_ARCH: 'x86_64'
   HPKG_VENDORS: 'intel,amd,nvidia,virtio'
 
@@ -59,11 +60,50 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            gcc make nasm bc bison flex cpio gzip zstd xz-utils kmod pkg-config \
+            gcc make nasm meson ninja-build python3-yaml \
+            bc bison flex cpio gzip zstd xz-utils kmod pkg-config \
             libssl-dev libelf-dev curl \
-            libdrm2 libvulkan1 mesa-vulkan-drivers libvirglrenderer1 \
+            libdrm2 libdrm-dev libepoxy-dev libgbm-dev libvulkan1 libvulkan-dev \
+            mesa-vulkan-drivers \
             libva-dev intel-media-va-driver i965-va-driver mesa-va-drivers
           sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
+
+      - name: Restore cached Venus-enabled virglrenderer
+        id: cache-virglrenderer
+        uses: actions/cache@v4
+        with:
+          path: /tmp/venus-virglrenderer-slim
+          key: venus-virglrenderer-v1-${{ env.VIRGLRENDERER_VERSION }}-u2404-${{ runner.os }}
+
+      - name: Build Venus-enabled virglrenderer & virgl_render_server
+        if: steps.cache-virglrenderer.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/${VIRGLRENDERER_VERSION}/virglrenderer-${VIRGLRENDERER_VERSION}.tar.gz" \
+            -o "/tmp/virglrenderer-${VIRGLRENDERER_VERSION}.tar.gz"
+          tar -xzf "/tmp/virglrenderer-${VIRGLRENDERER_VERSION}.tar.gz" -C /tmp
+          cd "/tmp/virglrenderer-${VIRGLRENDERER_VERSION}"
+          meson setup build \
+            --prefix=/usr \
+            --libdir=lib/x86_64-linux-gnu \
+            --libexecdir=libexec \
+            --buildtype=release \
+            -Dc_args="-march=x86-64 -mno-avx -mno-avx2" \
+            -Dvenus=true \
+            -Dtests=false
+          ninja -C build
+          rm -rf /tmp/venus-virglrenderer-slim
+          DESTDIR=/tmp/venus-virglrenderer-slim ninja -C build install
+          test -x /tmp/venus-virglrenderer-slim/usr/libexec/virgl_render_server
+          ls -lh /tmp/venus-virglrenderer-slim/usr/libexec/virgl_render_server \
+            /tmp/venus-virglrenderer-slim/usr/lib/x86_64-linux-gnu/libvirglrenderer.so*
+
+      - name: Install cached Venus-enabled virglrenderer into /usr
+        run: |
+          set -euo pipefail
+          sudo cp -a /tmp/venus-virglrenderer-slim/usr/. /usr/
+          sudo ldconfig
+          test -x /usr/libexec/virgl_render_server
 
       - name: Restore cached slim VA-API-only FFmpeg
         id: cache-slim-ffmpeg

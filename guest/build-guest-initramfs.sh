@@ -146,6 +146,10 @@ copy_icd_glob() {
 }
 
 if [ "$HW_DRIVERS" = "1" ]; then
+	if [ ! -x "$STAGE/usr/libexec/virgl_render_server" ]; then
+		echo "Error: /usr/libexec/virgl_render_server not found; install Venus-enabled virglrenderer (>= 1.1)" >&2
+		exit 1
+	fi
 	VENDOR_SEL="${HW_VENDOR:-all}"
 	echo "Bundling hardware Mesa Vulkan ICDs (vendor=${VENDOR_SEL})..."
 	case "$VENDOR_SEL" in

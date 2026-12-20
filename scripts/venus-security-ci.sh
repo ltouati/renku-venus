@@ -655,6 +655,9 @@ EOF
 	elif grep -qE 'finit_module\([^)]*\) failed' "$log_sec24"; then
 		grep -nE 'finit_module\([^)]*\) failed' "$log_sec24" | head -n 20 >&2
 		fail_hard "Mode B2 TCG SEC-24 guest module load failed"
+	elif ! grep -q 'virglrenderer Venus active' "$log_sec24"; then
+		tail -n 30 "$log_sec24" >&2
+		fail_hard "Mode B2 TCG SEC-24 guest did not activate virglrenderer Venus (VENUS_FEAT_VIRGL_VENUS)"
 	else
 		record_sec_lines "$log_sec24"
 	fi
