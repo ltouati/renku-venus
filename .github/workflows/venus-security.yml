@@ -222,14 +222,14 @@ jobs:
         id: cache-haiku-pkg-tool
         uses: actions/cache@v4
         with:
-          path: /tmp/haiku-host-tools/package
-          key: haiku-host-package-tool-renku-reverse-venus-v1-${{ runner.os }}
+          path: /tmp/haiku-host-tools
+          key: haiku-host-package-tool-renku-reverse-venus-v2-${{ runner.os }}
 
       - name: Build Haiku host 'package' tool
         if: steps.cache-haiku-pkg-tool.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          mkdir -p /tmp/haiku-src /tmp/haiku-host-tools
+          mkdir -p /tmp/haiku-src /tmp/haiku-host-tools/lib
           git clone --depth=1 https://github.com/haiku/buildtools.git /tmp/haiku-src/buildtools
           git clone --depth=1 --branch renku-reverse-venus https://github.com/ltouati/Source.git /tmp/haiku-src/haiku
 
@@ -245,10 +245,12 @@ jobs:
           PKG_BIN="$(find objects/linux -type f -path '*/tools/package/package' | head -n 1)"
           test -x "$PKG_BIN"
           install -m 0755 "$PKG_BIN" /tmp/haiku-host-tools/package
+          cp -a objects/linux/lib/*.so* /tmp/haiku-host-tools/lib/ 2>/dev/null || true
 
       - name: Build Haiku .hpkg packages
         env:
-          PKG_VER: ${{ steps.version.outputs.version }}
+          PKG_VER: ${{ steps.version.outputs.version }}-1
+          LD_LIBRARY_PATH: /tmp/haiku-host-tools/lib
         run: |
           set -euo pipefail
           OUT_DIR="/tmp/venus-hpkg-out"
