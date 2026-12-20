@@ -1019,6 +1019,7 @@ struct virgl_funcs {
 struct guest_blob_entry {
 	bool in_use;
 	bool use_virgl;
+	bool exact_res_id;
 	uint32_t owner_ch;
 	uint32_t resource_id;
 	uint32_t ctx_id;
@@ -2815,6 +2816,15 @@ guestd_virgl_id(uint32_t ch, uint32_t local_id)
 }
 
 
+static uint32_t
+guestd_blob_virgl_id(const struct guest_blob_entry *b)
+{
+	return b->exact_res_id
+		? (b->resource_id & 0x00FFFFFFU)
+		: guestd_virgl_id(b->owner_ch, b->resource_id);
+}
+
+
 static void
 send_generic_reply(struct guestd_state *g, const struct venus_msg_header *req,
 	int32_t status)
@@ -3263,7 +3273,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 		b->export_fd = -1;
 	}
 	if (b->use_virgl && g->virgl.active) {
-		uint32_t vres = guestd_virgl_id(b->owner_ch, b->resource_id);
+		uint32_t vres = guestd_blob_virgl_id(b);
 		if (b->virgl_map != NULL && g->virgl.resource_unmap != NULL) {
 			(void)g->virgl.resource_unmap(vres);
 			b->virgl_map = NULL;
@@ -3908,16 +3918,33 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			     cmd.blob_mem != VENUS_BLOB_MEM_HOST3D_GUEST) ||
 			    (cmd.blob_flags & ~(VENUS_BLOB_FLAG_MAPPABLE |
 			        VENUS_BLOB_FLAG_SHAREABLE |
-			        VENUS_BLOB_FLAG_CROSS_DEVICE)) != 0) {
+			        VENUS_BLOB_FLAG_CROSS_DEVICE |
+			        VENUS_BLOB_FLAG_EXACT_RES_ID)) != 0) {
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
 				break;
 			}
+			bool exact_res_id = (cmd.blob_flags & VENUS_BLOB_FLAG_EXACT_RES_ID) != 0;
+			uint32_t virgl_blob_flags = cmd.blob_flags & ~VENUS_BLOB_FLAG_EXACT_RES_ID;
 			bool detached = (cmd.blob_mem == VENUS_BLOB_MEM_HOST3D &&
 				cmd.shm_offset == 0);
 			if (cmd.resource_id == 0 || cmd.resource_id >= 0x01000000U ||
 			    find_blob(g, cmd.resource_id) != NULL) {
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
 				break;
+			}
+			if (exact_res_id) {
+				bool vres_conflict = false;
+				for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
+					if (g->blobs[i].in_use &&
+					    guestd_blob_virgl_id(&g->blobs[i]) == cmd.resource_id) {
+						vres_conflict = true;
+						break;
+					}
+				}
+				if (vres_conflict) {
+					send_generic_reply(g, req, VENUS_ERR_INVALID);
+					break;
+				}
 			}
 			uint64_t max_detached = (g->active_ch > 0)
 				? GUESTD_MAX_DETACHED_BLOB_BYTES : (1ULL << 30);
@@ -3959,10 +3986,11 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				bool want_virgl = (ctx != NULL && ctx->use_virgl && g->virgl.active);
 				memset(slot, 0, sizeof(*slot));
 				slot->owner_ch = g->active_ch;
+				slot->exact_res_id = exact_res_id;
 				slot->resource_id = cmd.resource_id;
 				slot->ctx_id = req->ctx_id;
 				slot->blob_mem = cmd.blob_mem;
-				slot->blob_flags = cmd.blob_flags;
+				slot->blob_flags = virgl_blob_flags;
 				slot->shm_offset = cmd.shm_offset;
 				slot->size = cmd.size;
 				if (!detached) {
@@ -3972,7 +4000,9 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				slot->export_fd = -1;
 
 				if (want_virgl) {
-					uint32_t vres = guestd_virgl_id(g->active_ch, cmd.resource_id);
+					uint32_t vres = exact_res_id
+						? cmd.resource_id
+						: guestd_virgl_id(g->active_ch, cmd.resource_id);
 					uint32_t vctx = guestd_virgl_id(g->active_ch, req->ctx_id);
 					int rc = -1;
 					bool imported_shm = false;
@@ -4027,7 +4057,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 						args.res_handle = vres;
 						args.ctx_id = vctx;
 						args.blob_mem = cmd.blob_mem;
-						args.blob_flags = cmd.blob_flags;
+						args.blob_flags = virgl_blob_flags;
 						args.blob_id = cmd.blob_id;
 						args.size = cmd.size;
 						if (cmd.blob_mem != VENUS_BLOB_MEM_HOST3D) {
@@ -4231,7 +4261,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			rsp.mapped_size = b->size;
 			if (b->use_virgl && g->virgl.active &&
 			    g->virgl.resource_get_map_info != NULL) {
-				uint32_t vres = guestd_virgl_id(g->active_ch, b->resource_id);
+				uint32_t vres = guestd_blob_virgl_id(b);
 				uint32_t mi = 0;
 				if (g->virgl.resource_get_map_info(vres, &mi) == 0)
 					rsp.map_info = mi & 0x0FU;
@@ -4298,7 +4328,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				close(b->export_fd);
 				b->export_fd = -1;
 			}
-			uint32_t vres = guestd_virgl_id(g->active_ch, b->resource_id);
+			uint32_t vres = guestd_blob_virgl_id(b);
 			uint32_t fd_type = 0;
 			int efd = -1;
 			int erc = g->virgl.resource_export_blob(vres, &fd_type, &efd);

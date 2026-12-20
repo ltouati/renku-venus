@@ -1051,6 +1051,16 @@ venus_client_blob_create(struct venus_client *c, uint32_t ctx_id,
 	uint32_t blob_mem, uint32_t blob_flags, uint64_t blob_id, uint64_t size,
 	struct venus_blob *out_blob)
 {
+	return venus_client_blob_create_with_id(c, ctx_id, 0, blob_mem,
+		blob_flags, blob_id, size, out_blob);
+}
+
+
+int
+venus_client_blob_create_with_id(struct venus_client *c, uint32_t ctx_id,
+	uint32_t requested_res_id, uint32_t blob_mem, uint32_t blob_flags,
+	uint64_t blob_id, uint64_t size, struct venus_blob *out_blob)
+{
 	struct venus_msg_header hdr;
 	struct venus_cmd_blob_create cmd;
 	uint64_t shm_offset = 0;
@@ -1059,6 +1069,8 @@ venus_client_blob_create(struct venus_client *c, uint32_t ctx_id,
 	int rc;
 
 	if (c == NULL || out_blob == NULL || size == 0)
+		return VENUS_ERR_INVALID;
+	if (requested_res_id >= 0x01000000U)
 		return VENUS_ERR_INVALID;
 
 	aligned_size = venus_align_page(size);
@@ -1088,7 +1100,9 @@ venus_client_blob_create(struct venus_client *c, uint32_t ctx_id,
 	if (want_host_shadow && !prefer_direct_bar4 && aligned_size <= (1ULL << 30)) {
 		void *host_buf = calloc(1, (size_t)aligned_size);
 		if (host_buf != NULL) {
-			res_id = venus_alloc_resource_id(c);
+			res_id = (requested_res_id != 0)
+				? requested_res_id
+				: venus_alloc_resource_id(c);
 
 			memset(&hdr, 0, sizeof(hdr));
 			hdr.opcode = VENUS_CMD_BLOB_CREATE;
@@ -1134,7 +1148,9 @@ venus_client_blob_create(struct venus_client *c, uint32_t ctx_id,
 		return rc;
 	}
 
-	res_id = venus_alloc_resource_id(c);
+	res_id = (requested_res_id != 0)
+		? requested_res_id
+		: venus_alloc_resource_id(c);
 	memset((uint8_t *)c->shm_base + shm_offset, 0, (size_t)aligned_size);
 
 	memset(&hdr, 0, sizeof(hdr));

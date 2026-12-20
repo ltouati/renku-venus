@@ -267,6 +267,8 @@ enum venus_opcode {
 #define VENUS_BLOB_FLAG_MAPPABLE	(1U << 0)
 #define VENUS_BLOB_FLAG_SHAREABLE	(1U << 1)
 #define VENUS_BLOB_FLAG_CROSS_DEVICE	(1U << 2)
+/* Use cmd.resource_id unshifted as virgl res_handle (nested VMM VirtIO-GPU) */
+#define VENUS_BLOB_FLAG_EXACT_RES_ID	(1U << 3)
 /* Host-private flag: back HOST3D blob in host RAM + BAR4 bounce sync */
 #define VENUS_BLOB_FLAG_HOST_SHADOW	(1U << 16)
 

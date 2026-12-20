@@ -70,6 +70,11 @@ int venus_client_blob_create(struct venus_client *client, uint32_t ctx_id,
 	uint32_t blob_mem, uint32_t blob_flags, uint64_t blob_id, uint64_t size,
 	struct venus_blob *out_blob);
 
+int venus_client_blob_create_with_id(struct venus_client *client,
+	uint32_t ctx_id, uint32_t resource_id, uint32_t blob_mem,
+	uint32_t blob_flags, uint64_t blob_id, uint64_t size,
+	struct venus_blob *out_blob);
+
 int venus_client_blob_destroy(struct venus_client *client, uint32_t ctx_id,
 	struct venus_blob *blob);
 
