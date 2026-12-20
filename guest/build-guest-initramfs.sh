@@ -294,4 +294,4 @@ trap 'rm -rf "$STAGE" "$TMP_CPIO"' EXIT
 (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9) > "$TMP_CPIO"
 chmod 0644 "$TMP_CPIO"
 mv -f "$TMP_CPIO" "$OUT_CPIO"
-echo "Built $OUT_CPIO"
+echo "Built $OUT_CPIO (uncompressed stage: $(du -sh "$STAGE" | awk '{print $1}'), compressed: $(du -h "$OUT_CPIO" | awk '{print $1}'))"

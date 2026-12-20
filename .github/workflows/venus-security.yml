@@ -28,6 +28,7 @@ concurrency:
 
 env:
   LINUX_VERSION: '7.3.10'
+  FFMPEG_VERSION: '7.1.1'
   HPKG_ARCH: 'x86_64'
   HPKG_VENDORS: 'intel,amd,nvidia,virtio'
 
@@ -58,12 +59,50 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            gcc make bc bison flex cpio gzip zstd xz-utils kmod pkg-config \
+            gcc make nasm bc bison flex cpio gzip zstd xz-utils kmod pkg-config \
             libssl-dev libelf-dev curl \
             libdrm2 libvulkan1 mesa-vulkan-drivers libvirglrenderer1 \
-            libavcodec-dev libavutil-dev libswscale-dev libva-dev \
-            intel-media-va-driver i965-va-driver mesa-va-drivers
+            libva-dev intel-media-va-driver i965-va-driver mesa-va-drivers
           sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
+
+      - name: Restore cached slim VA-API-only FFmpeg
+        id: cache-slim-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: /tmp/venus-ffmpeg-slim
+          key: venus-ffmpeg-slim-v1-${{ env.FFMPEG_VERSION }}-${{ runner.os }}
+
+      - name: Build slim VA-API-only FFmpeg (libavcodec/libavutil/libswscale)
+        if: steps.cache-slim-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+            -o "/tmp/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          tar -xf "/tmp/ffmpeg-${FFMPEG_VERSION}.tar.xz" -C /tmp
+          cd "/tmp/ffmpeg-${FFMPEG_VERSION}"
+          ./configure \
+            --prefix=/usr \
+            --libdir=/usr/lib/x86_64-linux-gnu \
+            --enable-shared --disable-static \
+            --disable-programs --disable-doc --disable-debug \
+            --disable-everything --disable-network --disable-autodetect \
+            --disable-avformat --disable-avdevice --disable-avfilter \
+            --disable-swresample --disable-postproc \
+            --enable-vaapi --enable-swscale \
+            --enable-decoder=h264,hevc,vp9,av1,mpeg2video,vc1 \
+            --enable-hwaccel=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi,mpeg2_vaapi,vc1_vaapi \
+            --enable-encoder=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi
+          make -j"$(nproc)"
+          rm -rf /tmp/venus-ffmpeg-slim
+          make DESTDIR=/tmp/venus-ffmpeg-slim install
+          ls -lh /tmp/venus-ffmpeg-slim/usr/lib/x86_64-linux-gnu/lib*.so*
+
+      - name: Install cached slim VA-API-only FFmpeg into /usr
+        run: |
+          set -euo pipefail
+          sudo cp -a /tmp/venus-ffmpeg-slim/usr/. /usr/
+          sudo ldconfig
+          pkg-config --modversion libavcodec libavutil libswscale libva libva-drm
 
       - name: Restore cached guest kernel & renku_venus.ko (${{ matrix.vendor }})
         id: cache-guest-kernel
