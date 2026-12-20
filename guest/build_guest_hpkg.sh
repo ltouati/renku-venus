@@ -19,7 +19,7 @@ KERNEL=""
 INITRD=""
 OUT_DIR="."
 PACKAGE_BIN=""
-KERNEL_DESC="Linux 7.0 guest kernel"
+KERNEL_DESC="Linux 7.3.10 guest kernel"
 DRIVER_DESC="Mesa Vulkan/DRM/KMS drivers"
 
 usage() {

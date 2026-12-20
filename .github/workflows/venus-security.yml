@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LINUX_VERSION: '6.12.13'
+  LINUX_VERSION: '7.3.10'
   HPKG_ARCH: 'x86_64'
   HPKG_VENDOR: 'intel'
 

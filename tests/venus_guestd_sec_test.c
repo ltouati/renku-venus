@@ -5,7 +5,7 @@
  *
  * Linux Guest Daemon (venus_guestd) Defensive Security Validation Suite.
  * Executes live against real venus_guestd in both:
- *   - Mode B1/B2: Linux 7.3.9 microVM guest (KVM / TCG) with real
+ *   - Mode B1/B2: Linux 7.3.10 microVM guest (KVM / TCG) with real
  *     /bin/venus_guestd + libvenus_vaapi.so + virglrenderer Venus + --pci
  *   - Mode C: Host Linux ASan+UBSan / TSan + Mesa Lavapipe software Vulkan
  *
