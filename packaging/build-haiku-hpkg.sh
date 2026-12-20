@@ -258,8 +258,8 @@ provides {
 }
 requires {
 	haiku >= r1~beta6
-	lib:libnvmm
-	lib:libavutil >= 58
+
+	ffmpeg6
 }
 PKG_EOF
 
