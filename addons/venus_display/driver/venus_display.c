@@ -14,6 +14,7 @@
 #include <driver_settings.h>
 #include <graphic_driver.h>
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -66,6 +67,11 @@ venus_display_open(const char* name, uint32 flags, void** _cookie)
 	if (err != B_OK)
 		return err;
 
+	if (sDevice.open_count >= INT32_MAX) {
+		unlock_device();
+		return B_BUSY;
+	}
+
 	if (sDevice.open_count == 0) {
 		size_t size = (sizeof(struct venus_display_shared_info)
 			+ B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
@@ -82,7 +88,6 @@ venus_display_open(const char* name, uint32 flags, void** _cookie)
 		}
 		memset(sDevice.shared_info, 0,
 			sizeof(struct venus_display_shared_info));
-		sDevice.shared_info->frame_buffer_area = -1;
 		sDevice.shared_info->dpms_mode = B_DPMS_ON;
 		sDevice.shared_info->brightness = 1.0f;
 	}
@@ -135,6 +140,8 @@ venus_display_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 	switch (op) {
 		case B_GET_ACCELERANT_SIGNATURE:
 		{
+			if (length != 0 && length < sizeof(VENUS_DISPLAY_ACCELERANT_NAME))
+				return B_BUFFER_OVERFLOW;
 			size_t maxLen = (length > 0 && length < B_FILE_NAME_LENGTH)
 				? length : B_FILE_NAME_LENGTH;
 			if (user_strlcpy((char*)buffer, VENUS_DISPLAY_ACCELERANT_NAME,
@@ -159,6 +166,8 @@ venus_display_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 
 		case VENUS_DISPLAY_GET_DEVICE_NAME:
 		{
+			if (length != 0 && length < sizeof(VENUS_DISPLAY_DEVICE_PATH))
+				return B_BUFFER_OVERFLOW;
 			size_t maxLen = (length > 0 && length < B_PATH_NAME_LENGTH)
 				? length : B_PATH_NAME_LENGTH;
 			if (user_strlcpy((char*)buffer, VENUS_DISPLAY_DEVICE_PATH,
@@ -219,10 +228,23 @@ init_hardware(void)
 	void* settings = load_driver_settings(B_SAFEMODE_DRIVER_SETTINGS);
 	if (settings != NULL) {
 		bool disabled = get_driver_boolean_parameter(settings,
+				"safe_mode", false, false)
+			|| get_driver_boolean_parameter(settings,
 				"fail_safe_video_mode", false, false)
 			|| get_driver_boolean_parameter(settings,
 				"disable_gpu_microvm", false, false);
 		unload_driver_settings(settings);
+		if (disabled)
+			return B_ERROR;
+	}
+
+	void* venusSettings = load_driver_settings("venus");
+	if (venusSettings != NULL) {
+		bool disabled = get_driver_parameter(venusSettings,
+				"disable_gpu_microvm", NULL, "true") != NULL
+			&& get_driver_boolean_parameter(venusSettings,
+				"disable_gpu_microvm", true, true);
+		unload_driver_settings(venusSettings);
 		if (disabled)
 			return B_ERROR;
 	}

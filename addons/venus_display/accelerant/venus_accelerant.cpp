@@ -6,6 +6,14 @@
  * display/cursor/DPMS/brightness hooks plus the RenkuOS accelerant extensions
  * (damage reporting, present feedback, colour management, suspend/resume, and
  * atomic composition layers).
+ *
+ * Locking hierarchy:
+ *   ipc_lock -> state_lock  (NEVER acquire ipc_lock while holding state_lock)
+ *   - ipc_lock serializes blocking venus_client_* RPCs and blob lifecycle.
+ *   - state_lock is microsecond-only and protects damage, present feedback,
+ *     overlay table, mode/DPMS/brightness metadata, and cursor coordinates so
+ *     app_server hot paths (FLUSH_REGION, GET_PRESENT_FEEDBACK) never stall
+ *     on VSync IPC.
  */
 
 #include "venus_accelerant.h"
@@ -34,20 +42,31 @@ struct venus_accelerant_state {
 	area_id								shared_area;
 	struct venus_display_shared_info*	shared_info;
 
-	pthread_mutex_t						lock;
+	pthread_mutex_t						ipc_lock;
+	pthread_mutex_t						state_lock;
+
+	/* Protected by ipc_lock (allocated/destroyed on primary only) */
 	struct venus_client*				client;
 	uint32_t							ctx_id;
+	struct venus_blob					desktop_blob;
+	struct venus_blob					cursor_blob;
+
+	/* Protected by state_lock */
 	uint32_t							output_index;
 	struct venus_rsp_kms_get_config		kms_config;
 	uint64_t							last_hotplug_seq;
 
-	struct venus_blob					desktop_blob;
+	void*								desktop_host_ptr;
+	uint32_t							desktop_resource_id;
+	uint64_t							desktop_shm_offset;
 	uint32_t							width;
 	uint32_t							height;
 	uint32_t							stride;
 	uint32_t							refresh_mhz;
+	display_mode						current_mode;
+	char								driver_name[32];
+	char								output_name[32];
 
-	struct venus_blob					cursor_blob;
 	bool								cursor_visible;
 	int32_t								cursor_x;
 	int32_t								cursor_y;
@@ -72,32 +91,53 @@ struct venus_accelerant_state {
 	int32								quit_flag;
 };
 
+static pthread_mutex_t sInitLock = PTHREAD_MUTEX_INITIALIZER;
 static struct venus_accelerant_state* sState = NULL;
+
+
+static void
+sanitize_kms_config(struct venus_rsp_kms_get_config* cfg)
+{
+	if (cfg->output_count > VENUS_KMS_MAX_OUTPUTS)
+		cfg->output_count = VENUS_KMS_MAX_OUTPUTS;
+	cfg->driver_name[sizeof(cfg->driver_name) - 1] = '\0';
+	for (uint32_t i = 0; i < cfg->output_count; i++) {
+		if (cfg->outputs[i].mode_count > VENUS_KMS_MAX_MODES)
+			cfg->outputs[i].mode_count = VENUS_KMS_MAX_MODES;
+		cfg->outputs[i].name[sizeof(cfg->outputs[i].name) - 1] = '\0';
+	}
+}
 
 
 static void
 kms_mode_to_display_mode(const struct venus_kms_mode& m, display_mode& out)
 {
 	memset(&out, 0, sizeof(out));
+	uint32_t w = venus_mode_dims_valid(m.width, m.height) ? m.width : 1280U;
+	uint32_t h = venus_mode_dims_valid(m.width, m.height) ? m.height : 800U;
+
 	out.space = B_RGB32;
-	out.virtual_width = (uint16)m.width;
-	out.virtual_height = (uint16)m.height;
-	out.timing.h_display = (uint16)m.width;
-	out.timing.v_display = (uint16)m.height;
-	out.timing.h_sync_start = m.h_sync_start ? m.h_sync_start
-		: (uint16)(m.width + 48);
-	out.timing.h_sync_end = m.h_sync_end ? m.h_sync_end
-		: (uint16)(m.width + 80);
-	out.timing.h_total = m.h_total ? m.h_total : (uint16)(m.width + 160);
-	out.timing.v_sync_start = m.v_sync_start ? m.v_sync_start
-		: (uint16)(m.height + 3);
-	out.timing.v_sync_end = m.v_sync_end ? m.v_sync_end
-		: (uint16)(m.height + 9);
-	out.timing.v_total = m.v_total ? m.v_total : (uint16)(m.height + 32);
+	out.virtual_width = (uint16)w;
+	out.virtual_height = (uint16)h;
+	out.timing.h_display = (uint16)w;
+	out.timing.v_display = (uint16)h;
+	out.timing.h_sync_start = (m.h_sync_start >= w) ? m.h_sync_start
+		: (uint16)(w + 48U);
+	out.timing.h_sync_end = (m.h_sync_end >= out.timing.h_sync_start)
+		? m.h_sync_end : (uint16)(w + 80U);
+	out.timing.h_total = (m.h_total >= out.timing.h_sync_end)
+		? m.h_total : (uint16)(w + 160U);
+	out.timing.v_sync_start = (m.v_sync_start >= h) ? m.v_sync_start
+		: (uint16)(h + 3U);
+	out.timing.v_sync_end = (m.v_sync_end >= out.timing.v_sync_start)
+		? m.v_sync_end : (uint16)(h + 9U);
+	out.timing.v_total = (m.v_total >= out.timing.v_sync_end)
+		? m.v_total : (uint16)(h + 32U);
 	if (m.pixel_clock_khz > 0) {
 		out.timing.pixel_clock = m.pixel_clock_khz;
 	} else {
-		uint64_t hz = m.refresh_mhz ? m.refresh_mhz : 60000ULL;
+		uint64_t hz = (m.refresh_mhz >= 1000U && m.refresh_mhz <= 1000000U)
+			? m.refresh_mhz : 60000ULL;
 		out.timing.pixel_clock = (uint32)(((uint64_t)out.timing.h_total
 			* (uint64_t)out.timing.v_total * hz) / 1000000ULL);
 	}
@@ -117,66 +157,92 @@ current_output_locked(const struct venus_accelerant_state* st)
 }
 
 
-static bool
-ensure_desktop_blob_locked(struct venus_accelerant_state* st, uint32_t width,
-	uint32_t height)
+/* Publish read-only snapshot to shared_info for cloned teams (primary only). */
+static void
+publish_shared_snapshot_locked(struct venus_accelerant_state* st)
 {
+	if (st->is_clone || st->shared_info == NULL)
+		return;
+	st->shared_info->bytes_per_row = st->stride;
+	st->shared_info->current_mode = st->current_mode;
+	st->shared_info->dpms_mode = st->dpms_mode;
+	st->shared_info->brightness = st->brightness;
+	strlcpy(st->shared_info->driver_name, st->driver_name,
+		sizeof(st->shared_info->driver_name));
+	strlcpy(st->shared_info->output_name, st->output_name,
+		sizeof(st->shared_info->output_name));
+}
+
+
+/* Caller MUST hold ipc_lock and NOT hold state_lock. */
+static bool
+ensure_desktop_blob_ipc_locked(struct venus_accelerant_state* st,
+	uint32_t width, uint32_t height)
+{
+	if (!venus_mode_dims_valid(width, height))
+		return false;
 	uint64_t stride = (uint64_t)width * 4ULL;
 	uint64_t needed = stride * (uint64_t)height;
 	if (needed == 0 || needed > (64ULL << 20))
 		return false;
 
-	if (st->desktop_blob.resource_id != 0 && st->desktop_blob.size >= needed) {
-		st->width = width;
-		st->height = height;
-		st->stride = (uint32_t)stride;
-		if (st->shared_info != NULL) {
-			st->shared_info->frame_buffer = st->desktop_blob.host_ptr;
-			st->shared_info->bytes_per_row = st->stride;
-		}
+	if (st->desktop_blob.resource_id != 0 && st->desktop_blob.size >= needed)
 		return true;
-	}
 
-	if (st->desktop_blob.resource_id != 0) {
-		(void)venus_client_blob_destroy(st->client, st->ctx_id,
-			&st->desktop_blob);
-		memset(&st->desktop_blob, 0, sizeof(st->desktop_blob));
-	}
-
+	struct venus_blob nextBlob;
+	memset(&nextBlob, 0, sizeof(nextBlob));
 	if (venus_client_blob_create(st->client, st->ctx_id, VENUS_BLOB_MEM_GUEST,
-			VENUS_BLOB_FLAG_MAPPABLE, 0, needed, &st->desktop_blob) != 0) {
+			VENUS_BLOB_FLAG_MAPPABLE, 0, needed, &nextBlob) != 0
+		|| nextBlob.host_ptr == NULL) {
+		if (nextBlob.resource_id != 0)
+			(void)venus_client_blob_destroy(st->client, st->ctx_id, &nextBlob);
 		return false;
 	}
 
-	memset(st->desktop_blob.host_ptr, 0, (size_t)needed);
-	st->width = width;
-	st->height = height;
-	st->stride = (uint32_t)stride;
-	if (st->shared_info != NULL) {
-		st->shared_info->frame_buffer = st->desktop_blob.host_ptr;
-		st->shared_info->bytes_per_row = st->stride;
-	}
+	memset(nextBlob.host_ptr, 0, (size_t)needed);
+
+	struct venus_blob oldBlob = st->desktop_blob;
+	st->desktop_blob = nextBlob;
+
+	pthread_mutex_lock(&st->state_lock);
+	st->desktop_host_ptr = nextBlob.host_ptr;
+	st->desktop_resource_id = nextBlob.resource_id;
+	st->desktop_shm_offset = nextBlob.shm_offset;
+	pthread_mutex_unlock(&st->state_lock);
+
+	if (oldBlob.resource_id != 0)
+		(void)venus_client_blob_destroy(st->client, st->ctx_id, &oldBlob);
 	return true;
 }
 
 
+/* Acquires ipc_lock (and briefly state_lock); never holds state_lock across IPC. */
 static void
-present_once_locked(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
+present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 	uint32_t dw, uint32_t dh)
 {
-	if (st->client == NULL || st->suspended
-		|| st->desktop_blob.resource_id == 0 || st->width == 0
-		|| st->height == 0) {
+	pthread_mutex_lock(&st->ipc_lock);
+	if (st->client == NULL) {
+		pthread_mutex_unlock(&st->ipc_lock);
 		return;
 	}
 
 	struct venus_cmd_kms_present_frame cmd;
 	memset(&cmd, 0, sizeof(cmd));
+	uint32_t refresh_mhz = 60000;
+
+	pthread_mutex_lock(&st->state_lock);
+	if (st->suspended || st->desktop_resource_id == 0
+		|| st->width == 0 || st->height == 0) {
+		pthread_mutex_unlock(&st->state_lock);
+		pthread_mutex_unlock(&st->ipc_lock);
+		return;
+	}
 	cmd.output_id = st->output_index;
 	cmd.flags = VENUS_KMS_PRESENT_VSYNC;
-	cmd.desktop_resource_id = st->desktop_blob.resource_id;
+	cmd.desktop_resource_id = st->desktop_resource_id;
 	cmd.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
-	cmd.desktop_shm_offset = st->desktop_blob.shm_offset;
+	cmd.desktop_shm_offset = st->desktop_shm_offset;
 	cmd.desktop_width = st->width;
 	cmd.desktop_height = st->height;
 	cmd.desktop_stride = st->stride;
@@ -186,22 +252,31 @@ present_once_locked(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 	cmd.dirty_h = dh;
 	cmd.overlay_count = st->overlay_count;
 	cmd.frame_seq = ++st->frame_seq;
+	refresh_mhz = st->refresh_mhz;
 	if (st->overlay_count > 0) {
 		memcpy(cmd.overlays, st->overlays,
 			st->overlay_count * sizeof(struct venus_kms_overlay_rect));
 	}
+	pthread_mutex_unlock(&st->state_lock);
 
 	struct venus_rsp_kms_present_frame rsp;
 	memset(&rsp, 0, sizeof(rsp));
-	if (venus_client_kms_present_frame(st->client, &cmd, &rsp) == 0) {
+	int rc = venus_client_kms_present_frame(st->client, &cmd, &rsp);
+
+	sem_id retraceSem = -1;
+	if (rc == 0) {
+		pthread_mutex_lock(&st->state_lock);
 		venus_present_record(&st->present, rsp.frame_seq ? rsp.frame_seq
-			: cmd.frame_seq, rsp.vblank_time_ns, system_time(),
-			st->refresh_mhz);
-		if (st->retrace_sem >= 0) {
-			int32 count = 0;
-			if (get_sem_count(st->retrace_sem, &count) == B_OK && count <= 0)
-				release_sem(st->retrace_sem);
-		}
+			: cmd.frame_seq, rsp.vblank_time_ns, system_time(), refresh_mhz);
+		retraceSem = st->retrace_sem;
+		pthread_mutex_unlock(&st->state_lock);
+	}
+	pthread_mutex_unlock(&st->ipc_lock);
+
+	if (retraceSem >= 0) {
+		int32 count = 0;
+		if (get_sem_count(retraceSem, &count) == B_OK && count <= 0)
+			release_sem(retraceSem);
 	}
 }
 
@@ -210,28 +285,33 @@ static int32
 present_thread_entry(void* arg)
 {
 	struct venus_accelerant_state* st = (struct venus_accelerant_state*)arg;
+	sem_id presentSem = st->present_sem;
 
 	while (atomic_get(&st->quit_flag) == 0) {
 		bigtime_t timeout;
-		bool complete;
-		pthread_mutex_lock(&st->lock);
-		complete = st->damage.reporting_complete;
+		pthread_mutex_lock(&st->state_lock);
+		bool complete = st->damage.reporting_complete;
 		timeout = complete
 			? 100000LL
 			: venus_mode_refresh_interval_us(st->refresh_mhz);
-		pthread_mutex_unlock(&st->lock);
+		pthread_mutex_unlock(&st->state_lock);
 
-		acquire_sem_etc(st->present_sem, 1, B_RELATIVE_TIMEOUT, timeout);
-		if (atomic_get(&st->quit_flag) != 0)
+		status_t semErr = acquire_sem_etc(presentSem, 1, B_RELATIVE_TIMEOUT,
+			timeout);
+		if (atomic_get(&st->quit_flag) != 0 || semErr == B_BAD_SEM_ID)
 			break;
 
-		pthread_mutex_lock(&st->lock);
 		uint32_t dx = 0, dy = 0, dw = 0, dh = 0;
+		bool shouldPresent = false;
+		pthread_mutex_lock(&st->state_lock);
 		if (!st->suspended && venus_damage_consume(&st->damage,
 				&dx, &dy, &dw, &dh)) {
-			present_once_locked(st, dx, dy, dw, dh);
+			shouldPresent = true;
 		}
-		pthread_mutex_unlock(&st->lock);
+		pthread_mutex_unlock(&st->state_lock);
+
+		if (shouldPresent)
+			present_once(st, dx, dy, dw, dh);
 	}
 
 	return B_OK;
@@ -239,7 +319,7 @@ present_thread_entry(void* arg)
 
 
 static status_t
-init_shared_area(struct venus_accelerant_state* st, int fd)
+init_shared_area(struct venus_accelerant_state* st, int fd, bool readOnly)
 {
 	area_id sharedArea = -1;
 	if (ioctl(fd, VENUS_DISPLAY_GET_PRIVATE_DATA, &sharedArea,
@@ -247,9 +327,9 @@ init_shared_area(struct venus_accelerant_state* st, int fd)
 		return B_ERROR;
 	}
 
+	uint32 protection = readOnly ? B_READ_AREA : (B_READ_AREA | B_WRITE_AREA);
 	st->shared_area = clone_area("venus_display shared clone",
-		(void**)&st->shared_info, B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA,
-		sharedArea);
+		(void**)&st->shared_info, B_ANY_ADDRESS, protection, sharedArea);
 	if (st->shared_area < 0) {
 		st->shared_info = NULL;
 		return st->shared_area;
@@ -258,205 +338,37 @@ init_shared_area(struct venus_accelerant_state* st, int fd)
 }
 
 
-/* ========================================================================== */
-/* General accelerant hooks                                                   */
-/* ========================================================================== */
-
-status_t
-venus_init_accelerant(int fd)
+static void
+destroy_state(struct venus_accelerant_state* st)
 {
-	if (venus_disabled_by_safe_mode())
-		return B_NOT_ALLOWED;
-
-	struct venus_accelerant_state* st
-		= (struct venus_accelerant_state*)calloc(1, sizeof(*st));
-	if (st == NULL)
-		return B_NO_MEMORY;
-
-	st->device = fd;
-	st->is_clone = false;
-	st->shared_area = -1;
-	st->retrace_sem = -1;
-	st->present_sem = -1;
-	st->present_thread = -1;
-	st->dpms_mode = B_DPMS_ON;
-	st->brightness = 1.0f;
-	st->refresh_mhz = 60000;
-	pthread_mutex_init(&st->lock, NULL);
-	venus_damage_init(&st->damage);
-
-	status_t status = init_shared_area(st, fd);
-	if (status != B_OK) {
-		pthread_mutex_destroy(&st->lock);
-		free(st);
-		return status;
-	}
-
-	const char* sock = getenv("RENKU_VENUS_SOCKET");
-	if (sock == NULL || sock[0] == '\0')
-		sock = VENUS_CTRL_DEFAULT_SOCKET;
-
-	/* Fast fail if microVM is neither ready nor currently booting. */
-	struct stat sb;
-	bool booting = (stat("/var/run/venus/renku-venus.booting", &sb) == 0);
-	int maxAttempts = booting ? 80 : 2;
-	int rc = -1;
-	for (int i = 0; i < maxAttempts; i++) {
-		rc = venus_client_connect_ex(sock, "venus_display.accelerant",
-			VENUS_CHAN_CLASS_KMS_REALTIME, &st->client);
-		if (rc == 0)
-			break;
-		if (i + 1 < maxAttempts)
-			snooze(100000);
-	}
-	if (rc != 0 || st->client == NULL) {
-		delete_area(st->shared_area);
-		pthread_mutex_destroy(&st->lock);
-		free(st);
-		return B_ERROR;
-	}
-
-	if (venus_client_ctx_create(st->client, VENUS_CAPSET_ID_VENUS,
-			"venus_display.accelerant", &st->ctx_id) != 0
-		|| venus_client_kms_get_config(st->client, &st->kms_config) != 0
-		|| st->kms_config.output_count == 0) {
-		if (st->ctx_id != 0)
-			(void)venus_client_ctx_destroy(st->client, st->ctx_id);
-		venus_client_disconnect(st->client);
-		delete_area(st->shared_area);
-		pthread_mutex_destroy(&st->lock);
-		free(st);
-		return B_ERROR;
-	}
-
-	st->output_index = (st->kms_config.primary_output < st->kms_config.output_count)
-		? st->kms_config.primary_output : 0;
-	st->last_hotplug_seq = venus_client_kms_hotplug_seq(st->client);
-
-	const struct venus_kms_output_info* out = current_output_locked(st);
-	if (out != NULL) {
-		uint32_t w = out->current_mode.width ? out->current_mode.width : 1280;
-		uint32_t h = out->current_mode.height ? out->current_mode.height : 800;
-		st->refresh_mhz = out->current_mode.refresh_mhz
-			? out->current_mode.refresh_mhz : 60000;
-		if (!ensure_desktop_blob_locked(st, w, h)) {
-			(void)venus_client_ctx_destroy(st->client, st->ctx_id);
-			venus_client_disconnect(st->client);
-			delete_area(st->shared_area);
-			pthread_mutex_destroy(&st->lock);
-			free(st);
-			return B_NO_MEMORY;
-		}
-		kms_mode_to_display_mode(out->current_mode,
-			st->shared_info->current_mode);
-		snprintf(st->shared_info->driver_name,
-			sizeof(st->shared_info->driver_name), "%s",
-			st->kms_config.driver_name);
-		snprintf(st->shared_info->output_name,
-			sizeof(st->shared_info->output_name), "%s", out->name);
-	}
-
-	(void)venus_client_blob_create(st->client, st->ctx_id, VENUS_BLOB_MEM_GUEST,
-		VENUS_BLOB_FLAG_MAPPABLE, 0,
-		(uint64_t)VENUS_KMS_MAX_CURSOR_DIM * VENUS_KMS_MAX_CURSOR_DIM * 4ULL,
-		&st->cursor_blob);
-
-	st->retrace_sem = create_sem(0, "venus_display retrace");
-	st->present_sem = create_sem(0, "venus_display present");
-	st->present_thread = spawn_thread(present_thread_entry,
-		"venus_display present", B_DISPLAY_PRIORITY, st);
-	if (st->present_thread >= 0)
-		resume_thread(st->present_thread);
-
-	sState = st;
-	syslog(LOG_INFO, "venus_display.accelerant: initialized (%s, %ux%u)\n",
-		st->kms_config.driver_name, st->width, st->height);
-	return B_OK;
-}
-
-
-ssize_t
-venus_accelerant_clone_info_size(void)
-{
-	return B_PATH_NAME_LENGTH;
-}
-
-
-void
-venus_get_accelerant_clone_info(void* data)
-{
-	if (data == NULL || sState == NULL)
-		return;
-	if (ioctl(sState->device, VENUS_DISPLAY_GET_DEVICE_NAME, data,
-			B_PATH_NAME_LENGTH) != 0) {
-		strlcpy((char*)data, VENUS_DISPLAY_DEVICE_PATH, B_PATH_NAME_LENGTH);
-	}
-}
-
-
-status_t
-venus_clone_accelerant(void* data)
-{
-	if (data == NULL)
-		return B_BAD_VALUE;
-
-	char path[B_PATH_NAME_LENGTH + 8];
-	snprintf(path, sizeof(path), "/dev/%s", (const char*)data);
-	int fd = open(path, B_READ_WRITE | O_CLOEXEC);
-	if (fd < 0)
-		return errno;
-
-	struct venus_accelerant_state* st
-		= (struct venus_accelerant_state*)calloc(1, sizeof(*st));
-	if (st == NULL) {
-		close(fd);
-		return B_NO_MEMORY;
-	}
-
-	st->device = fd;
-	st->is_clone = true;
-	st->shared_area = -1;
-	st->retrace_sem = -1;
-	st->present_sem = -1;
-	st->present_thread = -1;
-	pthread_mutex_init(&st->lock, NULL);
-
-	status_t status = init_shared_area(st, fd);
-	if (status != B_OK) {
-		pthread_mutex_destroy(&st->lock);
-		free(st);
-		close(fd);
-		return status;
-	}
-
-	sState = st;
-	return B_OK;
-}
-
-
-void
-venus_uninit_accelerant(void)
-{
-	struct venus_accelerant_state* st = sState;
 	if (st == NULL)
 		return;
-	sState = NULL;
 
 	if (!st->is_clone) {
 		atomic_set(&st->quit_flag, 1);
-		if (st->present_sem >= 0) {
-			delete_sem(st->present_sem);
-			st->present_sem = -1;
-		}
+
+		pthread_mutex_lock(&st->state_lock);
+		sem_id presentSem = st->present_sem;
+		st->present_sem = -1;
+		pthread_mutex_unlock(&st->state_lock);
+
+		if (presentSem >= 0)
+			delete_sem(presentSem);
+
 		if (st->present_thread >= 0) {
 			status_t res;
 			wait_for_thread(st->present_thread, &res);
 			st->present_thread = -1;
 		}
-		if (st->retrace_sem >= 0) {
-			delete_sem(st->retrace_sem);
-			st->retrace_sem = -1;
-		}
+
+		pthread_mutex_lock(&st->state_lock);
+		sem_id retraceSem = st->retrace_sem;
+		st->retrace_sem = -1;
+		pthread_mutex_unlock(&st->state_lock);
+
+		if (retraceSem >= 0)
+			delete_sem(retraceSem);
+
 		if (st->client != NULL) {
 			if (st->cursor_blob.resource_id != 0) {
 				(void)venus_client_blob_destroy(st->client, st->ctx_id,
@@ -477,23 +389,264 @@ venus_uninit_accelerant(void)
 		delete_area(st->shared_area);
 	if (st->is_clone && st->device >= 0)
 		close(st->device);
-	pthread_mutex_destroy(&st->lock);
+	pthread_mutex_destroy(&st->state_lock);
+	pthread_mutex_destroy(&st->ipc_lock);
 	free(st);
+}
+
+
+/* ========================================================================== */
+/* General accelerant hooks                                                   */
+/* ========================================================================== */
+
+status_t
+venus_init_accelerant(int fd)
+{
+	if (venus_disabled_by_safe_mode())
+		return B_NOT_ALLOWED;
+
+	pthread_mutex_lock(&sInitLock);
+	if (sState != NULL) {
+		pthread_mutex_unlock(&sInitLock);
+		return B_BUSY;
+	}
+
+	struct venus_accelerant_state* st
+		= (struct venus_accelerant_state*)calloc(1, sizeof(*st));
+	if (st == NULL) {
+		pthread_mutex_unlock(&sInitLock);
+		return B_NO_MEMORY;
+	}
+
+	st->device = fd;
+	st->is_clone = false;
+	st->shared_area = -1;
+	st->retrace_sem = -1;
+	st->present_sem = -1;
+	st->present_thread = -1;
+	st->dpms_mode = B_DPMS_ON;
+	st->brightness = 1.0f;
+	st->refresh_mhz = 60000;
+	pthread_mutex_init(&st->ipc_lock, NULL);
+	pthread_mutex_init(&st->state_lock, NULL);
+	venus_damage_init(&st->damage);
+
+	status_t status = init_shared_area(st, fd, false);
+	if (status != B_OK)
+		goto fail;
+
+	{
+		const char* sock = getenv("RENKU_VENUS_SOCKET");
+		if (sock == NULL || sock[0] != '/')
+			sock = VENUS_CTRL_DEFAULT_SOCKET;
+
+		/* Fast fail if microVM is neither ready nor currently booting. */
+		struct stat sb;
+		bool booting = (lstat("/var/run/venus/renku-venus.booting", &sb) == 0
+			&& S_ISREG(sb.st_mode) && sb.st_uid == 0);
+		int maxAttempts = booting ? 80 : 2;
+		int rc = -1;
+		for (int i = 0; i < maxAttempts; i++) {
+			rc = venus_client_connect_ex(sock, "venus_display.accelerant",
+				VENUS_CHAN_CLASS_KMS_REALTIME, &st->client);
+			if (rc == 0)
+				break;
+			if (i + 1 < maxAttempts)
+				snooze(100000);
+		}
+		if (rc != 0 || st->client == NULL) {
+			status = B_ERROR;
+			goto fail;
+		}
+	}
+
+	if (venus_client_ctx_create(st->client, VENUS_CAPSET_ID_VENUS,
+			"venus_display.accelerant", &st->ctx_id) != 0
+		|| venus_client_kms_get_config(st->client, &st->kms_config) != 0) {
+		status = B_ERROR;
+		goto fail;
+	}
+
+	sanitize_kms_config(&st->kms_config);
+	if (st->kms_config.output_count == 0) {
+		status = B_ERROR;
+		goto fail;
+	}
+
+	st->output_index = (st->kms_config.primary_output < st->kms_config.output_count)
+		? st->kms_config.primary_output : 0;
+	st->last_hotplug_seq = venus_client_kms_hotplug_seq(st->client);
+
+	{
+		const struct venus_kms_output_info* out = current_output_locked(st);
+		if (out == NULL) {
+			status = B_ERROR;
+			goto fail;
+		}
+		uint32_t w = venus_mode_dims_valid(out->current_mode.width,
+				out->current_mode.height)
+			? out->current_mode.width : 1280U;
+		uint32_t h = venus_mode_dims_valid(out->current_mode.width,
+				out->current_mode.height)
+			? out->current_mode.height : 800U;
+		st->refresh_mhz = (out->current_mode.refresh_mhz >= 1000U
+				&& out->current_mode.refresh_mhz <= 1000000U)
+			? out->current_mode.refresh_mhz : 60000U;
+
+		pthread_mutex_lock(&st->ipc_lock);
+		bool ok = ensure_desktop_blob_ipc_locked(st, w, h);
+		pthread_mutex_unlock(&st->ipc_lock);
+		if (!ok) {
+			status = B_NO_MEMORY;
+			goto fail;
+		}
+
+		st->width = w;
+		st->height = h;
+		st->stride = w * 4U;
+		kms_mode_to_display_mode(out->current_mode, st->current_mode);
+		strlcpy(st->driver_name, st->kms_config.driver_name,
+			sizeof(st->driver_name));
+		strlcpy(st->output_name, out->name, sizeof(st->output_name));
+		publish_shared_snapshot_locked(st);
+	}
+
+	(void)venus_client_blob_create(st->client, st->ctx_id, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0,
+		(uint64_t)VENUS_KMS_MAX_CURSOR_DIM * VENUS_KMS_MAX_CURSOR_DIM * 4ULL,
+		&st->cursor_blob);
+
+	st->retrace_sem = create_sem(0, "venus_display retrace");
+	if (st->retrace_sem < 0) {
+		status = st->retrace_sem;
+		goto fail;
+	}
+	st->present_sem = create_sem(0, "venus_display present");
+	if (st->present_sem < 0) {
+		status = st->present_sem;
+		goto fail;
+	}
+	st->present_thread = spawn_thread(present_thread_entry,
+		"venus_display present", B_DISPLAY_PRIORITY, st);
+	if (st->present_thread < 0) {
+		status = st->present_thread;
+		goto fail;
+	}
+
+	sState = st;
+	resume_thread(st->present_thread);
+	pthread_mutex_unlock(&sInitLock);
+
+	syslog(LOG_INFO, "venus_display.accelerant: initialized (%s, %ux%u)\n",
+		st->driver_name, st->width, st->height);
+	return B_OK;
+
+fail:
+	destroy_state(st);
+	pthread_mutex_unlock(&sInitLock);
+	return status;
+}
+
+
+ssize_t
+venus_accelerant_clone_info_size(void)
+{
+	return B_PATH_NAME_LENGTH;
+}
+
+
+void
+venus_get_accelerant_clone_info(void* data)
+{
+	struct venus_accelerant_state* st = sState;
+	if (data == NULL || st == NULL)
+		return;
+	if (ioctl(st->device, VENUS_DISPLAY_GET_DEVICE_NAME, data,
+			B_PATH_NAME_LENGTH) != 0) {
+		strlcpy((char*)data, VENUS_DISPLAY_DEVICE_PATH, B_PATH_NAME_LENGTH);
+	}
+}
+
+
+status_t
+venus_clone_accelerant(void* data)
+{
+	if (!venus_clone_device_path_valid((const char*)data, B_PATH_NAME_LENGTH))
+		return B_BAD_VALUE;
+
+	pthread_mutex_lock(&sInitLock);
+	if (sState != NULL) {
+		pthread_mutex_unlock(&sInitLock);
+		return B_BUSY;
+	}
+
+	int fd = open("/dev/" VENUS_DISPLAY_DEVICE_PATH, B_READ_ONLY | O_CLOEXEC);
+	if (fd < 0) {
+		int err = errno;
+		pthread_mutex_unlock(&sInitLock);
+		return (err < 0) ? (status_t)err : B_ERROR;
+	}
+
+	struct venus_accelerant_state* st
+		= (struct venus_accelerant_state*)calloc(1, sizeof(*st));
+	if (st == NULL) {
+		close(fd);
+		pthread_mutex_unlock(&sInitLock);
+		return B_NO_MEMORY;
+	}
+
+	st->device = fd;
+	st->is_clone = true;
+	st->shared_area = -1;
+	st->retrace_sem = -1;
+	st->present_sem = -1;
+	st->present_thread = -1;
+	pthread_mutex_init(&st->ipc_lock, NULL);
+	pthread_mutex_init(&st->state_lock, NULL);
+
+	status_t status = init_shared_area(st, fd, true);
+	if (status != B_OK) {
+		destroy_state(st);
+		pthread_mutex_unlock(&sInitLock);
+		return status;
+	}
+
+	sState = st;
+	pthread_mutex_unlock(&sInitLock);
+	return B_OK;
+}
+
+
+void
+venus_uninit_accelerant(void)
+{
+	pthread_mutex_lock(&sInitLock);
+	struct venus_accelerant_state* st = sState;
+	sState = NULL;
+	pthread_mutex_unlock(&sInitLock);
+
+	destroy_state(st);
 }
 
 
 status_t
 venus_get_accelerant_device_info(accelerant_device_info* adi)
 {
-	if (adi == NULL || sState == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (adi == NULL || st == NULL)
 		return B_BAD_VALUE;
 
 	adi->version = B_ACCELERANT_VERSION;
 	strlcpy(adi->name, "RenkuOS Reverse Venus Display", sizeof(adi->name));
-	strlcpy(adi->chipset,
-		(sState->shared_info != NULL && sState->shared_info->driver_name[0])
-			? sState->shared_info->driver_name : "venus-kms",
-		sizeof(adi->chipset));
+
+	pthread_mutex_lock(&st->state_lock);
+	const char* drv = st->is_clone
+		? ((st->shared_info != NULL && st->shared_info->driver_name[0])
+			? st->shared_info->driver_name : "venus-kms")
+		: (st->driver_name[0] ? st->driver_name : "venus-kms");
+	strlcpy(adi->chipset, drv, sizeof(adi->chipset));
+	pthread_mutex_unlock(&st->state_lock);
+
 	strlcpy(adi->serial_no, "None", sizeof(adi->serial_no));
 	adi->memory = 64 * 1024 * 1024;
 	adi->dac_speed = 400;
@@ -504,7 +657,13 @@ venus_get_accelerant_device_info(accelerant_device_info* adi)
 sem_id
 venus_accelerant_retrace_semaphore(void)
 {
-	return (sState != NULL) ? sState->retrace_sem : -1;
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL)
+		return -1;
+	pthread_mutex_lock(&st->state_lock);
+	sem_id sem = st->retrace_sem;
+	pthread_mutex_unlock(&st->state_lock);
+	return sem;
 }
 
 
@@ -515,14 +674,16 @@ venus_accelerant_retrace_semaphore(void)
 uint32
 venus_accelerant_mode_count(void)
 {
-	if (sState == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL)
 		return 0;
-	pthread_mutex_lock(&sState->lock);
-	const struct venus_kms_output_info* out = current_output_locked(sState);
-	uint32 count = (out != NULL) ? out->mode_count : 0;
-	if (count == 0 && out != NULL && out->current_mode.width > 0)
-		count = 1;
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_lock(&st->state_lock);
+	const struct venus_kms_output_info* out = current_output_locked(st);
+	uint32 count = (out != NULL)
+		? venus_output_mode_count(out->mode_count, out->current_mode.width,
+			out->current_mode.height)
+		: 0;
+	pthread_mutex_unlock(&st->state_lock);
 	return count;
 }
 
@@ -530,24 +691,24 @@ venus_accelerant_mode_count(void)
 status_t
 venus_get_mode_list(display_mode* dm)
 {
-	if (dm == NULL || sState == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (dm == NULL || st == NULL)
 		return B_BAD_VALUE;
-	pthread_mutex_lock(&sState->lock);
-	const struct venus_kms_output_info* out = current_output_locked(sState);
+	pthread_mutex_lock(&st->state_lock);
+	const struct venus_kms_output_info* out = current_output_locked(st);
 	if (out == NULL) {
-		pthread_mutex_unlock(&sState->lock);
+		pthread_mutex_unlock(&st->state_lock);
 		return B_NO_INIT;
 	}
+	uint32 n = venus_output_mode_count(out->mode_count, out->current_mode.width,
+		out->current_mode.height);
 	if (out->mode_count > 0) {
-		uint32 n = out->mode_count;
-		if (n > VENUS_KMS_MAX_MODES)
-			n = VENUS_KMS_MAX_MODES;
 		for (uint32 i = 0; i < n; i++)
 			kms_mode_to_display_mode(out->modes[i], dm[i]);
-	} else {
+	} else if (n == 1) {
 		kms_mode_to_display_mode(out->current_mode, dm[0]);
 	}
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_unlock(&st->state_lock);
 	return B_OK;
 }
 
@@ -560,6 +721,12 @@ venus_propose_display_mode(display_mode* target, const display_mode* low,
 	(void)high;
 	if (target == NULL)
 		return B_BAD_VALUE;
+	uint32_t w = target->timing.h_display ? target->timing.h_display
+		: target->virtual_width;
+	uint32_t h = target->timing.v_display ? target->timing.v_display
+		: target->virtual_height;
+	if (!venus_mode_dims_valid(w, h))
+		return B_BAD_VALUE;
 	target->space = B_RGB32;
 	return B_OK;
 }
@@ -568,12 +735,13 @@ venus_propose_display_mode(display_mode* target, const display_mode* low,
 status_t
 venus_get_preferred_mode(display_mode* mode)
 {
-	if (mode == NULL || sState == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (mode == NULL || st == NULL)
 		return B_BAD_VALUE;
-	pthread_mutex_lock(&sState->lock);
-	const struct venus_kms_output_info* out = current_output_locked(sState);
+	pthread_mutex_lock(&st->state_lock);
+	const struct venus_kms_output_info* out = current_output_locked(st);
 	if (out == NULL) {
-		pthread_mutex_unlock(&sState->lock);
+		pthread_mutex_unlock(&st->state_lock);
 		return B_NO_INIT;
 	}
 	bool found = false;
@@ -586,7 +754,7 @@ venus_get_preferred_mode(display_mode* mode)
 	}
 	if (!found)
 		kms_mode_to_display_mode(out->current_mode, *mode);
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_unlock(&st->state_lock);
 	return B_OK;
 }
 
@@ -594,18 +762,16 @@ venus_get_preferred_mode(display_mode* mode)
 status_t
 venus_set_display_mode(display_mode* modeToSet)
 {
-	if (modeToSet == NULL || sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (modeToSet == NULL || st == NULL || st->is_clone)
 		return B_BAD_VALUE;
 
-	pthread_mutex_lock(&sState->lock);
 	uint32_t w = modeToSet->timing.h_display ? modeToSet->timing.h_display
 		: modeToSet->virtual_width;
 	uint32_t h = modeToSet->timing.v_display ? modeToSet->timing.v_display
 		: modeToSet->virtual_height;
-	if (w == 0 || h == 0 || w > 7680 || h > 4320) {
-		pthread_mutex_unlock(&sState->lock);
+	if (!venus_mode_dims_valid(w, h))
 		return B_BAD_VALUE;
-	}
 
 	uint32_t refresh_mhz = 60000;
 	if (modeToSet->timing.h_total > 0 && modeToSet->timing.v_total > 0
@@ -617,38 +783,53 @@ venus_set_display_mode(display_mode* modeToSet)
 			refresh_mhz = (uint32_t)mhz;
 	}
 
-	if (!ensure_desktop_blob_locked(sState, w, h)) {
-		pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_lock(&st->ipc_lock);
+	if (st->client == NULL) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_NO_INIT;
+	}
+
+	if (!ensure_desktop_blob_ipc_locked(st, w, h)) {
+		pthread_mutex_unlock(&st->ipc_lock);
 		return B_NO_MEMORY;
 	}
 
 	struct venus_cmd_kms_set_mode cmd;
 	memset(&cmd, 0, sizeof(cmd));
-	cmd.output_id = sState->output_index;
+	pthread_mutex_lock(&st->state_lock);
+	cmd.output_id = st->output_index;
+	cmd.dpms_state = st->dpms_mode;
+	pthread_mutex_unlock(&st->state_lock);
 	cmd.width = w;
 	cmd.height = h;
 	cmd.refresh_mhz = refresh_mhz;
-	cmd.dpms_state = sState->dpms_mode;
 	cmd.vrr_enable = 0xFFFFFFFFU;
 	cmd.brightness_milli = 0;
 
-	int rc = venus_client_kms_set_mode(sState->client, &cmd);
+	int rc = venus_client_kms_set_mode(st->client, &cmd);
 	if (rc != 0) {
-		pthread_mutex_unlock(&sState->lock);
+		pthread_mutex_unlock(&st->ipc_lock);
 		return B_ERROR;
 	}
 
-	sState->refresh_mhz = refresh_mhz;
 	modeToSet->space = B_RGB32;
 	modeToSet->virtual_width = (uint16)w;
 	modeToSet->virtual_height = (uint16)h;
-	if (sState->shared_info != NULL)
-		sState->shared_info->current_mode = *modeToSet;
-	sState->damage.full_frame = true;
-	pthread_mutex_unlock(&sState->lock);
 
-	if (sState->present_sem >= 0)
-		release_sem(sState->present_sem);
+	pthread_mutex_lock(&st->state_lock);
+	st->width = w;
+	st->height = h;
+	st->stride = w * 4U;
+	st->refresh_mhz = refresh_mhz;
+	st->current_mode = *modeToSet;
+	st->damage.full_frame = true;
+	publish_shared_snapshot_locked(st);
+	sem_id wakeSem = st->present_sem;
+	pthread_mutex_unlock(&st->state_lock);
+	pthread_mutex_unlock(&st->ipc_lock);
+
+	if (wakeSem >= 0)
+		release_sem(wakeSem);
 	return B_OK;
 }
 
@@ -656,9 +837,20 @@ venus_set_display_mode(display_mode* modeToSet)
 status_t
 venus_get_display_mode(display_mode* currentMode)
 {
-	if (currentMode == NULL || sState == NULL || sState->shared_info == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (currentMode == NULL || st == NULL)
 		return B_BAD_VALUE;
-	*currentMode = sState->shared_info->current_mode;
+	pthread_mutex_lock(&st->state_lock);
+	if (st->is_clone) {
+		if (st->shared_info == NULL) {
+			pthread_mutex_unlock(&st->state_lock);
+			return B_NO_INIT;
+		}
+		*currentMode = st->shared_info->current_mode;
+	} else {
+		*currentMode = st->current_mode;
+	}
+	pthread_mutex_unlock(&st->state_lock);
 	return B_OK;
 }
 
@@ -666,11 +858,18 @@ venus_get_display_mode(display_mode* currentMode)
 status_t
 venus_get_frame_buffer_config(frame_buffer_config* config)
 {
-	if (config == NULL || sState == NULL || sState->shared_info == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (config == NULL || st == NULL)
 		return B_BAD_VALUE;
-	config->frame_buffer = sState->shared_info->frame_buffer;
+	/* BAR2 desktop SHM is intentionally non-cloneable across teams. */
+	if (st->is_clone)
+		return B_NOT_ALLOWED;
+
+	pthread_mutex_lock(&st->state_lock);
+	config->frame_buffer = st->desktop_host_ptr;
 	config->frame_buffer_dma = NULL;
-	config->bytes_per_row = sState->shared_info->bytes_per_row;
+	config->bytes_per_row = st->stride;
+	pthread_mutex_unlock(&st->state_lock);
 	return (config->frame_buffer != NULL) ? B_OK : B_NO_INIT;
 }
 
@@ -690,18 +889,19 @@ venus_get_pixel_clock_limits(display_mode* dm, uint32* low, uint32* high)
 status_t
 venus_get_monitor_info(monitor_info* info)
 {
-	if (info == NULL || sState == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (info == NULL || st == NULL)
 		return B_BAD_VALUE;
 	memset(info, 0, sizeof(*info));
 	info->version = 1;
-	pthread_mutex_lock(&sState->lock);
-	const struct venus_kms_output_info* out = current_output_locked(sState);
+	pthread_mutex_lock(&st->state_lock);
+	const struct venus_kms_output_info* out = current_output_locked(st);
 	if (out != NULL) {
 		strlcpy(info->name, out->name, sizeof(info->name));
 		info->width = (float)out->phys_width_mm / 10.0f;
 		info->height = (float)out->phys_height_mm / 10.0f;
 	}
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_unlock(&st->state_lock);
 	return B_OK;
 }
 
@@ -711,27 +911,50 @@ venus_update_connected_displays(bool* internalPanelOn)
 {
 	if (internalPanelOn != NULL)
 		*internalPanelOn = true;
-	if (sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return false;
 
-	uint64_t seq = venus_client_kms_hotplug_seq(sState->client);
-	pthread_mutex_lock(&sState->lock);
-	if (seq == sState->last_hotplug_seq) {
-		pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_lock(&st->ipc_lock);
+	if (st->client == NULL) {
+		pthread_mutex_unlock(&st->ipc_lock);
 		return false;
 	}
-	sState->last_hotplug_seq = seq;
-	struct venus_rsp_kms_get_config cfg;
-	if (venus_client_kms_get_config(sState->client, &cfg) == 0
-		&& cfg.output_count > 0) {
-		sState->kms_config = cfg;
-		sState->output_index = (cfg.primary_output < cfg.output_count)
-			? cfg.primary_output : 0;
-		pthread_mutex_unlock(&sState->lock);
-		return true;
+
+	uint64_t seq = venus_client_kms_hotplug_seq(st->client);
+	pthread_mutex_lock(&st->state_lock);
+	bool unchanged = (seq == st->last_hotplug_seq);
+	pthread_mutex_unlock(&st->state_lock);
+	if (unchanged) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return false;
 	}
-	pthread_mutex_unlock(&sState->lock);
-	return false;
+
+	struct venus_rsp_kms_get_config cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	int rc = venus_client_kms_get_config(st->client, &cfg);
+	pthread_mutex_unlock(&st->ipc_lock);
+
+	if (rc != 0)
+		return false;
+
+	sanitize_kms_config(&cfg);
+	if (cfg.output_count == 0)
+		return false;
+
+	pthread_mutex_lock(&st->state_lock);
+	st->last_hotplug_seq = seq;
+	st->kms_config = cfg;
+	st->output_index = (cfg.primary_output < cfg.output_count)
+		? cfg.primary_output : 0;
+	const struct venus_kms_output_info* out = current_output_locked(st);
+	if (out != NULL) {
+		strlcpy(st->driver_name, cfg.driver_name, sizeof(st->driver_name));
+		strlcpy(st->output_name, out->name, sizeof(st->output_name));
+		publish_shared_snapshot_locked(st);
+	}
+	pthread_mutex_unlock(&st->state_lock);
+	return true;
 }
 
 
@@ -749,29 +972,49 @@ venus_dpms_capabilities(void)
 uint32
 venus_dpms_mode(void)
 {
-	return (sState != NULL) ? sState->dpms_mode : B_DPMS_ON;
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL)
+		return B_DPMS_ON;
+	pthread_mutex_lock(&st->state_lock);
+	uint32 mode = st->is_clone
+		? ((st->shared_info != NULL) ? st->shared_info->dpms_mode : (uint32)B_DPMS_ON)
+		: st->dpms_mode;
+	pthread_mutex_unlock(&st->state_lock);
+	return mode;
 }
 
 
 status_t
 venus_set_dpms_mode(uint32 flags)
 {
-	if (sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return B_NO_INIT;
+	if (!venus_dpms_mode_valid(flags))
+		return B_BAD_VALUE;
 
-	pthread_mutex_lock(&sState->lock);
+	pthread_mutex_lock(&st->ipc_lock);
+	if (st->client == NULL) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_NO_INIT;
+	}
+
 	struct venus_cmd_kms_set_mode cmd;
 	memset(&cmd, 0, sizeof(cmd));
-	cmd.output_id = sState->output_index;
+	pthread_mutex_lock(&st->state_lock);
+	cmd.output_id = st->output_index;
+	pthread_mutex_unlock(&st->state_lock);
 	cmd.dpms_state = flags;
 	cmd.vrr_enable = 0xFFFFFFFFU;
-	int rc = venus_client_kms_set_mode(sState->client, &cmd);
+
+	int rc = venus_client_kms_set_mode(st->client, &cmd);
 	if (rc == 0) {
-		sState->dpms_mode = flags;
-		if (sState->shared_info != NULL)
-			sState->shared_info->dpms_mode = flags;
+		pthread_mutex_lock(&st->state_lock);
+		st->dpms_mode = flags;
+		publish_shared_snapshot_locked(st);
+		pthread_mutex_unlock(&st->state_lock);
 	}
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_unlock(&st->ipc_lock);
 	return (rc == 0) ? B_OK : B_ERROR;
 }
 
@@ -779,22 +1022,36 @@ venus_set_dpms_mode(uint32 flags)
 status_t
 venus_set_brightness(float brightness)
 {
-	if (sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return B_NO_INIT;
 
-	pthread_mutex_lock(&sState->lock);
+	float clamped = 1.0f;
+	if (!venus_brightness_sanitize(brightness, &clamped))
+		return B_BAD_VALUE;
+
+	pthread_mutex_lock(&st->ipc_lock);
+	if (st->client == NULL) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_NO_INIT;
+	}
+
 	struct venus_cmd_kms_set_mode cmd;
 	memset(&cmd, 0, sizeof(cmd));
-	cmd.output_id = sState->output_index;
+	pthread_mutex_lock(&st->state_lock);
+	cmd.output_id = st->output_index;
+	pthread_mutex_unlock(&st->state_lock);
 	cmd.vrr_enable = 0xFFFFFFFFU;
-	cmd.brightness_milli = venus_brightness_to_milli(brightness);
-	int rc = venus_client_kms_set_mode(sState->client, &cmd);
+	cmd.brightness_milli = venus_brightness_to_milli(clamped);
+
+	int rc = venus_client_kms_set_mode(st->client, &cmd);
 	if (rc == 0) {
-		sState->brightness = brightness;
-		if (sState->shared_info != NULL)
-			sState->shared_info->brightness = brightness;
+		pthread_mutex_lock(&st->state_lock);
+		st->brightness = clamped;
+		publish_shared_snapshot_locked(st);
+		pthread_mutex_unlock(&st->state_lock);
 	}
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_unlock(&st->ipc_lock);
 	return (rc == 0) ? B_OK : B_ERROR;
 }
 
@@ -802,9 +1059,14 @@ venus_set_brightness(float brightness)
 status_t
 venus_get_brightness(float* brightness)
 {
-	if (brightness == NULL || sState == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (brightness == NULL || st == NULL)
 		return B_BAD_VALUE;
-	*brightness = sState->brightness;
+	pthread_mutex_lock(&st->state_lock);
+	*brightness = st->is_clone
+		? ((st->shared_info != NULL) ? st->shared_info->brightness : 1.0f)
+		: st->brightness;
+	pthread_mutex_unlock(&st->state_lock);
 	return B_OK;
 }
 
@@ -813,13 +1075,16 @@ venus_get_brightness(float* brightness)
 /* Hardware cursor                                                            */
 /* ========================================================================== */
 
+/* Caller MUST hold ipc_lock and NOT hold state_lock. */
 static void
-push_cursor_locked(struct venus_accelerant_state* st)
+push_cursor_ipc_locked(struct venus_accelerant_state* st)
 {
 	if (st->client == NULL || st->cursor_blob.resource_id == 0)
 		return;
 	struct venus_cmd_kms_set_cursor cmd;
 	memset(&cmd, 0, sizeof(cmd));
+
+	pthread_mutex_lock(&st->state_lock);
 	cmd.output_id = st->output_index;
 	cmd.visible = st->cursor_visible ? 1U : 0U;
 	cmd.x = st->cursor_x;
@@ -828,6 +1093,8 @@ push_cursor_locked(struct venus_accelerant_state* st)
 	cmd.hot_y = st->cursor_hot_y;
 	cmd.width = st->cursor_w;
 	cmd.height = st->cursor_h;
+	pthread_mutex_unlock(&st->state_lock);
+
 	cmd.cursor_resource_id = st->cursor_blob.resource_id;
 	cmd.cursor_shm_offset = st->cursor_blob.shm_offset;
 	(void)venus_client_kms_set_cursor(st->client, &cmd);
@@ -838,36 +1105,43 @@ status_t
 venus_set_cursor_shape(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 	const uint8* andMask, const uint8* xorMask)
 {
-	if (sState == NULL || sState->cursor_blob.host_ptr == NULL
-		|| andMask == NULL || xorMask == NULL
-		|| width == 0 || height == 0
-		|| width > VENUS_KMS_MAX_CURSOR_DIM
-		|| height > VENUS_KMS_MAX_CURSOR_DIM) {
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone || andMask == NULL || xorMask == NULL
+		|| !venus_cursor_params_valid(width, height, hotX, hotY, 0, false)) {
 		return B_BAD_VALUE;
 	}
 
-	pthread_mutex_lock(&sState->lock);
-	uint32* dst = (uint32*)sState->cursor_blob.host_ptr;
+	pthread_mutex_lock(&st->ipc_lock);
+	if (st->cursor_blob.host_ptr == NULL) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_NO_INIT;
+	}
+
+	uint32* dst = (uint32*)st->cursor_blob.host_ptr;
 	memset(dst, 0, (size_t)VENUS_KMS_MAX_CURSOR_DIM
-		* VENUS_KMS_MAX_CURSOR_DIM * 4);
-	uint32 bytesPerRow = (width + 7U) / 8U;
-	for (uint32 y = 0; y < height; y++) {
-		for (uint32 x = 0; x < width; x++) {
+		* VENUS_KMS_MAX_CURSOR_DIM * 4U);
+	size_t bytesPerRow = ((size_t)width + 7U) / 8U;
+	for (size_t y = 0; y < height; y++) {
+		for (size_t x = 0; x < width; x++) {
 			uint8 bit = (uint8)(0x80U >> (x & 7U));
 			bool a = (andMask[y * bytesPerRow + (x >> 3)] & bit) != 0;
 			bool xr = (xorMask[y * bytesPerRow + (x >> 3)] & bit) != 0;
 			uint32 px = 0;
 			if (a)
 				px = xr ? 0xff000000U : 0xffffffffU;
-			dst[y * width + x] = px;
+			dst[y * (size_t)width + x] = px;
 		}
 	}
-	sState->cursor_w = width;
-	sState->cursor_h = height;
-	sState->cursor_hot_x = hotX;
-	sState->cursor_hot_y = hotY;
-	push_cursor_locked(sState);
-	pthread_mutex_unlock(&sState->lock);
+
+	pthread_mutex_lock(&st->state_lock);
+	st->cursor_w = width;
+	st->cursor_h = height;
+	st->cursor_hot_x = hotX;
+	st->cursor_hot_y = hotY;
+	pthread_mutex_unlock(&st->state_lock);
+
+	push_cursor_ipc_locked(st);
+	pthread_mutex_unlock(&st->ipc_lock);
 	return B_OK;
 }
 
@@ -876,25 +1150,38 @@ status_t
 venus_set_cursor_bitmap(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 	color_space colorSpace, uint16 bytesPerRow, const uint8* bitmapData)
 {
-	if (sState == NULL || sState->cursor_blob.host_ptr == NULL
-		|| bitmapData == NULL || colorSpace != B_RGBA32
-		|| width == 0 || height == 0
-		|| width > VENUS_KMS_MAX_CURSOR_DIM
-		|| height > VENUS_KMS_MAX_CURSOR_DIM
-		|| bytesPerRow < width * 4U) {
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone || bitmapData == NULL
+		|| colorSpace != B_RGBA32
+		|| !venus_cursor_params_valid(width, height, hotX, hotY,
+			bytesPerRow, true)) {
 		return B_BAD_VALUE;
 	}
 
-	pthread_mutex_lock(&sState->lock);
-	uint8* dst = (uint8*)sState->cursor_blob.host_ptr;
-	for (uint32 y = 0; y < height; y++)
-		memcpy(dst + y * width * 4U, bitmapData + y * bytesPerRow, width * 4U);
-	sState->cursor_w = width;
-	sState->cursor_h = height;
-	sState->cursor_hot_x = hotX;
-	sState->cursor_hot_y = hotY;
-	push_cursor_locked(sState);
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_lock(&st->ipc_lock);
+	if (st->cursor_blob.host_ptr == NULL) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_NO_INIT;
+	}
+
+	uint8* dst = (uint8*)st->cursor_blob.host_ptr;
+	memset(dst, 0, (size_t)VENUS_KMS_MAX_CURSOR_DIM
+		* VENUS_KMS_MAX_CURSOR_DIM * 4U);
+	size_t rowBytes = (size_t)width * 4U;
+	for (size_t y = 0; y < height; y++) {
+		memcpy(dst + y * rowBytes, bitmapData + y * (size_t)bytesPerRow,
+			rowBytes);
+	}
+
+	pthread_mutex_lock(&st->state_lock);
+	st->cursor_w = width;
+	st->cursor_h = height;
+	st->cursor_hot_x = hotX;
+	st->cursor_hot_y = hotY;
+	pthread_mutex_unlock(&st->state_lock);
+
+	push_cursor_ipc_locked(st);
+	pthread_mutex_unlock(&st->ipc_lock);
 	return B_OK;
 }
 
@@ -902,25 +1189,31 @@ venus_set_cursor_bitmap(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 void
 venus_move_cursor(uint16 x, uint16 y)
 {
-	if (sState == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return;
-	pthread_mutex_lock(&sState->lock);
-	sState->cursor_x = x;
-	sState->cursor_y = y;
-	push_cursor_locked(sState);
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_lock(&st->ipc_lock);
+	pthread_mutex_lock(&st->state_lock);
+	st->cursor_x = x;
+	st->cursor_y = y;
+	pthread_mutex_unlock(&st->state_lock);
+	push_cursor_ipc_locked(st);
+	pthread_mutex_unlock(&st->ipc_lock);
 }
 
 
 void
 venus_show_cursor(bool isVisible)
 {
-	if (sState == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return;
-	pthread_mutex_lock(&sState->lock);
-	sState->cursor_visible = isVisible;
-	push_cursor_locked(sState);
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_lock(&st->ipc_lock);
+	pthread_mutex_lock(&st->state_lock);
+	st->cursor_visible = isVisible;
+	pthread_mutex_unlock(&st->state_lock);
+	push_cursor_ipc_locked(st);
+	pthread_mutex_unlock(&st->ipc_lock);
 }
 
 
@@ -931,11 +1224,12 @@ venus_show_cursor(bool isVisible)
 void
 venus_flush_region(const fill_rect_params* rects, uint32 count)
 {
-	if (sState == NULL || rects == NULL || count == 0)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone || rects == NULL || count == 0)
 		return;
 
 	struct venus_rect16 local[32];
-	pthread_mutex_lock(&sState->lock);
+	pthread_mutex_lock(&st->state_lock);
 	uint32 i = 0;
 	while (i < count) {
 		uint32 chunk = count - i;
@@ -947,46 +1241,50 @@ venus_flush_region(const fill_rect_params* rects, uint32 count)
 			local[j].right = rects[i + j].right;
 			local[j].bottom = rects[i + j].bottom;
 		}
-		venus_damage_add_rects(&sState->damage, local, chunk,
-			sState->width, sState->height);
+		venus_damage_add_rects(&st->damage, local, chunk,
+			st->width, st->height);
 		i += chunk;
 	}
-	pthread_mutex_unlock(&sState->lock);
+	sem_id wakeSem = st->present_sem;
+	pthread_mutex_unlock(&st->state_lock);
 
-	if (sState->present_sem >= 0)
-		release_sem(sState->present_sem);
+	if (wakeSem >= 0)
+		release_sem(wakeSem);
 }
 
 
 void
 venus_set_damage_reporting(bool complete)
 {
-	if (sState == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return;
-	pthread_mutex_lock(&sState->lock);
-	venus_damage_set_reporting(&sState->damage, complete);
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_lock(&st->state_lock);
+	venus_damage_set_reporting(&st->damage, complete);
+	sem_id wakeSem = st->present_sem;
+	pthread_mutex_unlock(&st->state_lock);
 
-	if (sState->present_sem >= 0)
-		release_sem(sState->present_sem);
+	if (wakeSem >= 0)
+		release_sem(wakeSem);
 }
 
 
 status_t
 venus_get_present_feedback(renku_acc_present_feedback* feedback)
 {
-	if (feedback == NULL || sState == NULL
+	struct venus_accelerant_state* st = sState;
+	if (feedback == NULL || st == NULL
 		|| feedback->size < sizeof(renku_acc_present_feedback)) {
 		return B_BAD_VALUE;
 	}
 
-	pthread_mutex_lock(&sState->lock);
-	feedback->sequence = sState->present.sequence;
-	feedback->flip_time = sState->present.flip_time_us;
-	feedback->refresh_interval = sState->present.refresh_interval_us
-		? sState->present.refresh_interval_us
-		: venus_mode_refresh_interval_us(sState->refresh_mhz);
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_lock(&st->state_lock);
+	feedback->sequence = st->present.sequence;
+	feedback->flip_time = st->present.flip_time_us;
+	feedback->refresh_interval = st->present.refresh_interval_us
+		? st->present.refresh_interval_us
+		: venus_mode_refresh_interval_us(st->refresh_mhz);
+	pthread_mutex_unlock(&st->state_lock);
 	return B_OK;
 }
 
@@ -994,13 +1292,14 @@ venus_get_present_feedback(renku_acc_present_feedback* feedback)
 status_t
 venus_get_color_capabilities(renku_acc_color_capabilities* caps)
 {
-	if (caps == NULL || sState == NULL
+	struct venus_accelerant_state* st = sState;
+	if (caps == NULL || st == NULL
 		|| caps->size < sizeof(renku_acc_color_capabilities)) {
 		return B_BAD_VALUE;
 	}
 
-	pthread_mutex_lock(&sState->lock);
-	const struct venus_kms_output_info* out = current_output_locked(sState);
+	pthread_mutex_lock(&st->state_lock);
+	const struct venus_kms_output_info* out = current_output_locked(st);
 	uint32 flags = 0;
 	if (out != NULL) {
 		if ((out->flags & VENUS_KMS_OUT_GAMMA_LUT) != 0)
@@ -1010,7 +1309,7 @@ venus_get_color_capabilities(renku_acc_color_capabilities* caps)
 		if ((out->flags & VENUS_KMS_OUT_HDR_CAPABLE) != 0)
 			flags |= RENKU_ACC_COLOR_HDR_METADATA;
 	}
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_unlock(&st->state_lock);
 
 	caps->flags = flags;
 	caps->gamma_lut_entries = (flags & RENKU_ACC_COLOR_GAMMA_LUT)
@@ -1023,18 +1322,22 @@ status_t
 venus_set_gamma_lut(const uint16* red, const uint16* green, const uint16* blue,
 	uint32 entries)
 {
-	if (sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return B_NO_INIT;
 
+	pthread_mutex_lock(&st->state_lock);
+	uint32_t outputId = st->output_index;
+	pthread_mutex_unlock(&st->state_lock);
+
 	struct venus_cmd_kms_set_color cmd;
-	pthread_mutex_lock(&sState->lock);
-	if (!venus_build_gamma_cmd(sState->output_index, red, green, blue, entries,
-			&cmd)) {
-		pthread_mutex_unlock(&sState->lock);
+	if (!venus_build_gamma_cmd(outputId, red, green, blue, entries, &cmd))
 		return B_BAD_VALUE;
-	}
-	int rc = venus_client_kms_set_color(sState->client, &cmd);
-	pthread_mutex_unlock(&sState->lock);
+
+	pthread_mutex_lock(&st->ipc_lock);
+	int rc = (st->client != NULL)
+		? venus_client_kms_set_color(st->client, &cmd) : -1;
+	pthread_mutex_unlock(&st->ipc_lock);
 	return (rc == 0) ? B_OK : B_ERROR;
 }
 
@@ -1042,17 +1345,22 @@ venus_set_gamma_lut(const uint16* red, const uint16* green, const uint16* blue,
 status_t
 venus_set_color_transform(const float* matrix)
 {
-	if (sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return B_NO_INIT;
 
+	pthread_mutex_lock(&st->state_lock);
+	uint32_t outputId = st->output_index;
+	pthread_mutex_unlock(&st->state_lock);
+
 	struct venus_cmd_kms_set_color cmd;
-	pthread_mutex_lock(&sState->lock);
-	if (!venus_build_ctm_cmd(sState->output_index, matrix, &cmd)) {
-		pthread_mutex_unlock(&sState->lock);
+	if (!venus_build_ctm_cmd(outputId, matrix, &cmd))
 		return B_BAD_VALUE;
-	}
-	int rc = venus_client_kms_set_color(sState->client, &cmd);
-	pthread_mutex_unlock(&sState->lock);
+
+	pthread_mutex_lock(&st->ipc_lock);
+	int rc = (st->client != NULL)
+		? venus_client_kms_set_color(st->client, &cmd) : -1;
+	pthread_mutex_unlock(&st->ipc_lock);
 	return (rc == 0) ? B_OK : B_ERROR;
 }
 
@@ -1060,24 +1368,29 @@ venus_set_color_transform(const float* matrix)
 status_t
 venus_set_hdr_metadata(const renku_acc_hdr_metadata* metadata)
 {
-	if (sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return B_NO_INIT;
 	if (metadata != NULL && metadata->size < sizeof(renku_acc_hdr_metadata))
 		return B_BAD_VALUE;
 
+	pthread_mutex_lock(&st->state_lock);
+	uint32_t outputId = st->output_index;
+	pthread_mutex_unlock(&st->state_lock);
+
 	struct venus_cmd_kms_set_color cmd;
-	pthread_mutex_lock(&sState->lock);
-	bool ok = venus_build_hdr_cmd(sState->output_index, metadata != NULL,
+	bool ok = venus_build_hdr_cmd(outputId, metadata != NULL,
 		metadata ? metadata->transfer_function : 0,
 		metadata ? metadata->max_luminance : 0,
 		metadata ? metadata->max_frame_average_luminance : 0,
 		&cmd);
-	if (!ok) {
-		pthread_mutex_unlock(&sState->lock);
+	if (!ok)
 		return B_BAD_VALUE;
-	}
-	int rc = venus_client_kms_set_color(sState->client, &cmd);
-	pthread_mutex_unlock(&sState->lock);
+
+	pthread_mutex_lock(&st->ipc_lock);
+	int rc = (st->client != NULL)
+		? venus_client_kms_set_color(st->client, &cmd) : -1;
+	pthread_mutex_unlock(&st->ipc_lock);
 	return (rc == 0) ? B_OK : B_ERROR;
 }
 
@@ -1085,17 +1398,25 @@ venus_set_hdr_metadata(const renku_acc_hdr_metadata* metadata)
 status_t
 venus_suspend(void)
 {
-	if (sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return B_NO_INIT;
 
-	pthread_mutex_lock(&sState->lock);
+	pthread_mutex_lock(&st->ipc_lock);
+	if (st->client == NULL) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_NO_INIT;
+	}
 	struct venus_rsp_power_state rsp;
 	memset(&rsp, 0, sizeof(rsp));
-	int rc = venus_client_power_state(sState->client, VENUS_POWER_CMD_SUSPEND,
+	int rc = venus_client_power_state(st->client, VENUS_POWER_CMD_SUSPEND,
 		&rsp);
-	if (rc == 0)
-		sState->suspended = true;
-	pthread_mutex_unlock(&sState->lock);
+	if (rc == 0) {
+		pthread_mutex_lock(&st->state_lock);
+		st->suspended = true;
+		pthread_mutex_unlock(&st->state_lock);
+	}
+	pthread_mutex_unlock(&st->ipc_lock);
 	return (rc == 0) ? B_OK : B_ERROR;
 }
 
@@ -1103,22 +1424,31 @@ venus_suspend(void)
 status_t
 venus_resume(void)
 {
-	if (sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return B_NO_INIT;
 
-	pthread_mutex_lock(&sState->lock);
+	pthread_mutex_lock(&st->ipc_lock);
+	if (st->client == NULL) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_NO_INIT;
+	}
 	struct venus_rsp_power_state rsp;
 	memset(&rsp, 0, sizeof(rsp));
-	int rc = venus_client_power_state(sState->client, VENUS_POWER_CMD_RESUME,
+	int rc = venus_client_power_state(st->client, VENUS_POWER_CMD_RESUME,
 		&rsp);
+	sem_id wakeSem = -1;
 	if (rc == 0) {
-		sState->suspended = false;
-		sState->damage.full_frame = true;
+		pthread_mutex_lock(&st->state_lock);
+		st->suspended = false;
+		st->damage.full_frame = true;
+		wakeSem = st->present_sem;
+		pthread_mutex_unlock(&st->state_lock);
 	}
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_unlock(&st->ipc_lock);
 
-	if (rc == 0 && sState->present_sem >= 0)
-		release_sem(sState->present_sem);
+	if (wakeSem >= 0)
+		release_sem(wakeSem);
 	return (rc == 0) ? B_OK : B_ERROR;
 }
 
@@ -1126,14 +1456,15 @@ venus_resume(void)
 status_t
 venus_get_layer_capabilities(renku_acc_layer_capabilities* caps)
 {
-	if (caps == NULL || sState == NULL
+	struct venus_accelerant_state* st = sState;
+	if (caps == NULL || st == NULL
 		|| caps->size < sizeof(renku_acc_layer_capabilities)) {
 		return B_BAD_VALUE;
 	}
 
 	caps->max_layers = VENUS_KMS_MAX_OVERLAYS;
-	caps->flags = RENKU_ACC_LAYER_CAP_ALPHA | RENKU_ACC_LAYER_CAP_SCALING
-		| RENKU_ACC_LAYER_CAP_CLIP_REGION;
+	/* Clip regions are not yet supported on the KMS wire; advertise honestly. */
+	caps->flags = RENKU_ACC_LAYER_CAP_ALPHA | RENKU_ACC_LAYER_CAP_SCALING;
 	return B_OK;
 }
 
@@ -1141,13 +1472,17 @@ venus_get_layer_capabilities(renku_acc_layer_capabilities* caps)
 status_t
 venus_validate_layer_buffer(renku_acc_buffer_handle buffer, team_id team)
 {
-	if (sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return B_NO_INIT;
 	if (buffer == 0 || buffer > 0xFFFFFFFFULL || team < 0)
 		return B_BAD_VALUE;
 
-	uint32_t ch = venus_client_find_channel_for_pid(sState->client,
-		(uint32_t)team);
+	pthread_mutex_lock(&st->ipc_lock);
+	uint32_t ch = (st->client != NULL)
+		? venus_client_find_channel_for_pid(st->client, (uint32_t)team)
+		: 0;
+	pthread_mutex_unlock(&st->ipc_lock);
 	return (ch != 0) ? B_OK : B_PERMISSION_DENIED;
 }
 
@@ -1156,7 +1491,8 @@ status_t
 venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 	uint64* _sequence)
 {
-	if (sState == NULL || sState->client == NULL)
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
 		return B_NO_INIT;
 	if (count > VENUS_KMS_MAX_OVERLAYS)
 		return B_BAD_VALUE;
@@ -1166,6 +1502,10 @@ venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 	for (uint32 i = 0; i < count; i++) {
 		if (layers == NULL || layers[i].size < sizeof(renku_acc_layer))
 			return B_BAD_VALUE;
+		if (layers[i].visible_count > 0) {
+			return (layers[i].visible == NULL)
+				? B_BAD_VALUE : B_UNSUPPORTED;
+		}
 		inputs[i].buffer = layers[i].buffer;
 		inputs[i].source.left = layers[i].source.left;
 		inputs[i].source.top = layers[i].source.top;
@@ -1186,15 +1526,20 @@ venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 	if (!venus_map_layers_to_overlays(inputs, count, mapped, &mappedCount))
 		return B_BAD_VALUE;
 
-	pthread_mutex_lock(&sState->lock);
-	sState->overlay_count = mappedCount;
+	pthread_mutex_lock(&st->state_lock);
+	st->overlay_count = mappedCount;
 	if (mappedCount > 0) {
-		memcpy(sState->overlays, mapped,
+		memcpy(st->overlays, mapped,
 			mappedCount * sizeof(struct venus_kms_overlay_rect));
 	}
-	present_once_locked(sState, 0, 0, 0, 0);
-	if (_sequence != NULL)
-		*_sequence = sState->present.sequence;
-	pthread_mutex_unlock(&sState->lock);
+	pthread_mutex_unlock(&st->state_lock);
+
+	present_once(st, 0, 0, 0, 0);
+
+	if (_sequence != NULL) {
+		pthread_mutex_lock(&st->state_lock);
+		*_sequence = st->present.sequence;
+		pthread_mutex_unlock(&st->state_lock);
+	}
 	return B_OK;
 }

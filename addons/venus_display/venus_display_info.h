@@ -17,8 +17,6 @@
 #define VENUS_DISPLAY_ACCELERANT_NAME	"venus_display.accelerant"
 
 struct venus_display_shared_info {
-	area_id			frame_buffer_area;
-	void*			frame_buffer;
 	uint32			bytes_per_row;
 	display_mode	current_mode;
 	uint32			dpms_mode;

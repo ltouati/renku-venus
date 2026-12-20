@@ -24,6 +24,17 @@
 extern "C" {
 #endif
 
+#define VENUS_DISPLAY_MAX_WIDTH			7680U
+#define VENUS_DISPLAY_MAX_HEIGHT		4320U
+#define VENUS_DISPLAY_MAX_OWNER_CH		15U
+#define VENUS_DISPLAY_CLONE_DEVICE_PATH	"graphics/venus_display"
+
+#define VENUS_KMS_OVERLAY_VALID_FLAGS \
+	(VENUS_KMS_OVERLAY_ALPHA_BLEND \
+	| VENUS_KMS_OVERLAY_SRC_VRAM_VK \
+	| VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN \
+	| VENUS_KMS_OVERLAY_FMT_RGBA8888)
+
 struct venus_rect16 {
 	uint16_t	left;
 	uint16_t	top;
@@ -62,6 +73,79 @@ static inline bool
 venus_float_is_finite(float v)
 {
 	return v == v && (v - v) == 0.0f;
+}
+
+static inline bool
+venus_mode_dims_valid(uint32_t width, uint32_t height)
+{
+	return width > 0U && height > 0U
+		&& width <= VENUS_DISPLAY_MAX_WIDTH
+		&& height <= VENUS_DISPLAY_MAX_HEIGHT;
+}
+
+static inline uint32_t
+venus_output_mode_count(uint32_t raw_mode_count, uint32_t current_width,
+	uint32_t current_height)
+{
+	if (raw_mode_count > VENUS_KMS_MAX_MODES)
+		return VENUS_KMS_MAX_MODES;
+	if (raw_mode_count > 0U)
+		return raw_mode_count;
+	return venus_mode_dims_valid(current_width, current_height) ? 1U : 0U;
+}
+
+static inline bool
+venus_clone_device_path_valid(const char* name, size_t max_len)
+{
+	const char* expected = VENUS_DISPLAY_CLONE_DEVICE_PATH;
+	size_t expected_len = strlen(expected);
+	if (name == NULL || max_len <= expected_len)
+		return false;
+	for (size_t i = 0; i <= expected_len; i++) {
+		if (name[i] != expected[i])
+			return false;
+	}
+	return true;
+}
+
+static inline bool
+venus_dpms_mode_valid(uint32_t dpms_mode)
+{
+	return dpms_mode == VENUS_KMS_DPMS_ON
+		|| dpms_mode == VENUS_KMS_DPMS_STAND_BY
+		|| dpms_mode == VENUS_KMS_DPMS_SUSPEND
+		|| dpms_mode == VENUS_KMS_DPMS_OFF;
+}
+
+static inline bool
+venus_brightness_sanitize(float brightness, float* out_clamped)
+{
+	if (!venus_float_is_finite(brightness))
+		return false;
+	float clamped = brightness;
+	if (clamped < 0.0f)
+		clamped = 0.0f;
+	else if (clamped > 1.0f)
+		clamped = 1.0f;
+	if (out_clamped != NULL)
+		*out_clamped = clamped;
+	return true;
+}
+
+static inline bool
+venus_cursor_params_valid(uint16_t width, uint16_t height, uint16_t hot_x,
+	uint16_t hot_y, uint16_t bytes_per_row, bool is_rgba32)
+{
+	if (width == 0U || height == 0U
+		|| width > VENUS_KMS_MAX_CURSOR_DIM
+		|| height > VENUS_KMS_MAX_CURSOR_DIM) {
+		return false;
+	}
+	if (hot_x >= width || hot_y >= height)
+		return false;
+	if (is_rgba32 && (uint32_t)bytes_per_row < (uint32_t)width * 4U)
+		return false;
+	return true;
 }
 
 static inline uint32_t
@@ -320,6 +404,10 @@ venus_map_layers_to_overlays(const struct venus_layer_input* layers,
 
 	for (uint32_t i = 0; i < count; i++) {
 		if (layers[i].buffer == 0 || layers[i].buffer > 0xFFFFFFFFULL)
+			return false;
+		if ((layers[i].flags & ~VENUS_KMS_OVERLAY_VALID_FLAGS) != 0U)
+			return false;
+		if (layers[i].owner_ch > VENUS_DISPLAY_MAX_OWNER_CH)
 			return false;
 		if (layers[i].source.left > layers[i].source.right
 			|| layers[i].source.top > layers[i].source.bottom

@@ -204,10 +204,73 @@ test_layer_mapping_and_zorder(void)
 		&& ov[1].dst_w == 640 && ov[1].dst_h == 480
 		&& (ov[1].flags & VENUS_KMS_OVERLAY_ALPHA_BLEND) != 0);
 
-	/* Reject overflow count or zero/high-32-bit buffer handle */
+	/* Reject overflow count, zero/high-32-bit buffer handle, unknown flags, bad owner_ch */
 	CHECK(!venus_map_layers_to_overlays(in, VENUS_KMS_MAX_OVERLAYS + 1, ov, &out_count));
 	in[0].buffer = 0;
 	CHECK(!venus_map_layers_to_overlays(in, 1, ov, &out_count));
+	in[0].buffer = 77;
+	in[0].flags = 0x80000000U;
+	CHECK(!venus_map_layers_to_overlays(in, 1, ov, &out_count));
+	in[0].flags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN;
+	in[0].owner_ch = 16U;
+	CHECK(!venus_map_layers_to_overlays(in, 1, ov, &out_count));
+}
+
+
+static void
+test_security_and_bounds_validators(void)
+{
+	/* Mode dimensions & clamped mode count (untrusted guest hardening) */
+	CHECK(venus_mode_dims_valid(1920, 1080));
+	CHECK(venus_mode_dims_valid(7680, 4320));
+	CHECK(!venus_mode_dims_valid(0, 1080));
+	CHECK(!venus_mode_dims_valid(1920, 0));
+	CHECK(!venus_mode_dims_valid(7681, 4320));
+	CHECK(!venus_mode_dims_valid(65500, 1080));
+
+	CHECK(venus_output_mode_count(0, 1920, 1080) == 1U);
+	CHECK(venus_output_mode_count(0, 0, 0) == 0U);
+	CHECK(venus_output_mode_count(0, 65500, 1080) == 0U);
+	CHECK(venus_output_mode_count(5, 1920, 1080) == 5U);
+	CHECK(venus_output_mode_count(100000, 1920, 1080) == VENUS_KMS_MAX_MODES);
+
+	/* Clone device path allowlist (prevents /dev/.. path traversal) */
+	CHECK(venus_clone_device_path_valid("graphics/venus_display", 1024));
+	CHECK(!venus_clone_device_path_valid(NULL, 1024));
+	CHECK(!venus_clone_device_path_valid("", 1024));
+	CHECK(!venus_clone_device_path_valid("../etc/passwd", 1024));
+	CHECK(!venus_clone_device_path_valid("graphics/venus_display/../nvmm", 1024));
+	CHECK(!venus_clone_device_path_valid("misc/nvmm", 1024));
+	CHECK(!venus_clone_device_path_valid("graphics/venus_display", 8));
+
+	/* DPMS mode allowlist */
+	CHECK(venus_dpms_mode_valid(VENUS_KMS_DPMS_ON));
+	CHECK(venus_dpms_mode_valid(VENUS_KMS_DPMS_STAND_BY));
+	CHECK(venus_dpms_mode_valid(VENUS_KMS_DPMS_SUSPEND));
+	CHECK(venus_dpms_mode_valid(VENUS_KMS_DPMS_OFF));
+	CHECK(!venus_dpms_mode_valid(0U));
+	CHECK(!venus_dpms_mode_valid(VENUS_KMS_DPMS_ON | VENUS_KMS_DPMS_OFF));
+	CHECK(!venus_dpms_mode_valid(0xdeadbeefU));
+
+	/* Brightness sanitization rejects NaN/Inf and clamps finite values */
+	float clamped = -1.0f;
+	CHECK(!venus_brightness_sanitize(NAN, &clamped));
+	CHECK(!venus_brightness_sanitize(INFINITY, &clamped));
+	CHECK(!venus_brightness_sanitize(-INFINITY, &clamped));
+	CHECK(venus_brightness_sanitize(-0.5f, &clamped) && clamped == 0.0f);
+	CHECK(venus_brightness_sanitize(0.42f, &clamped)
+		&& fabsf(clamped - 0.42f) < 1e-6f);
+	CHECK(venus_brightness_sanitize(2.5f, &clamped) && clamped == 1.0f);
+
+	/* Cursor parameter validation (dims, hotspot, stride) */
+	CHECK(venus_cursor_params_valid(32, 32, 0, 0, 128, true));
+	CHECK(venus_cursor_params_valid(64, 64, 63, 63, 256, true));
+	CHECK(venus_cursor_params_valid(16, 16, 15, 15, 0, false));
+	CHECK(!venus_cursor_params_valid(0, 32, 0, 0, 128, true));
+	CHECK(!venus_cursor_params_valid(65, 32, 0, 0, 260, true));
+	CHECK(!venus_cursor_params_valid(32, 32, 32, 0, 128, true));
+	CHECK(!venus_cursor_params_valid(32, 32, 0, 32, 128, true));
+	CHECK(!venus_cursor_params_valid(32, 32, 0, 0, 124, true));
 }
 
 
@@ -219,6 +282,7 @@ main(void)
 	test_present_tracker();
 	test_color_wire_packing();
 	test_layer_mapping_and_zorder();
+	test_security_and_bounds_validators();
 
 	printf("%d of %d checks failed\n", s_failures, s_checks);
 	return s_failures == 0 ? 0 : 1;

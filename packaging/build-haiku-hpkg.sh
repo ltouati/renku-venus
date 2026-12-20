@@ -83,10 +83,10 @@ for a in "${INC_BASE[@]}"; do
 done
 
 LIB_BASE=(
-  -B"/home/ltouati/.gemini/antigravity/worktrees/haiku-nvmm/reverse_venus_stack/generated.x86_64/objects/haiku/x86_64/release/system/glue/arch/x86_64"
-  -B"/home/ltouati/.gemini/antigravity/worktrees/haiku-nvmm/reverse_venus_stack/generated.x86_64/objects/haiku/x86_64/release/system/glue"
-  -L"/home/ltouati/.gemini/antigravity/worktrees/haiku-nvmm/reverse_venus_stack/generated.x86_64/objects/haiku/x86_64/release/system/glue/arch/x86_64"
-  -L"/home/ltouati/.gemini/antigravity/worktrees/haiku-nvmm/reverse_venus_stack/generated.x86_64/objects/haiku/x86_64/release/system/glue"
+  -B"$HAIKU_OUT/objects/haiku/x86_64/release/system/glue/arch/x86_64"
+  -B"$HAIKU_OUT/objects/haiku/x86_64/release/system/glue"
+  -L"$HAIKU_OUT/objects/haiku/x86_64/release/system/glue/arch/x86_64"
+  -L"$HAIKU_OUT/objects/haiku/x86_64/release/system/glue"
   -L"$STAGE/lib"
   -L"$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot"
   -L"$HAIKU_OUT/objects/haiku/x86_64/release/kits"
@@ -203,7 +203,6 @@ CRT_DIR="$(dirname "$("$CC" -print-file-name=crtbeginS.o)")"
   -I"$HAIKU_TOP/headers/os" \
   -I"$HAIKU_TOP/headers/os/add-ons/graphics" \
   -I"$HAIKU_TOP/headers/os/drivers" \
-  -I"/home/ltouati/.gemini/antigravity/worktrees/haiku-nvmm/reverse_venus_stack/headers/os/device" \
   -I"$HAIKU_TOP/headers/os/device" \
   -I"$HAIKU_TOP/headers/os/interface" \
   -I"$HAIKU_TOP/headers/os/kernel" \
@@ -229,7 +228,7 @@ CRT_DIR="$(dirname "$("$CC" -print-file-name=crtbeginS.o)")"
 ln -sfn ../../bin/venus_display "$STAGE/add-ons/kernel/drivers/dev/graphics/venus_display"
 
 echo "=== [7c/8] venus_display.accelerant (zero app_server internal deps!) ==="
-"$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
+"$CXX" "${COMMON_CFLAGS[@]}" -Wextra -std=c++17 -fPIC -shared \
   "${INC_NOBSD[@]}" \
   -I"$REPO_ROOT/addons/venus_display" \
   -I"$REPO_ROOT/addons/venus_display/accelerant" \
@@ -240,16 +239,13 @@ echo "=== [7c/8] venus_display.accelerant (zero app_server internal deps!) ==="
   -o "$STAGE/add-ons/accelerants/venus_display.accelerant"
 
 echo "=== [8/8] Verifying runtime symbols & building .hpkg ==="
-# Verify every undefined symbol in libvenus_hwinterface.so is exported by app_server or linked libs!
-GCC_SYSLIBS_LIB="$GCC_SYSLIBS/lib" python3 - "$STAGE/lib/app_server/libvenus_hwinterface.so" \
-  "$HAIKU_OUT/objects/haiku/x86_64/release/servers/app/app_server" \
-  "$STAGE/lib/libvenus_transport.so" \
-  "$HAIKU_OUT/objects/haiku/x86_64/release/kits/libbe.so" \
-  "$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot/libroot.so" \
-  "$HAIKU_OUT/objects/haiku/x86_64/release/system/libnetwork/libnetwork.so" <<'PYEOF'
-import subprocess, sys
-target = sys.argv[1]
-providers = sys.argv[2:]
+verify_symbols() {
+  local label="$1"; shift
+  GCC_SYSLIBS_LIB="$GCC_SYSLIBS/lib" python3 - "$label" "$@" <<'PYEOF'
+import glob, os, subprocess, sys
+label = sys.argv[1]
+target = sys.argv[2]
+providers = sys.argv[3:]
 
 def dynsyms(path, undef_only=False):
     out = subprocess.check_output(["nm", "-D", "--defined-only" if not undef_only else "--undefined-only", path], text=True)
@@ -269,8 +265,6 @@ avail = set()
 for p in providers:
     avail |= dynsyms(p, undef_only=False)
 
-# Also include libstdc++ / libgcc_s from cross-tools
-import glob, os
 for pat in [os.environ.get("GCC_SYSLIBS_LIB","")+"/libstdc++.so.6*",
             os.environ.get("GCC_SYSLIBS_LIB","")+"/libgcc_s.so.1"]:
     for p in glob.glob(pat, recursive=True):
@@ -280,10 +274,31 @@ for pat in [os.environ.get("GCC_SYSLIBS_LIB","")+"/libstdc++.so.6*",
 
 missing = sorted(s for s in (need - avail) if not s.startswith("__cxa_") and not s.startswith("_Unwind_"))
 if missing:
-    print("UNRESOLVED SYMBOLS in libvenus_hwinterface.so:", missing)
+    print(f"UNRESOLVED SYMBOLS in {label}:", missing)
     sys.exit(1)
-print(f"SYMBOL CHECK OK: all {len(need)} required symbols in libvenus_hwinterface.so resolve cleanly!")
+print(f"SYMBOL CHECK OK: all {len(need)} required symbols in {label} resolve cleanly!")
 PYEOF
+}
+
+# Verify libvenus_hwinterface.so resolves against app_server + linked libs
+verify_symbols "libvenus_hwinterface.so" \
+  "$STAGE/lib/app_server/libvenus_hwinterface.so" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/servers/app/app_server" \
+  "$STAGE/lib/libvenus_transport.so" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/kits/libbe.so" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot/libroot.so" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/system/libnetwork/libnetwork.so"
+
+# Verify venus_display.accelerant resolves WITHOUT app_server (zero app_server deps!)
+verify_symbols "venus_display.accelerant" \
+  "$STAGE/add-ons/accelerants/venus_display.accelerant" \
+  "$STAGE/lib/libvenus_transport.so" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot/libroot.so"
+
+# Verify venus_display kernel driver resolves against kernel.so only
+verify_symbols "venus_display (kernel driver)" \
+  "$STAGE/add-ons/kernel/drivers/bin/venus_display" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/system/kernel/kernel.so"
 
 cat > "$STAGE/.PackageInfo" <<PKG_EOF
 name			renku_venus
