@@ -85,6 +85,8 @@ struct venus_accelerant_state {
 	uint64_t							frame_seq;
 	struct venus_kms_overlay_rect		overlays[VENUS_KMS_MAX_OVERLAYS];
 	uint32_t							overlay_count;
+	bool								overlays_dirty;
+	struct venus_owner_cache			owner_cache;
 
 	sem_id								retrace_sem;
 	sem_id								present_sem;
@@ -314,6 +316,17 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 }
 
 
+static void
+wake_present_thread(sem_id wakeSem)
+{
+	if (wakeSem < 0)
+		return;
+	int32 count = 0;
+	if (get_sem_count(wakeSem, &count) == B_OK && count <= 0)
+		release_sem(wakeSem);
+}
+
+
 static int32
 present_thread_entry(void* arg)
 {
@@ -324,7 +337,8 @@ present_thread_entry(void* arg)
 		bigtime_t timeout;
 		pthread_mutex_lock(&st->state_lock);
 		bool complete = st->damage.reporting_complete;
-		timeout = complete
+		bool hasOverlays = st->overlay_count > 0;
+		timeout = (complete && !hasOverlays)
 			? 100000LL
 			: venus_mode_refresh_interval_us(st->refresh_mhz);
 		pthread_mutex_unlock(&st->state_lock);
@@ -337,8 +351,10 @@ present_thread_entry(void* arg)
 		uint32_t dx = 0, dy = 0, dw = 0, dh = 0;
 		bool shouldPresent = false;
 		pthread_mutex_lock(&st->state_lock);
-		if (!st->suspended && venus_damage_consume(&st->damage,
+		if (!st->suspended && venus_damage_consume_for_present(&st->damage,
+				st->overlays_dirty, st->overlay_count > 0,
 				&dx, &dy, &dw, &dh)) {
+			st->overlays_dirty = false;
 			shouldPresent = true;
 		}
 		pthread_mutex_unlock(&st->state_lock);
@@ -402,24 +418,31 @@ destroy_state(struct venus_accelerant_state* st)
 		if (retraceSem >= 0)
 			delete_sem(retraceSem);
 
-		if (st->client != NULL) {
+		struct venus_client* client = NULL;
+		pthread_mutex_lock(&st->ipc_lock);
+		pthread_mutex_lock(&st->state_lock);
+		client = st->client;
+		st->client = NULL;
+		pthread_mutex_unlock(&st->state_lock);
+
+		if (client != NULL) {
 			if (st->capture_blob.resource_id != 0) {
-				(void)venus_client_blob_destroy(st->client, st->ctx_id,
+				(void)venus_client_blob_destroy(client, st->ctx_id,
 					&st->capture_blob);
 			}
 			if (st->cursor_blob.resource_id != 0) {
-				(void)venus_client_blob_destroy(st->client, st->ctx_id,
+				(void)venus_client_blob_destroy(client, st->ctx_id,
 					&st->cursor_blob);
 			}
 			if (st->desktop_blob.resource_id != 0) {
-				(void)venus_client_blob_destroy(st->client, st->ctx_id,
+				(void)venus_client_blob_destroy(client, st->ctx_id,
 					&st->desktop_blob);
 			}
 			if (st->ctx_id != 0)
-				(void)venus_client_ctx_destroy(st->client, st->ctx_id);
-			venus_client_disconnect(st->client);
-			st->client = NULL;
+				(void)venus_client_ctx_destroy(client, st->ctx_id);
+			venus_client_disconnect(client);
 		}
+		pthread_mutex_unlock(&st->ipc_lock);
 	}
 
 	if (st->shared_area >= 0)
@@ -467,6 +490,7 @@ venus_init_accelerant(int fd)
 	pthread_mutex_init(&st->ipc_lock, NULL);
 	pthread_mutex_init(&st->state_lock, NULL);
 	venus_damage_init(&st->damage);
+	venus_owner_cache_init(&st->owner_cache);
 
 	status_t status = init_shared_area(st, fd, false);
 	if (status != B_OK)
@@ -865,8 +889,7 @@ venus_set_display_mode(display_mode* modeToSet)
 	pthread_mutex_unlock(&st->state_lock);
 	pthread_mutex_unlock(&st->ipc_lock);
 
-	if (wakeSem >= 0)
-		release_sem(wakeSem);
+	wake_present_thread(wakeSem);
 	return B_OK;
 }
 
@@ -1285,8 +1308,7 @@ venus_flush_region(const fill_rect_params* rects, uint32 count)
 	sem_id wakeSem = st->present_sem;
 	pthread_mutex_unlock(&st->state_lock);
 
-	if (wakeSem >= 0)
-		release_sem(wakeSem);
+	wake_present_thread(wakeSem);
 }
 
 
@@ -1301,8 +1323,7 @@ venus_set_damage_reporting(bool complete)
 	sem_id wakeSem = st->present_sem;
 	pthread_mutex_unlock(&st->state_lock);
 
-	if (wakeSem >= 0)
-		release_sem(wakeSem);
+	wake_present_thread(wakeSem);
 }
 
 
@@ -1484,8 +1505,7 @@ venus_resume(void)
 	}
 	pthread_mutex_unlock(&st->ipc_lock);
 
-	if (wakeSem >= 0)
-		release_sem(wakeSem);
+	wake_present_thread(wakeSem);
 	return (rc == 0) ? B_OK : B_ERROR;
 }
 
@@ -1516,11 +1536,15 @@ venus_validate_layer_buffer(renku_acc_buffer_handle buffer, team_id team)
 	if (buffer == 0 || buffer > 0xFFFFFFFFULL || team < 0)
 		return B_BAD_VALUE;
 
-	pthread_mutex_lock(&st->ipc_lock);
+	/* Channel directory lookup is lock-free read-only SHM; holding state_lock
+	 * prevents teardown UAF without ever blocking app_server on VSync IPC. */
+	pthread_mutex_lock(&st->state_lock);
 	uint32_t ch = (st->client != NULL)
 		? venus_client_find_channel_for_pid(st->client, (uint32_t)team)
 		: 0;
-	pthread_mutex_unlock(&st->ipc_lock);
+	if (ch != 0)
+		venus_owner_cache_put(&st->owner_cache, (uint32_t)buffer, ch);
+	pthread_mutex_unlock(&st->state_lock);
 	return (ch != 0) ? B_OK : B_PERMISSION_DENIED;
 }
 
@@ -1559,6 +1583,13 @@ venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 		inputs[i].owner_ch = 0;
 	}
 
+	pthread_mutex_lock(&st->state_lock);
+	for (uint32 i = 0; i < count; i++) {
+		inputs[i].owner_ch = venus_owner_cache_get(&st->owner_cache,
+			(uint32_t)inputs[i].buffer);
+	}
+	pthread_mutex_unlock(&st->state_lock);
+
 	struct venus_kms_overlay_rect mapped[VENUS_KMS_MAX_OVERLAYS];
 	uint32_t mappedCount = 0;
 	if (!venus_map_layers_to_overlays(inputs, count, mapped, &mappedCount))
@@ -1570,15 +1601,15 @@ venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 		memcpy(st->overlays, mapped,
 			mappedCount * sizeof(struct venus_kms_overlay_rect));
 	}
+	st->overlays_dirty = true;
+	uint64 seq = st->present.sequence;
+	sem_id wakeSem = st->present_sem;
 	pthread_mutex_unlock(&st->state_lock);
 
-	present_once(st, 0, 0, 0, 0);
+	wake_present_thread(wakeSem);
 
-	if (_sequence != NULL) {
-		pthread_mutex_lock(&st->state_lock);
-		*_sequence = st->present.sequence;
-		pthread_mutex_unlock(&st->state_lock);
-	}
+	if (_sequence != NULL)
+		*_sequence = seq;
 	return B_OK;
 }
 

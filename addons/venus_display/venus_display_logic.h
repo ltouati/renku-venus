@@ -262,6 +262,77 @@ venus_damage_consume(struct venus_damage_state* st, uint32_t* dirty_x,
 	return true;
 }
 
+static inline bool
+venus_damage_consume_for_present(struct venus_damage_state* st,
+	bool overlays_dirty, bool has_overlays, uint32_t* dirty_x,
+	uint32_t* dirty_y, uint32_t* dirty_w, uint32_t* dirty_h)
+{
+	if (venus_damage_consume(st, dirty_x, dirty_y, dirty_w, dirty_h))
+		return true;
+	if ((overlays_dirty || has_overlays) && dirty_x != NULL && dirty_y != NULL
+		&& dirty_w != NULL && dirty_h != NULL) {
+		/* Minimal 1x1 (4-byte) desktop upload when only hardware layers changed. */
+		*dirty_x = 0;
+		*dirty_y = 0;
+		*dirty_w = 1;
+		*dirty_h = 1;
+		return true;
+	}
+	return false;
+}
+
+#define VENUS_OWNER_CACHE_SIZE 64U
+
+struct venus_owner_cache_entry {
+	uint32_t	buffer;
+	uint32_t	owner_ch;
+};
+
+struct venus_owner_cache {
+	struct venus_owner_cache_entry	entries[VENUS_OWNER_CACHE_SIZE];
+	uint32_t						next_slot;
+};
+
+static inline void
+venus_owner_cache_init(struct venus_owner_cache* cache)
+{
+	if (cache == NULL)
+		return;
+	memset(cache, 0, sizeof(*cache));
+}
+
+static inline void
+venus_owner_cache_put(struct venus_owner_cache* cache, uint32_t buffer,
+	uint32_t owner_ch)
+{
+	if (cache == NULL || buffer == 0 || owner_ch == 0
+		|| owner_ch > VENUS_DISPLAY_MAX_OWNER_CH) {
+		return;
+	}
+	for (uint32_t i = 0; i < VENUS_OWNER_CACHE_SIZE; i++) {
+		if (cache->entries[i].buffer == buffer) {
+			cache->entries[i].owner_ch = owner_ch;
+			return;
+		}
+	}
+	uint32_t slot = cache->next_slot % VENUS_OWNER_CACHE_SIZE;
+	cache->entries[slot].buffer = buffer;
+	cache->entries[slot].owner_ch = owner_ch;
+	cache->next_slot = (slot + 1U) % VENUS_OWNER_CACHE_SIZE;
+}
+
+static inline uint32_t
+venus_owner_cache_get(const struct venus_owner_cache* cache, uint32_t buffer)
+{
+	if (cache == NULL || buffer == 0)
+		return 0U;
+	for (uint32_t i = 0; i < VENUS_OWNER_CACHE_SIZE; i++) {
+		if (cache->entries[i].buffer == buffer)
+			return cache->entries[i].owner_ch;
+	}
+	return 0U;
+}
+
 static inline void
 venus_present_record(struct venus_present_tracker* tr, uint64_t frame_seq,
 	uint64_t vblank_time_ns, int64_t fallback_now_us, uint32_t refresh_mhz)

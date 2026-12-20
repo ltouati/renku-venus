@@ -305,6 +305,66 @@ test_security_and_bounds_validators(void)
 }
 
 
+static void
+test_async_overlay_present_and_owner_cache(void)
+{
+	/* Overlay-only commit consumes minimal 1x1 rect instead of full-frame */
+	struct venus_damage_state dmg;
+	venus_damage_init(&dmg);
+	venus_damage_set_reporting(&dmg, true);
+
+	uint32_t dx = 99, dy = 99, dw = 99, dh = 99;
+	/* First consume clears initial full_frame */
+	CHECK(venus_damage_consume_for_present(&dmg, false, false,
+		&dx, &dy, &dw, &dh));
+	CHECK(dw == 0 && dh == 0);
+
+	/* Idle with no 2D damage and no active overlays -> skip present */
+	CHECK(!venus_damage_consume_for_present(&dmg, false, false,
+		&dx, &dy, &dw, &dh));
+
+	/* Overlay updated with zero 2D damage -> 1x1 minimal upload (4 bytes) */
+	CHECK(venus_damage_consume_for_present(&dmg, true, true,
+		&dx, &dy, &dw, &dh));
+	CHECK(dx == 0 && dy == 0 && dw == 1 && dh == 1);
+
+	/* Active overlay refresh tick with zero 2D damage -> 1x1 minimal upload */
+	CHECK(venus_damage_consume_for_present(&dmg, false, true,
+		&dx, &dy, &dw, &dh));
+	CHECK(dx == 0 && dy == 0 && dw == 1 && dh == 1);
+
+	/* When 2D damage IS present alongside overlays -> exact 2D dirty rect */
+	struct venus_rect16 r = { 10, 20, 49, 79 };
+	venus_damage_add_rects(&dmg, &r, 1, 2880, 1800);
+	CHECK(venus_damage_consume_for_present(&dmg, true, true,
+		&dx, &dy, &dw, &dh));
+	CHECK(dx == 10 && dy == 20 && dw == 40 && dh == 60);
+
+	/* Validated buffer -> owner_ch cache (SEC-50 isolation) */
+	struct venus_owner_cache cache;
+	venus_owner_cache_init(&cache);
+	CHECK(venus_owner_cache_get(&cache, 0x1001U) == 0U);
+	venus_owner_cache_put(&cache, 0x1001U, 3U);
+	venus_owner_cache_put(&cache, 0x2002U, 7U);
+	CHECK(venus_owner_cache_get(&cache, 0x1001U) == 3U);
+	CHECK(venus_owner_cache_get(&cache, 0x2002U) == 7U);
+	/* Updating existing buffer replaces its channel cleanly */
+	venus_owner_cache_put(&cache, 0x1001U, 5U);
+	CHECK(venus_owner_cache_get(&cache, 0x1001U) == 5U);
+	/* Zero buffer or invalid channel ignored */
+	venus_owner_cache_put(&cache, 0U, 2U);
+	CHECK(venus_owner_cache_get(&cache, 0U) == 0U);
+	venus_owner_cache_put(&cache, 0x3003U, VENUS_DISPLAY_MAX_OWNER_CH + 1U);
+	CHECK(venus_owner_cache_get(&cache, 0x3003U) == 0U);
+	/* Ring wrap beyond capacity evicts oldest without crashing */
+	for (uint32_t i = 1; i <= VENUS_OWNER_CACHE_SIZE + 8U; i++)
+		venus_owner_cache_put(&cache, 0x9000U + i, (i % 15U) + 1U);
+	CHECK(venus_owner_cache_get(&cache, 0x9000U + VENUS_OWNER_CACHE_SIZE + 8U)
+		== ((VENUS_OWNER_CACHE_SIZE + 8U) % 15U) + 1U);
+	CHECK(venus_owner_cache_get(&cache, 0x9001U) == 0U);
+}
+
+
 int
 main(void)
 {
@@ -314,6 +374,7 @@ main(void)
 	test_color_wire_packing();
 	test_layer_mapping_and_zorder();
 	test_security_and_bounds_validators();
+	test_async_overlay_present_and_owner_cache();
 
 	printf("%d of %d checks failed\n", s_failures, s_checks);
 	return s_failures == 0 ? 0 : 1;
