@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "venus_display_logic.h"
+#include <graphics/venus/venus_underlay_util.h>
 
 
 static int s_checks = 0;
@@ -365,6 +366,55 @@ test_async_overlay_present_and_owner_cache(void)
 }
 
 
+static void
+test_underlay_ssbo_cache_and_alpha_scan(void)
+{
+	/* Axis-aligned rect intersection (including 0-size and edge-touching) */
+	CHECK(venus_rects_intersect(10, 10, 20, 20, 15, 15, 10, 10));
+	CHECK(!venus_rects_intersect(0, 0, 1, 1, 16, 16, 64, 64));
+	CHECK(!venus_rects_intersect(0, 0, 16, 16, 16, 0, 16, 16));
+	CHECK(!venus_rects_intersect(10, 10, 0, 10, 10, 10, 10, 10));
+	CHECK(venus_rects_intersect(0, 0, 17, 17, 16, 16, 64, 64));
+
+	/* Cache hit/miss decision */
+	CHECK(venus_underlay_cache_hit(true, 0, 0, 100, 100, 640, 480,
+		100, 100, 640, 480, false, 0, 0, 1, 1));
+	CHECK(!venus_underlay_cache_hit(false, 0, 0, 100, 100, 640, 480,
+		100, 100, 640, 480, false, 0, 0, 1, 1));
+	CHECK(!venus_underlay_cache_hit(true, 0, 1, 100, 100, 640, 480,
+		100, 100, 640, 480, false, 0, 0, 1, 1));
+	CHECK(!venus_underlay_cache_hit(true, 0, 0, 100, 100, 640, 480,
+		104, 100, 640, 480, false, 0, 0, 1, 1));
+	CHECK(!venus_underlay_cache_hit(true, 0, 0, 100, 100, 640, 480,
+		100, 100, 640, 480, true, 0, 0, 1, 1));
+	CHECK(!venus_underlay_cache_hit(true, 0, 0, 100, 100, 640, 480,
+		100, 100, 640, 480, false, 90, 90, 20, 20));
+
+	/* Single-pass copy + nonzero-alpha detection */
+	uint32_t desktop[8 * 8];
+	uint32_t ssbo[4 * 4];
+	memset(desktop, 0, sizeof(desktop));
+	/* Put opaque red outside [2..6)x[2..6), leave [2..6)x[2..6) punched 0 */
+	for (uint32_t y = 0; y < 8; y++) {
+		for (uint32_t x = 0; x < 8; x++) {
+			if (x < 2 || x >= 6 || y < 2 || y >= 6)
+				desktop[y * 8 + x] = 0xFFFF0000U;
+		}
+	}
+	bool has_alpha = venus_underlay_copy_scan_alpha((const uint8_t*)desktop,
+		8U * 4U, 2, 2, 4, 4, (uint8_t*)ssbo);
+	CHECK(!has_alpha);
+	CHECK(ssbo[0] == 0U && ssbo[15] == 0U);
+
+	/* Drop a single faint shadow pixel (alpha=1) inside underlay rect */
+	desktop[4 * 8 + 3] = 0x01000000U;
+	has_alpha = venus_underlay_copy_scan_alpha((const uint8_t*)desktop,
+		8U * 4U, 2, 2, 4, 4, (uint8_t*)ssbo);
+	CHECK(has_alpha);
+	CHECK(ssbo[2 * 4 + 1] == 0x01000000U);
+}
+
+
 int
 main(void)
 {
@@ -375,6 +425,7 @@ main(void)
 	test_layer_mapping_and_zorder();
 	test_security_and_bounds_validators();
 	test_async_overlay_present_and_owner_cache();
+	test_underlay_ssbo_cache_and_alpha_scan();
 
 	printf("%d of %d checks failed\n", s_failures, s_checks);
 	return s_failures == 0 ? 0 : 1;

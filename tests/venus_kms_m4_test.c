@@ -854,6 +854,32 @@ test_underlay_alpha_punch_and_capture(struct venus_client *vc, uint32_t ctx_id,
 		p_sh[0], p_sh[1], p_sh[2],
 		p_menu[0], p_menu[1], p_menu[2]);
 
+	/* 5. Disjoint 1x1 dirty rect hits cached SSBO & preserves shadow/menu */
+	pcmd.frame_seq = 9002;
+	pcmd.dirty_x = 0; pcmd.dirty_y = 0; pcmd.dirty_w = 1; pcmd.dirty_h = 1;
+	CHECK(venus_client_kms_present_frame(vc, &pcmd, &prsp) == 0,
+		"present underlay frame with disjoint 1x1 dirty rect (SSBO cache hit)");
+	CHECK(venus_client_kms_capture_frame(vc, &ccmd, &crsp) == 0,
+		"capture after SSBO cache hit");
+	CHECK(abs((int)p_menu[0] - 231) <= 2 && abs((int)p_menu[1] - 210) <= 2
+		&& abs((int)p_menu[2] - 199) <= 2,
+		"cached SSBO preserves translucent menu over underlay");
+
+	/* 6. Unobstructed underlay (all 0x00000000) skips fragment shader pass */
+	for (uint32_t y = UY; y < UY + UH; y++) {
+		for (uint32_t x = UX; x < UX + UW; x++)
+			dpx[y * W + x] = 0x00000000U;
+	}
+	pcmd.frame_seq = 9003;
+	pcmd.dirty_x = UX; pcmd.dirty_y = UY; pcmd.dirty_w = UW; pcmd.dirty_h = UH;
+	CHECK(venus_client_kms_present_frame(vc, &pcmd, &prsp) == 0,
+		"present unobstructed underlay frame");
+	CHECK(venus_client_kms_capture_frame(vc, &ccmd, &crsp) == 0,
+		"capture unobstructed underlay frame");
+	CHECK(abs((int)p_menu[0] - 200) <= 1 && abs((int)p_menu[1] - 100) <= 1
+		&& abs((int)p_menu[2] - 50) <= 1,
+		"unobstructed fast-path reveals pure underlay everywhere");
+
 	/* Security: unprivileged 3D client MUST be rejected on CAPTURE_FRAME */
 	struct venus_client *unpriv = NULL;
 	CHECK(venus_client_connect_ex(socket_path, "unpriv_capture_probe",

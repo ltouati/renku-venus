@@ -17,6 +17,7 @@
 #define _VENUS_GUESTD_KMS_H_
 
 #include <graphics/venus/venus_kms_wire.h>
+#include <graphics/venus/venus_underlay_util.h>
 #include <dirent.h>
 #include <sys/ioctl.h>
 #ifdef __linux__
@@ -498,6 +499,13 @@ struct kms_state {
 	VkDeviceMemory underlay_ssbo_mem;
 	void *underlay_ssbo_ptr;
 	VkDeviceSize underlay_ssbo_cap;
+	bool underlay_cache_valid;
+	bool underlay_cache_has_alpha;
+	uint32_t underlay_cache_output_id;
+	uint32_t underlay_cache_ux0;
+	uint32_t underlay_cache_uy0;
+	uint32_t underlay_cache_uw;
+	uint32_t underlay_cache_uh;
 };
 
 static const char *
@@ -3116,6 +3124,7 @@ kms_ensure_underlay_vk(struct guestd_state *g, struct kms_state *k,
 			k->underlay_ssbo_mem = 0;
 		}
 		k->underlay_ssbo_cap = 0;
+		k->underlay_cache_valid = false;
 
 		struct VkBufferCreateInfo bci;
 		memset(&bci, 0, sizeof(bci));
@@ -3895,7 +3904,8 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 		struct vk_funcs *vk = &g->vk;
 		struct kms_dmabuf_slot *flip_slot = dmabuf_ready
 			? &o->dmabuf_slots[o->dmabuf_next] : NULL;
-		if (!o->scanout_initialized || o->vk_scanout_dirty) {
+		bool full_upload = (!o->scanout_initialized || o->vk_scanout_dirty);
+		if (full_upload) {
 			dx = 0; dy = 0;
 			dw = cmd.desktop_width;
 			dh = cmd.desktop_height;
@@ -3986,21 +3996,34 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				uint32_t uh = uy1 - uy0;
 				if (kms_ensure_underlay_vk(g, k, o, uw, uh) &&
 				    k->underlay_ssbo_ptr != NULL) {
-					uint32_t *hdr_u32 = (uint32_t *)k->underlay_ssbo_ptr;
-					hdr_u32[0] = ux0;
-					hdr_u32[1] = uy0;
-					hdr_u32[2] = uw;
-					hdr_u32[3] = uh;
-					uint8_t *dst_u = (uint8_t *)(hdr_u32 + 4);
-					for (uint32_t y = 0; y < uh; y++) {
-						memcpy(dst_u + (size_t)y * uw * 4U,
-							shm_src + (size_t)(uy0 + y) * cmd.desktop_stride
-								+ (size_t)ux0 * 4U,
-							(size_t)uw * 4U);
+					bool cache_hit = venus_underlay_cache_hit(
+						k->underlay_cache_valid, k->underlay_cache_output_id,
+						cmd.output_id, k->underlay_cache_ux0, k->underlay_cache_uy0,
+						k->underlay_cache_uw, k->underlay_cache_uh,
+						ux0, uy0, uw, uh, full_upload, dx, dy, dw, dh);
+					if (!cache_hit) {
+						uint32_t *hdr_u32 = (uint32_t *)k->underlay_ssbo_ptr;
+						hdr_u32[0] = ux0;
+						hdr_u32[1] = uy0;
+						hdr_u32[2] = uw;
+						hdr_u32[3] = uh;
+						uint8_t *dst_u = (uint8_t *)(hdr_u32 + 4);
+						k->underlay_cache_has_alpha = venus_underlay_copy_scan_alpha(
+							shm_src, cmd.desktop_stride, ux0, uy0, uw, uh, dst_u);
+						k->underlay_cache_output_id = cmd.output_id;
+						k->underlay_cache_ux0 = ux0;
+						k->underlay_cache_uy0 = uy0;
+						k->underlay_cache_uw = uw;
+						k->underlay_cache_uh = uh;
+						k->underlay_cache_valid = true;
 					}
-					do_underlay_blend = true;
+					/* Skip the GPU fragment shader pass when every desktop pixel
+					 * over the underlay is punched transparent (alpha == 0). */
+					do_underlay_blend = k->underlay_cache_has_alpha;
 				}
 			}
+		} else {
+			k->underlay_cache_valid = false;
 		}
 
 		pthread_mutex_lock(&g->vk_lock);
