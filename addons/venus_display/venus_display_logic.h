@@ -265,17 +265,22 @@ venus_damage_consume(struct venus_damage_state* st, uint32_t* dirty_x,
 static inline bool
 venus_damage_consume_for_present(struct venus_damage_state* st,
 	bool overlays_dirty, bool has_overlays, uint32_t* dirty_x,
-	uint32_t* dirty_y, uint32_t* dirty_w, uint32_t* dirty_h)
+	uint32_t* dirty_y, uint32_t* dirty_w, uint32_t* dirty_h,
+	bool* out_overlay_only)
 {
+	if (out_overlay_only != NULL)
+		*out_overlay_only = false;
 	if (venus_damage_consume(st, dirty_x, dirty_y, dirty_w, dirty_h))
 		return true;
 	if ((overlays_dirty || has_overlays) && dirty_x != NULL && dirty_y != NULL
 		&& dirty_w != NULL && dirty_h != NULL) {
-		/* Minimal 1x1 (4-byte) desktop upload when only hardware layers changed. */
+		/* Zero desktop upload; guestd marks only active overlay rects dirty. */
 		*dirty_x = 0;
 		*dirty_y = 0;
-		*dirty_w = 1;
-		*dirty_h = 1;
+		*dirty_w = 0;
+		*dirty_h = 0;
+		if (out_overlay_only != NULL)
+			*out_overlay_only = true;
 		return true;
 	}
 	return false;

@@ -315,31 +315,32 @@ test_async_overlay_present_and_owner_cache(void)
 	venus_damage_set_reporting(&dmg, true);
 
 	uint32_t dx = 99, dy = 99, dw = 99, dh = 99;
+	bool overlay_only = true;
 	/* First consume clears initial full_frame */
 	CHECK(venus_damage_consume_for_present(&dmg, false, false,
-		&dx, &dy, &dw, &dh));
-	CHECK(dw == 0 && dh == 0);
+		&dx, &dy, &dw, &dh, &overlay_only));
+	CHECK(dw == 0 && dh == 0 && !overlay_only);
 
 	/* Idle with no 2D damage and no active overlays -> skip present */
 	CHECK(!venus_damage_consume_for_present(&dmg, false, false,
-		&dx, &dy, &dw, &dh));
+		&dx, &dy, &dw, &dh, &overlay_only));
 
-	/* Overlay updated with zero 2D damage -> 1x1 minimal upload (4 bytes) */
+	/* Overlay updated with zero 2D damage -> overlay_only=true, no (0,0,1,1) pollution */
 	CHECK(venus_damage_consume_for_present(&dmg, true, true,
-		&dx, &dy, &dw, &dh));
-	CHECK(dx == 0 && dy == 0 && dw == 1 && dh == 1);
+		&dx, &dy, &dw, &dh, &overlay_only));
+	CHECK(overlay_only && dx == 0 && dy == 0 && dw == 0 && dh == 0);
 
-	/* Active overlay refresh tick with zero 2D damage -> 1x1 minimal upload */
+	/* Active overlay refresh tick with zero 2D damage -> overlay_only=true */
 	CHECK(venus_damage_consume_for_present(&dmg, false, true,
-		&dx, &dy, &dw, &dh));
-	CHECK(dx == 0 && dy == 0 && dw == 1 && dh == 1);
+		&dx, &dy, &dw, &dh, &overlay_only));
+	CHECK(overlay_only && dw == 0 && dh == 0);
 
-	/* When 2D damage IS present alongside overlays -> exact 2D dirty rect */
+	/* When 2D damage IS present alongside overlays -> exact 2D dirty rect, overlay_only=false */
 	struct venus_rect16 r = { 10, 20, 49, 79 };
 	venus_damage_add_rects(&dmg, &r, 1, 2880, 1800);
 	CHECK(venus_damage_consume_for_present(&dmg, true, true,
-		&dx, &dy, &dw, &dh));
-	CHECK(dx == 10 && dy == 20 && dw == 40 && dh == 60);
+		&dx, &dy, &dw, &dh, &overlay_only));
+	CHECK(!overlay_only && dx == 10 && dy == 20 && dw == 40 && dh == 60);
 
 	/* Validated buffer -> owner_ch cache (SEC-50 isolation) */
 	struct venus_owner_cache cache;
@@ -376,19 +377,21 @@ test_underlay_ssbo_cache_and_alpha_scan(void)
 	CHECK(!venus_rects_intersect(10, 10, 0, 10, 10, 10, 10, 10));
 	CHECK(venus_rects_intersect(0, 0, 17, 17, 16, 16, 64, 64));
 
-	/* Cache hit/miss decision */
+	/* Cache hit/miss decision (including overlay_only fast hit even at (0,0)) */
 	CHECK(venus_underlay_cache_hit(true, 0, 0, 100, 100, 640, 480,
-		100, 100, 640, 480, false, 0, 0, 1, 1));
+		100, 100, 640, 480, false, false, 0, 0, 1, 1));
+	CHECK(venus_underlay_cache_hit(true, 0, 0, 0, 0, 2880, 1800,
+		0, 0, 2880, 1800, false, true, 0, 0, 0, 0));
 	CHECK(!venus_underlay_cache_hit(false, 0, 0, 100, 100, 640, 480,
-		100, 100, 640, 480, false, 0, 0, 1, 1));
+		100, 100, 640, 480, false, false, 0, 0, 1, 1));
 	CHECK(!venus_underlay_cache_hit(true, 0, 1, 100, 100, 640, 480,
-		100, 100, 640, 480, false, 0, 0, 1, 1));
+		100, 100, 640, 480, false, false, 0, 0, 1, 1));
 	CHECK(!venus_underlay_cache_hit(true, 0, 0, 100, 100, 640, 480,
-		104, 100, 640, 480, false, 0, 0, 1, 1));
+		104, 100, 640, 480, false, false, 0, 0, 1, 1));
 	CHECK(!venus_underlay_cache_hit(true, 0, 0, 100, 100, 640, 480,
-		100, 100, 640, 480, true, 0, 0, 1, 1));
+		100, 100, 640, 480, true, false, 0, 0, 1, 1));
 	CHECK(!venus_underlay_cache_hit(true, 0, 0, 100, 100, 640, 480,
-		100, 100, 640, 480, false, 90, 90, 20, 20));
+		100, 100, 640, 480, false, false, 90, 90, 20, 20));
 
 	/* Single-pass copy + nonzero-alpha detection */
 	uint32_t desktop[8 * 8];
@@ -412,6 +415,56 @@ test_underlay_ssbo_cache_and_alpha_scan(void)
 		8U * 4U, 2, 2, 4, 4, (uint8_t*)ssbo);
 	CHECK(has_alpha);
 	CHECK(ssbo[2 * 4 + 1] == 0x01000000U);
+
+	/* Opt #2: 1:1 direct copy predicate */
+	CHECK(venus_overlay_can_direct_copy(640, 480, 100, 100, 640, 480,
+		2880, 1800, VENUS_KMS_OVERLAY_UNDERLAY | VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN));
+	CHECK(!venus_overlay_can_direct_copy(640, 480, 100, 100, 800, 600,
+		2880, 1800, VENUS_KMS_OVERLAY_UNDERLAY)); /* scaled */
+	CHECK(!venus_overlay_can_direct_copy(640, 480, -10, 100, 640, 480,
+		2880, 1800, VENUS_KMS_OVERLAY_UNDERLAY)); /* negative clip */
+	CHECK(!venus_overlay_can_direct_copy(640, 480, 2500, 100, 640, 480,
+		2880, 1800, VENUS_KMS_OVERLAY_UNDERLAY)); /* right edge clip */
+	CHECK(!venus_overlay_can_direct_copy(640, 480, 100, 100, 640, 480,
+		2880, 1800, VENUS_KMS_OVERLAY_FMT_RGBA8888)); /* swizzle needed */
+	CHECK(!venus_overlay_can_direct_copy(640, 480, 100, 100, 640, 480,
+		2880, 1800, VENUS_KMS_OVERLAY_ALPHA_BLEND)); /* alpha blend */
+
+	/* Opt #3: per-underlay slices (disjoint stay separate; overlapping merge) */
+	struct venus_underlay_rect in_disjoint[2] = {
+		{ 50, 50, 400, 400 },
+		{ 2000, 1000, 400, 400 }
+	};
+	struct venus_underlay_rect out_slices[4];
+	uint32_t scnt = venus_underlay_build_slices(in_disjoint, 2, out_slices, 4);
+	CHECK(scnt == 2U);
+	CHECK(out_slices[0].x == 50 && out_slices[0].w == 400);
+	CHECK(out_slices[1].x == 2000 && out_slices[1].w == 400);
+
+	struct venus_underlay_rect in_overlap[2] = {
+		{ 50, 50, 400, 400 },
+		{ 300, 300, 400, 400 }
+	};
+	scnt = venus_underlay_build_slices(in_overlap, 2, out_slices, 4);
+	CHECK(scnt == 1U);
+	CHECK(out_slices[0].x == 50 && out_slices[0].y == 50
+		&& out_slices[0].w == 650 && out_slices[0].h == 650);
+
+	/* Opt #4: fullscreen direct-to-flip-slot bypass predicate */
+	CHECK(venus_can_fullscreen_direct_bypass(true, true, false, false,
+		1, 0, false, 0, 0, 2880, 1800, 2880, 1800));
+	CHECK(!venus_can_fullscreen_direct_bypass(false, true, false, false,
+		1, 0, false, 0, 0, 2880, 1800, 2880, 1800)); /* no dmabuf */
+	CHECK(!venus_can_fullscreen_direct_bypass(true, true, false, false,
+		1, 0, true, 0, 0, 2880, 1800, 2880, 1800)); /* obstructed */
+	CHECK(!venus_can_fullscreen_direct_bypass(true, true, false, false,
+		1, 0, false, 10, 0, 2870, 1800, 2880, 1800)); /* not fullscreen */
+	CHECK(!venus_can_fullscreen_direct_bypass(true, true, true, false,
+		1, 0, false, 0, 0, 2880, 1800, 2880, 1800)); /* 10-bit format */
+	CHECK(!venus_can_fullscreen_direct_bypass(true, true, false, true,
+		1, 0, false, 0, 0, 2880, 1800, 2880, 1800)); /* want_crc */
+	CHECK(!venus_can_fullscreen_direct_bypass(true, true, false, false,
+		1, 1, false, 0, 0, 2880, 1800, 2880, 1800)); /* top overlay */
 }
 
 

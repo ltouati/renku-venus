@@ -880,6 +880,53 @@ test_underlay_alpha_punch_and_capture(struct venus_client *vc, uint32_t ctx_id,
 		&& abs((int)p_menu[2] - 50) <= 1,
 		"unobstructed fast-path reveals pure underlay everywhere");
 
+	/* 7. Opt #1 OVERLAY_ONLY + Opt #3 two disjoint underlay slices (dynamic SSBO offsets):
+	 *    Left underlay [8..40)x[8..40) with shadow alpha=100,
+	 *    Right underlay [80..112)x[80..112) with premul menu alpha=200,
+	 *    Opaque red wallpaper between them untouched! */
+	for (uint32_t y = 0; y < H; y++) {
+		for (uint32_t x = 0; x < W; x++) {
+			uint32_t p = 0xFFC8140AU; /* opaque red wallpaper */
+			if (x >= 8 && x < 40 && y >= 8 && y < 40)
+				p = 0x64000000U; /* shadow alpha=100 over left underlay */
+			else if (x >= 80 && x < 112 && y >= 80 && y < 112)
+				p = 0xC8BCBCBCU; /* premul menu alpha=200 over right underlay */
+			dpx[y * W + x] = p;
+		}
+	}
+	pcmd.frame_seq = 9004;
+	pcmd.flags = VENUS_KMS_PRESENT_DESKTOP_UNDERLAY;
+	pcmd.dirty_x = 0; pcmd.dirty_y = 0; pcmd.dirty_w = W; pcmd.dirty_h = H;
+	pcmd.overlay_count = 2;
+	pcmd.overlays[0].dst_x = 8;  pcmd.overlays[0].dst_y = 8;
+	pcmd.overlays[0].dst_w = 32; pcmd.overlays[0].dst_h = 32;
+	pcmd.overlays[0].src_w = 32; pcmd.overlays[0].src_h = 32;
+	pcmd.overlays[1] = pcmd.overlays[0];
+	pcmd.overlays[1].dst_x = 80; pcmd.overlays[1].dst_y = 80;
+	pcmd.overlays[1].z_order = 1;
+	CHECK(venus_client_kms_present_frame(vc, &pcmd, &prsp) == 0,
+		"present 2 disjoint underlay slices (STORAGE_BUFFER_DYNAMIC)");
+	CHECK(prsp.overlays_composited == 2U, "both disjoint underlays composited");
+
+	/* Follow up with VENUS_KMS_PRESENT_OVERLAY_ONLY (0 desktop upload, SSBO cache hit) */
+	pcmd.frame_seq = 9005;
+	pcmd.flags = VENUS_KMS_PRESENT_DESKTOP_UNDERLAY | VENUS_KMS_PRESENT_OVERLAY_ONLY;
+	pcmd.dirty_x = 0; pcmd.dirty_y = 0; pcmd.dirty_w = 0; pcmd.dirty_h = 0;
+	CHECK(venus_client_kms_present_frame(vc, &pcmd, &prsp) == 0,
+		"present OVERLAY_ONLY with 2 disjoint underlay slices");
+	CHECK(venus_client_kms_capture_frame(vc, &ccmd, &crsp) == 0,
+		"capture after 2-slice OVERLAY_ONLY present");
+
+	const uint8_t *p_left = cap + (20U * W + 20U) * 4U;
+	const uint8_t *p_mid = cap + (60U * W + 60U) * 4U;
+	const uint8_t *p_right = cap + (96U * W + 96U) * 4U;
+	CHECK(abs((int)p_left[0] - 122) <= 2 && abs((int)p_left[1] - 61) <= 2
+		&& abs((int)p_left[2] - 30) <= 2, "left slice shadow SRC_OVER accurate");
+	CHECK(abs((int)p_mid[0] - 10) <= 1 && abs((int)p_mid[1] - 20) <= 1
+		&& abs((int)p_mid[2] - 200) <= 1, "wallpaper between disjoint slices untouched");
+	CHECK(abs((int)p_right[0] - 231) <= 2 && abs((int)p_right[1] - 210) <= 2
+		&& abs((int)p_right[2] - 199) <= 2, "right slice dynamic-offset menu SRC_OVER accurate");
+
 	/* Security: unprivileged 3D client MUST be rejected on CAPTURE_FRAME */
 	struct venus_client *unpriv = NULL;
 	CHECK(venus_client_connect_ex(socket_path, "unpriv_capture_probe",

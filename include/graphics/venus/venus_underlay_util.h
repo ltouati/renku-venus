@@ -2,8 +2,9 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 RenkuOS Contributors
  *
- * Pure underlay SSBO cache & nonzero-alpha scan helpers shared between
- * venus_guestd_kms.h and host unit tests (single source of truth).
+ * Pure underlay SSBO cache, nonzero-alpha scan, single-hop direct copy,
+ * per-underlay slice partitioning, and fullscreen direct bypass helpers
+ * shared between venus_guestd_kms.h and host unit tests (single source of truth).
  */
 #ifndef VENUS_UNDERLAY_UTIL_H
 #define VENUS_UNDERLAY_UTIL_H
@@ -13,10 +14,19 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <graphics/venus/venus_kms_wire.h>
+
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+struct venus_underlay_rect {
+	uint32_t	x;
+	uint32_t	y;
+	uint32_t	w;
+	uint32_t	h;
+};
 
 /* Returns true iff axis-aligned rectangles [a] and [b] overlap (non-empty). */
 static inline bool
@@ -34,17 +44,18 @@ venus_rects_intersect(uint32_t ax, uint32_t ay, uint32_t aw, uint32_t ah,
 }
 
 /*
- * Returns true when the cached underlay desktop SSBO for (cache_*) can be
- * reused without re-copying from BAR2 SHM:
- *   - cache is valid for the same output and exact underlay bounding box, AND
+ * Returns true when a cached underlay desktop SSBO slice can be reused
+ * without re-copying from BAR2 SHM:
+ *   - cache is valid for the same output and exact slice rect, AND
  *   - this frame is not a full desktop upload, AND
- *   - the 2D desktop dirty rect (dx, dy, dw, dh) is disjoint from the box.
+ *   - either overlay_only is set (zero 2D desktop changes anywhere), OR
+ *     the 2D desktop dirty rect (dx, dy, dw, dh) is disjoint from the slice.
  */
 static inline bool
 venus_underlay_cache_hit(bool cache_valid, uint32_t cache_out_id,
 	uint32_t out_id, uint32_t cache_ux0, uint32_t cache_uy0,
 	uint32_t cache_uw, uint32_t cache_uh, uint32_t ux0, uint32_t uy0,
-	uint32_t uw, uint32_t uh, bool full_upload,
+	uint32_t uw, uint32_t uh, bool full_upload, bool overlay_only,
 	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
 {
 	if (!cache_valid || full_upload || cache_out_id != out_id)
@@ -53,6 +64,8 @@ venus_underlay_cache_hit(bool cache_valid, uint32_t cache_out_id,
 		|| cache_uw != uw || cache_uh != uh) {
 		return false;
 	}
+	if (overlay_only)
+		return true;
 	return !venus_rects_intersect(dx, dy, dw, dh, ux0, uy0, uw, uh);
 }
 
@@ -60,10 +73,6 @@ venus_underlay_cache_hit(bool cache_valid, uint32_t cache_out_id,
  * Copies the BGRA8888 sub-rect [ux0..ux0+uw) x [uy0..uy0+uh) from desktop SHM
  * into dst_rgba (tightly packed uw*4 stride) in a single pass, returning true
  * iff at least one pixel has a non-zero alpha byte (top byte of LE uint32).
- *
- * When this returns false, every pixel over the underlay is punched 0x00000000
- * transparent, so premultiplied SRC_OVER is the identity and the GPU fragment
- * shader render pass can be skipped completely.
  */
 static inline bool
 venus_underlay_copy_scan_alpha(const uint8_t* shm_src, uint32_t desktop_stride,
@@ -84,6 +93,125 @@ venus_underlay_copy_scan_alpha(const uint8_t* shm_src, uint32_t desktop_stride,
 			alpha_or |= px[x];
 	}
 	return (alpha_or & 0xFF000000U) != 0U;
+}
+
+/*
+ * Returns true when an overlay/underlay can bypass the 3D rasterizer/sampler
+ * CmdBlitImage path and use a pure single-hop transfer copy
+ * (CmdCopyBufferToImage directly into destination, or CmdCopyImage):
+ *   - 1:1 unscaled (src == dst, non-zero)
+ *   - fully inside destination bounds (no negative/edge clipping)
+ *   - native BGRA8888 (no RGBA->BGRA swizzle) and opaque (no alpha blend)
+ */
+static inline bool
+venus_overlay_can_direct_copy(uint32_t src_w, uint32_t src_h,
+	int32_t dst_x, int32_t dst_y, uint32_t dst_w, uint32_t dst_h,
+	uint32_t target_w, uint32_t target_h, uint32_t flags)
+{
+	if (src_w == 0U || src_h == 0U || dst_w == 0U || dst_h == 0U)
+		return false;
+	if (src_w != dst_w || src_h != dst_h)
+		return false;
+	if (dst_x < 0 || dst_y < 0)
+		return false;
+	if ((uint64_t)dst_x + (uint64_t)dst_w > (uint64_t)target_w
+		|| (uint64_t)dst_y + (uint64_t)dst_h > (uint64_t)target_h) {
+		return false;
+	}
+	if ((flags & (VENUS_KMS_OVERLAY_FMT_RGBA8888
+			| VENUS_KMS_OVERLAY_ALPHA_BLEND)) != 0U) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Partitions input underlay rectangles into pairwise-disjoint slices:
+ *   - Disjoint windows remain separate slices so empty desktop wallpaper
+ *     between them is never copied into the SSBO or blended by the shader.
+ *   - Any overlapping pair is merged into its bounding union (repeated to
+ *     fixpoint) so no pixel can ever be SRC_OVER blended twice.
+ */
+static inline uint32_t
+venus_underlay_build_slices(const struct venus_underlay_rect* in_rects,
+	uint32_t in_count, struct venus_underlay_rect* out_slices, uint32_t max_out)
+{
+	if (in_rects == NULL || out_slices == NULL || in_count == 0U || max_out == 0U)
+		return 0U;
+
+	uint32_t count = 0U;
+	for (uint32_t i = 0U; i < in_count; i++) {
+		if (in_rects[i].w == 0U || in_rects[i].h == 0U)
+			continue;
+		if (count < max_out) {
+			out_slices[count++] = in_rects[i];
+		} else {
+			/* Overflow fallback: merge into last slice */
+			struct venus_underlay_rect* dst = &out_slices[count - 1U];
+			uint32_t x0 = dst->x < in_rects[i].x ? dst->x : in_rects[i].x;
+			uint32_t y0 = dst->y < in_rects[i].y ? dst->y : in_rects[i].y;
+			uint32_t x1_a = dst->x + dst->w;
+			uint32_t x1_b = in_rects[i].x + in_rects[i].w;
+			uint32_t y1_a = dst->y + dst->h;
+			uint32_t y1_b = in_rects[i].y + in_rects[i].h;
+			dst->x = x0;
+			dst->y = y0;
+			dst->w = (x1_a > x1_b ? x1_a : x1_b) - x0;
+			dst->h = (y1_a > y1_b ? y1_a : y1_b) - y0;
+		}
+	}
+
+	bool merged = true;
+	while (merged && count > 1U) {
+		merged = false;
+		for (uint32_t i = 0U; i < count && !merged; i++) {
+			for (uint32_t j = i + 1U; j < count; j++) {
+				if (venus_rects_intersect(out_slices[i].x, out_slices[i].y,
+						out_slices[i].w, out_slices[i].h,
+						out_slices[j].x, out_slices[j].y,
+						out_slices[j].w, out_slices[j].h)) {
+					uint32_t x0 = out_slices[i].x < out_slices[j].x
+						? out_slices[i].x : out_slices[j].x;
+					uint32_t y0 = out_slices[i].y < out_slices[j].y
+						? out_slices[i].y : out_slices[j].y;
+					uint32_t x1_a = out_slices[i].x + out_slices[i].w;
+					uint32_t x1_b = out_slices[j].x + out_slices[j].w;
+					uint32_t y1_a = out_slices[i].y + out_slices[i].h;
+					uint32_t y1_b = out_slices[j].y + out_slices[j].h;
+					out_slices[i].x = x0;
+					out_slices[i].y = y0;
+					out_slices[i].w = (x1_a > x1_b ? x1_a : x1_b) - x0;
+					out_slices[i].h = (y1_a > y1_b ? y1_a : y1_b) - y0;
+					out_slices[j] = out_slices[count - 1U];
+					count--;
+					merged = true;
+					break;
+				}
+			}
+		}
+	}
+	return count;
+}
+
+/*
+ * Returns true when a single unobstructed fullscreen underlay can bypass the
+ * intermediate scanout_img and render directly into the DMA-BUF flip_slot->img,
+ * cutting fullscreen VRAM copy bandwidth in half.
+ */
+static inline bool
+venus_can_fullscreen_direct_bypass(bool dmabuf_ready, bool exact_1x,
+	bool is_10bit, bool want_crc, uint32_t underlay_count,
+	uint32_t top_overlay_count, bool has_nonzero_alpha,
+	int32_t dst_x, int32_t dst_y, uint32_t dst_w, uint32_t dst_h,
+	uint32_t desktop_w, uint32_t desktop_h)
+{
+	if (!dmabuf_ready || !exact_1x || is_10bit || want_crc)
+		return false;
+	if (underlay_count != 1U || top_overlay_count != 0U || has_nonzero_alpha)
+		return false;
+	return dst_x == 0 && dst_y == 0
+		&& dst_w == desktop_w && dst_h == desktop_h
+		&& desktop_w > 0U && desktop_h > 0U;
 }
 
 #ifdef __cplusplus

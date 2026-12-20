@@ -252,7 +252,7 @@ ensure_capture_blob_ipc_locked(struct venus_accelerant_state* st,
 /* Acquires ipc_lock (and briefly state_lock); never holds state_lock across IPC. */
 static void
 present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
-	uint32_t dw, uint32_t dh)
+	uint32_t dw, uint32_t dh, bool overlayOnly)
 {
 	pthread_mutex_lock(&st->ipc_lock);
 	if (st->client == NULL) {
@@ -291,6 +291,8 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 			st->overlay_count * sizeof(struct venus_kms_overlay_rect));
 		if (venus_layers_have_underlay(cmd.overlays, cmd.overlay_count))
 			cmd.flags |= VENUS_KMS_PRESENT_DESKTOP_UNDERLAY;
+		if (overlayOnly)
+			cmd.flags |= VENUS_KMS_PRESENT_OVERLAY_ONLY;
 	}
 	pthread_mutex_unlock(&st->state_lock);
 
@@ -349,18 +351,19 @@ present_thread_entry(void* arg)
 			break;
 
 		uint32_t dx = 0, dy = 0, dw = 0, dh = 0;
+		bool overlayOnly = false;
 		bool shouldPresent = false;
 		pthread_mutex_lock(&st->state_lock);
 		if (!st->suspended && venus_damage_consume_for_present(&st->damage,
 				st->overlays_dirty, st->overlay_count > 0,
-				&dx, &dy, &dw, &dh)) {
+				&dx, &dy, &dw, &dh, &overlayOnly)) {
 			st->overlays_dirty = false;
 			shouldPresent = true;
 		}
 		pthread_mutex_unlock(&st->state_lock);
 
 		if (shouldPresent)
-			present_once(st, dx, dy, dw, dh);
+			present_once(st, dx, dy, dw, dh, overlayOnly);
 	}
 
 	return B_OK;

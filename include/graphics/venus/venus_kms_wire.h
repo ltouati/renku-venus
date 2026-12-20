@@ -54,6 +54,7 @@ extern "C" {
 #define VENUS_KMS_PRESENT_VSYNC			(1U << 0)
 #define VENUS_KMS_PRESENT_READBACK_CRC		(1U << 1) /* Verification/test readback */
 #define VENUS_KMS_PRESENT_DESKTOP_UNDERLAY	(1U << 2) /* Desktop has valid premul alpha over underlays */
+#define VENUS_KMS_PRESENT_OVERLAY_ONLY		(1U << 3) /* Zero 2D desktop upload; update overlays only */
 
 /* Power state commands */
 #define VENUS_POWER_CMD_SUSPEND		1U
