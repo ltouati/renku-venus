@@ -1,0 +1,225 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ *
+ * Host TDD unit test for venus_display_logic.h.
+ */
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "venus_display_logic.h"
+
+
+static int s_checks = 0;
+static int s_failures = 0;
+
+#define CHECK(cond) do { \
+	s_checks++; \
+	if (!(cond)) { \
+		fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+		s_failures++; \
+	} \
+} while (0)
+
+
+static void
+test_brightness_and_refresh(void)
+{
+	CHECK(venus_brightness_to_milli(-0.5f) == 1U);
+	CHECK(venus_brightness_to_milli(0.0f) == 1U);
+	CHECK(venus_brightness_to_milli(0.5f) == 501U);
+	CHECK(venus_brightness_to_milli(1.0f) == 1001U);
+	CHECK(venus_brightness_to_milli(2.0f) == 1001U);
+	CHECK(venus_brightness_to_milli(NAN) == 1001U);
+
+	CHECK(venus_mode_refresh_interval_us(0) == 16667LL);
+	CHECK(venus_mode_refresh_interval_us(60000) == 16666LL);
+	CHECK(venus_mode_refresh_interval_us(120000) == 8333LL);
+	CHECK(venus_mode_refresh_interval_us(50000) == 20000LL);
+}
+
+
+static void
+test_damage_coalescing_and_reporting(void)
+{
+	struct venus_damage_state st;
+	uint32_t dx = 99, dy = 99, dw = 99, dh = 99;
+
+	venus_damage_init(&st);
+	/* Incomplete reporting by default -> always present full frame */
+	CHECK(venus_damage_consume(&st, &dx, &dy, &dw, &dh));
+	CHECK(dx == 0 && dy == 0 && dw == 0 && dh == 0);
+
+	/* Transition false -> true schedules one final full-frame present */
+	venus_damage_set_reporting(&st, true);
+	CHECK(venus_damage_consume(&st, &dx, &dy, &dw, &dh));
+	CHECK(dx == 0 && dy == 0 && dw == 0 && dh == 0);
+
+	/* Idle while complete -> skip */
+	CHECK(!venus_damage_consume(&st, &dx, &dy, &dw, &dh));
+
+	/* Coalesce two inclusive rects [10..29]x[20..49] and [100..119]x[10..39] */
+	struct venus_rect16 rects[2] = {
+		{ 10, 20, 29, 49 },
+		{ 100, 10, 119, 39 },
+	};
+	venus_damage_add_rects(&st, rects, 2, 1920, 1080);
+	CHECK(venus_damage_consume(&st, &dx, &dy, &dw, &dh));
+	CHECK(dx == 10 && dy == 10 && dw == 110 && dh == 40);
+
+	/* Consumed -> idle again */
+	CHECK(!venus_damage_consume(&st, &dx, &dy, &dw, &dh));
+
+	/* Clamping to screen bounds and rejecting inverted rects */
+	struct venus_rect16 bad_and_edge[2] = {
+		{ 50, 50, 10, 10 },        /* inverted -> ignored */
+		{ 1900, 1070, 2500, 2000 },/* clamped to [1900..1919]x[1070..1079] */
+	};
+	venus_damage_add_rects(&st, bad_and_edge, 2, 1920, 1080);
+	CHECK(venus_damage_consume(&st, &dx, &dy, &dw, &dh));
+	CHECK(dx == 1900 && dy == 1070 && dw == 20 && dh == 10);
+
+	/* Returning to incomplete reporting resumes full-frame presents */
+	venus_damage_set_reporting(&st, false);
+	CHECK(venus_damage_consume(&st, &dx, &dy, &dw, &dh));
+	CHECK(dx == 0 && dy == 0 && dw == 0 && dh == 0);
+}
+
+
+static void
+test_present_tracker(void)
+{
+	struct venus_present_tracker tr;
+	memset(&tr, 0, sizeof(tr));
+
+	venus_present_record(&tr, 42, 123456000ULL, 999999LL, 60000);
+	CHECK(tr.sequence == 42);
+	CHECK(tr.flip_time_us == 123456LL);
+	CHECK(tr.refresh_interval_us == 16666LL);
+
+	/* When guest reports vblank_time_ns == 0, fall back to host clock */
+	venus_present_record(&tr, 43, 0, 200000LL, 120000);
+	CHECK(tr.sequence == 43);
+	CHECK(tr.flip_time_us == 200000LL);
+	CHECK(tr.refresh_interval_us == 8333LL);
+}
+
+
+static void
+test_color_wire_packing(void)
+{
+	struct venus_cmd_kms_set_color cmd;
+
+	/* Gamma identity reset (entries == 0) */
+	CHECK(venus_build_gamma_cmd(1, NULL, NULL, NULL, 0, &cmd));
+	CHECK(cmd.output_id == 1);
+	CHECK(cmd.flags == VENUS_KMS_COLOR_SET_GAMMA);
+	CHECK(cmd.lut_count == VENUS_KMS_GAMMA_LUT_ENTRIES);
+	CHECK(cmd.lut[0].red == 0 && cmd.lut[0].green == 0 && cmd.lut[0].blue == 0);
+	CHECK(cmd.lut[255].red == 65535 && cmd.lut[255].green == 65535
+		&& cmd.lut[255].blue == 65535);
+
+	/* Custom 256-entry LUT */
+	uint16_t r[256], g[256], b[256];
+	for (uint32_t i = 0; i < 256; i++) {
+		r[i] = (uint16_t)(i * 257U);
+		g[i] = (uint16_t)(i * 200U);
+		b[i] = (uint16_t)(i * 100U);
+	}
+	CHECK(venus_build_gamma_cmd(0, r, g, b, 256, &cmd));
+	CHECK(cmd.lut[100].red == 25700 && cmd.lut[100].green == 20000
+		&& cmd.lut[100].blue == 10000);
+	CHECK(!venus_build_gamma_cmd(0, r, g, b, 128, &cmd));
+	CHECK(!venus_build_gamma_cmd(0, NULL, g, b, 256, &cmd));
+
+	/* CTM identity (NULL) and custom matrix with negative value (S31.32 sign bit) */
+	CHECK(venus_build_ctm_cmd(0, NULL, &cmd));
+	CHECK(cmd.flags == VENUS_KMS_COLOR_SET_CTM);
+	CHECK(cmd.ctm[0] == (1ULL << 32) && cmd.ctm[4] == (1ULL << 32)
+		&& cmd.ctm[8] == (1ULL << 32) && cmd.ctm[1] == 0ULL);
+
+	float mat[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, -0.5f };
+	CHECK(venus_build_ctm_cmd(0, mat, &cmd));
+	CHECK(cmd.ctm[4] == (1ULL << 31));
+	CHECK(cmd.ctm[8] == ((1ULL << 63) | (1ULL << 31)));
+
+	mat[2] = NAN;
+	CHECK(!venus_build_ctm_cmd(0, mat, &cmd));
+
+	/* HDR metadata: NULL/SDR, PQ, HLG, invalid */
+	CHECK(venus_build_hdr_cmd(0, false, 0, 0, 0, &cmd));
+	CHECK(cmd.flags == VENUS_KMS_COLOR_SET_HDR && cmd.hdr.enabled == 0
+		&& cmd.hdr.eotf == VENUS_HDR_EOTF_TRADITIONAL_SDR);
+
+	CHECK(venus_build_hdr_cmd(0, true, 1, 1000, 400, &cmd));
+	CHECK(cmd.hdr.enabled == 1 && cmd.hdr.eotf == VENUS_HDR_EOTF_SMPTE_ST2084
+		&& cmd.hdr.max_cll == 1000 && cmd.hdr.max_fall == 400);
+
+	CHECK(venus_build_hdr_cmd(0, true, 2, 1000, 300, &cmd));
+	CHECK(cmd.hdr.enabled == 1 && cmd.hdr.eotf == VENUS_HDR_EOTF_BT2100_HLG);
+
+	CHECK(!venus_build_hdr_cmd(0, true, 99, 1000, 300, &cmd));
+}
+
+
+static void
+test_layer_mapping_and_zorder(void)
+{
+	struct venus_kms_overlay_rect ov[VENUS_KMS_MAX_OVERLAYS];
+	uint32_t out_count = 99;
+
+	/* Count 0 clears overlays */
+	CHECK(venus_map_layers_to_overlays(NULL, 0, ov, &out_count));
+	CHECK(out_count == 0);
+
+	/* Two layers out of z-order -> sorted ascending by z_order */
+	struct venus_layer_input in[2];
+	memset(in, 0, sizeof(in));
+	in[0].buffer = 77;
+	in[0].source = (struct venus_rect16){ 0, 0, 639, 479 };
+	in[0].destination = (struct venus_rect16){ 10, 20, 649, 499 };
+	in[0].z_order = 5;
+	in[0].alpha = 200;
+	in[0].flags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN;
+	in[0].owner_ch = 2;
+
+	in[1].buffer = 88;
+	in[1].source = (struct venus_rect16){ 0, 0, 1279, 719 };
+	in[1].destination = (struct venus_rect16){ 0, 0, 1279, 719 };
+	in[1].z_order = 1;
+	in[1].alpha = 255;
+	in[1].flags = VENUS_KMS_OVERLAY_SRC_VRAM_VK;
+	in[1].owner_ch = 3;
+
+	CHECK(venus_map_layers_to_overlays(in, 2, ov, &out_count));
+	CHECK(out_count == 2);
+	CHECK(ov[0].vk_image_id == 88 && ov[0].z_order == 1 && ov[0].owner_ch == 3);
+	CHECK(ov[0].dst_w == 1280 && ov[0].dst_h == 720
+		&& (ov[0].flags & VENUS_KMS_OVERLAY_ALPHA_BLEND) == 0);
+	CHECK(ov[1].vk_image_id == 77 && ov[1].z_order == 5 && ov[1].owner_ch == 2);
+	CHECK(ov[1].dst_x == 10 && ov[1].dst_y == 20
+		&& ov[1].dst_w == 640 && ov[1].dst_h == 480
+		&& (ov[1].flags & VENUS_KMS_OVERLAY_ALPHA_BLEND) != 0);
+
+	/* Reject overflow count or zero/high-32-bit buffer handle */
+	CHECK(!venus_map_layers_to_overlays(in, VENUS_KMS_MAX_OVERLAYS + 1, ov, &out_count));
+	in[0].buffer = 0;
+	CHECK(!venus_map_layers_to_overlays(in, 1, ov, &out_count));
+}
+
+
+int
+main(void)
+{
+	test_brightness_and_refresh();
+	test_damage_coalescing_and_reporting();
+	test_present_tracker();
+	test_color_wire_packing();
+	test_layer_mapping_and_zorder();
+
+	printf("%d of %d checks failed\n", s_failures, s_checks);
+	return s_failures == 0 ? 0 : 1;
+}

@@ -29,6 +29,9 @@ mkdir -p "$OBJ/inc" \
   "$STAGE/bin" \
   "$STAGE/lib/app_server" \
   "$STAGE/add-ons/media" \
+  "$STAGE/add-ons/accelerants" \
+  "$STAGE/add-ons/kernel/drivers/bin" \
+  "$STAGE/add-ons/kernel/drivers/dev/graphics" \
   "$STAGE/data/vulkan/icd.d" \
   "$STAGE/develop/headers/graphics/venus"
 
@@ -183,6 +186,58 @@ echo "=== [7/8] venus_vkbench & venus_preview ==="
   -o "$STAGE/bin/venus_preview"
 
 cp "$REPO_ROOT"/include/graphics/venus/*.h "$STAGE/develop/headers/graphics/venus/"
+
+
+echo "=== [7b/8] venus_display kernel driver ==="
+GCC_SYSLIBS_DEVEL="$(ls -d "$HAIKU_OUT"/build_packages/gcc_syslibs_devel-* | sort -V | tail -n 1)"
+CRT_DIR="$(dirname "$("$CC" -print-file-name=crtbeginS.o)")"
+"$CC" -c "$REPO_ROOT/addons/venus_display/driver/venus_display.c" \
+  -O2 -Wall -Wextra -Werror -fno-strict-aliasing -fno-delete-null-pointer-checks \
+  -ffreestanding -fno-semantic-interposition -mno-red-zone -fno-omit-frame-pointer \
+  -D_KERNEL_MODE -DARCH_x86_64 \
+  -I"$REPO_ROOT/addons/venus_display" \
+  -I"$HAIKU_TOP/headers/private/kernel" \
+  -I"$HAIKU_TOP/headers/private/system" \
+  -I"$HAIKU_TOP/headers/private/system/arch/x86_64" \
+  -I"$HAIKU_TOP/headers/private/shared" \
+  -I"$HAIKU_TOP/headers/os" \
+  -I"$HAIKU_TOP/headers/os/add-ons/graphics" \
+  -I"$HAIKU_TOP/headers/os/drivers" \
+  -I"/home/ltouati/.gemini/antigravity/worktrees/haiku-nvmm/reverse_venus_stack/headers/os/device" \
+  -I"$HAIKU_TOP/headers/os/device" \
+  -I"$HAIKU_TOP/headers/os/interface" \
+  -I"$HAIKU_TOP/headers/os/kernel" \
+  -I"$HAIKU_TOP/headers/os/storage" \
+  -I"$HAIKU_TOP/headers/os/support" \
+  -I"$HAIKU_TOP/headers/private/kernel/arch/x86" \
+  -I"$HAIKU_TOP/headers/private/libroot" \
+  -I"$HAIKU_OUT/objects/haiku/x86_64/common/system/kernel" \
+  -I"$HAIKU_TOP/headers/posix" \
+  -I"$HAIKU_TOP/headers" \
+  -o "$OBJ/venus_display.o"
+
+"$CC" -fno-strict-aliasing -fno-delete-null-pointer-checks \
+  -shared -nostdlib -Wl,--no-undefined -Wl,-soname=venus_display \
+  -Bsymbolic-functions -Wl,--hash-style=sysv -z max-page-size=0x1000 \
+  "$CRT_DIR/crtbeginS.o" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/system/glue/haiku_version_glue.o" \
+  "$OBJ/venus_display.o" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/system/kernel/kernel.so" \
+  "$GCC_SYSLIBS_DEVEL/develop/lib/libgcc-kernel.a" \
+  "$CRT_DIR/crtendS.o" \
+  -o "$STAGE/add-ons/kernel/drivers/bin/venus_display"
+ln -sfn ../../bin/venus_display "$STAGE/add-ons/kernel/drivers/dev/graphics/venus_display"
+
+echo "=== [7c/8] venus_display.accelerant (zero app_server internal deps!) ==="
+"$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
+  "${INC_NOBSD[@]}" \
+  -I"$REPO_ROOT/addons/venus_display" \
+  -I"$REPO_ROOT/addons/venus_display/accelerant" \
+  -Wl,-soname,venus_display.accelerant -Wl,--no-undefined \
+  "$REPO_ROOT/addons/venus_display/accelerant/venus_accelerant.cpp" \
+  "$REPO_ROOT/addons/venus_display/accelerant/hooks.cpp" \
+  "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lvenus_transport -lroot -lstdc++ \
+  -o "$STAGE/add-ons/accelerants/venus_display.accelerant"
 
 echo "=== [8/8] Verifying runtime symbols & building .hpkg ==="
 # Verify every undefined symbol in libvenus_hwinterface.so is exported by app_server or linked libs!

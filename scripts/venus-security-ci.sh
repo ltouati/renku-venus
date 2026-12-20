@@ -235,6 +235,10 @@ run_mode_c() {
 		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
 		"$REPO_ROOT/tests/venus_audio_route_test.c" \
 		-o "$out/venus_audio_route_test" -ldl -lpthread -lm
+	build_c venus_display_logic_test \
+		gcc $san -std=c11 $warn $inc_venus -I"$REPO_ROOT/addons/venus_display" \
+		"$REPO_ROOT/tests/venus_display_logic_test.c" \
+		-o "$out/venus_display_logic_test" -lm
 
 	# 2. venus_guestd (ASan+UBSan, PIE+Full RELRO), test VA-API shim & E2E tests
 	build_c venus_guestd_asan \
@@ -324,7 +328,7 @@ run_mode_c() {
 	local asan_noleak="detect_leaks=0:halt_on_error=1:abort_on_error=0"
 
 	# Existing pure-logic & unit regression tests (strict LSan)
-	for t in venus_boot_probe_test venus_audio_route_test; do
+	for t in venus_boot_probe_test venus_audio_route_test venus_display_logic_test; do
 		run_c_step "$t" 0 env ASAN_OPTIONS="$asan_strict" UBSAN_OPTIONS="$ubsan_opts" "$out/$t"
 	done
 

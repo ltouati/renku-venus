@@ -1,0 +1,370 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ *
+ * Pure portable logic for venus_display.accelerant (damage coalescing,
+ * present feedback timing, colour LUT/CTM/HDR wire packing, composition
+ * layer mapping, and brightness/mode helpers).
+ */
+#ifndef VENUS_DISPLAY_LOGIC_H
+#define VENUS_DISPLAY_LOGIC_H
+
+
+#ifndef __cplusplus
+#	include <stdbool.h>
+#endif
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <graphics/venus/venus_kms_wire.h>
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct venus_rect16 {
+	uint16_t	left;
+	uint16_t	top;
+	uint16_t	right;
+	uint16_t	bottom;
+};
+
+struct venus_damage_state {
+	bool		has_damage;
+	bool		full_frame;
+	bool		reporting_complete;
+	uint32_t	min_x;
+	uint32_t	min_y;
+	uint32_t	max_x;	/* exclusive */
+	uint32_t	max_y;	/* exclusive */
+};
+
+struct venus_present_tracker {
+	uint64_t	sequence;
+	int64_t		flip_time_us;
+	int64_t		refresh_interval_us;
+};
+
+struct venus_layer_input {
+	uint64_t			buffer;
+	struct venus_rect16	source;
+	struct venus_rect16	destination;
+	uint32_t			z_order;
+	uint8_t				alpha;
+	uint32_t			flags;
+	uint32_t			owner_ch;
+};
+
+
+static inline bool
+venus_float_is_finite(float v)
+{
+	return v == v && (v - v) == 0.0f;
+}
+
+static inline uint32_t
+venus_brightness_to_milli(float brightness)
+{
+	if (!venus_float_is_finite(brightness) || brightness >= 1.0f)
+		return 1001U;
+	if (brightness <= 0.0f)
+		return 1U;
+	uint32_t scaled = (uint32_t)(brightness * 1000.0f + 0.5f);
+	if (scaled > 1000U)
+		scaled = 1000U;
+	return scaled + 1U;
+}
+
+static inline int64_t
+venus_mode_refresh_interval_us(uint32_t refresh_mhz)
+{
+	if (refresh_mhz < 1000U || refresh_mhz > 1000000U)
+		return 16667LL;
+	return (int64_t)(1000000000ULL / (uint64_t)refresh_mhz);
+}
+
+static inline void
+venus_damage_init(struct venus_damage_state* st)
+{
+	if (st == NULL)
+		return;
+	memset(st, 0, sizeof(*st));
+	st->reporting_complete = false;
+	st->full_frame = true;
+}
+
+static inline void
+venus_damage_add_rects(struct venus_damage_state* st,
+	const struct venus_rect16* rects, uint32_t count,
+	uint32_t width, uint32_t height)
+{
+	if (st == NULL || rects == NULL || count == 0 || width == 0 || height == 0)
+		return;
+
+	for (uint32_t i = 0; i < count; i++) {
+		if (rects[i].left > rects[i].right || rects[i].top > rects[i].bottom)
+			continue;
+		uint32_t x0 = rects[i].left;
+		uint32_t y0 = rects[i].top;
+		uint32_t x1 = (uint32_t)rects[i].right + 1U;
+		uint32_t y1 = (uint32_t)rects[i].bottom + 1U;
+		if (x0 >= width || y0 >= height)
+			continue;
+		if (x1 > width)
+			x1 = width;
+		if (y1 > height)
+			y1 = height;
+		if (!st->has_damage) {
+			st->has_damage = true;
+			st->min_x = x0;
+			st->min_y = y0;
+			st->max_x = x1;
+			st->max_y = y1;
+		} else {
+			if (x0 < st->min_x)
+				st->min_x = x0;
+			if (y0 < st->min_y)
+				st->min_y = y0;
+			if (x1 > st->max_x)
+				st->max_x = x1;
+			if (y1 > st->max_y)
+				st->max_y = y1;
+		}
+	}
+}
+
+static inline void
+venus_damage_set_reporting(struct venus_damage_state* st, bool complete)
+{
+	if (st == NULL)
+		return;
+	bool became_complete = complete && !st->reporting_complete;
+	st->reporting_complete = complete;
+	if (!complete || became_complete)
+		st->full_frame = true;
+}
+
+static inline bool
+venus_damage_consume(struct venus_damage_state* st, uint32_t* dirty_x,
+	uint32_t* dirty_y, uint32_t* dirty_w, uint32_t* dirty_h)
+{
+	if (st == NULL || dirty_x == NULL || dirty_y == NULL
+		|| dirty_w == NULL || dirty_h == NULL) {
+		return false;
+	}
+
+	if (!st->reporting_complete || st->full_frame) {
+		*dirty_x = 0;
+		*dirty_y = 0;
+		*dirty_w = 0;
+		*dirty_h = 0;
+		st->has_damage = false;
+		st->full_frame = !st->reporting_complete;
+		return true;
+	}
+
+	if (!st->has_damage)
+		return false;
+
+	*dirty_x = st->min_x;
+	*dirty_y = st->min_y;
+	*dirty_w = st->max_x - st->min_x;
+	*dirty_h = st->max_y - st->min_y;
+	st->has_damage = false;
+	return true;
+}
+
+static inline void
+venus_present_record(struct venus_present_tracker* tr, uint64_t frame_seq,
+	uint64_t vblank_time_ns, int64_t fallback_now_us, uint32_t refresh_mhz)
+{
+	if (tr == NULL)
+		return;
+	tr->sequence = frame_seq;
+	tr->flip_time_us = (vblank_time_ns > 0)
+		? (int64_t)(vblank_time_ns / 1000ULL)
+		: fallback_now_us;
+	tr->refresh_interval_us = venus_mode_refresh_interval_us(refresh_mhz);
+}
+
+static inline bool
+venus_build_gamma_cmd(uint32_t output_id, const uint16_t* red,
+	const uint16_t* green, const uint16_t* blue, uint32_t entries,
+	struct venus_cmd_kms_set_color* out_cmd)
+{
+	if (out_cmd == NULL || output_id >= VENUS_KMS_MAX_OUTPUTS)
+		return false;
+
+	memset(out_cmd, 0, sizeof(*out_cmd));
+	out_cmd->output_id = output_id;
+	out_cmd->flags = VENUS_KMS_COLOR_SET_GAMMA;
+	out_cmd->lut_count = VENUS_KMS_GAMMA_LUT_ENTRIES;
+
+	if (entries == 0) {
+		for (uint32_t i = 0; i < VENUS_KMS_GAMMA_LUT_ENTRIES; i++) {
+			uint16_t v = (uint16_t)(i * 257U);
+			out_cmd->lut[i].red = v;
+			out_cmd->lut[i].green = v;
+			out_cmd->lut[i].blue = v;
+		}
+		return true;
+	}
+
+	if (entries != VENUS_KMS_GAMMA_LUT_ENTRIES
+		|| red == NULL || green == NULL || blue == NULL) {
+		return false;
+	}
+
+	for (uint32_t i = 0; i < VENUS_KMS_GAMMA_LUT_ENTRIES; i++) {
+		out_cmd->lut[i].red = red[i];
+		out_cmd->lut[i].green = green[i];
+		out_cmd->lut[i].blue = blue[i];
+	}
+	return true;
+}
+
+static inline uint64_t
+venus_float_to_drm_ctm(float val)
+{
+	uint64_t sign = 0;
+	double mag = (double)val;
+	if (mag < 0.0) {
+		sign = (1ULL << 63);
+		mag = -mag;
+	}
+	if (mag > 2147483647.0)
+		mag = 2147483647.0;
+	uint64_t fixed = (uint64_t)(mag * 4294967296.0 + 0.5);
+	fixed &= ~(1ULL << 63);
+	return sign | fixed;
+}
+
+static inline bool
+venus_build_ctm_cmd(uint32_t output_id, const float* matrix9,
+	struct venus_cmd_kms_set_color* out_cmd)
+{
+	if (out_cmd == NULL || output_id >= VENUS_KMS_MAX_OUTPUTS)
+		return false;
+
+	memset(out_cmd, 0, sizeof(*out_cmd));
+	out_cmd->output_id = output_id;
+	out_cmd->flags = VENUS_KMS_COLOR_SET_CTM;
+
+	if (matrix9 == NULL) {
+		out_cmd->ctm[0] = (1ULL << 32);
+		out_cmd->ctm[4] = (1ULL << 32);
+		out_cmd->ctm[8] = (1ULL << 32);
+		return true;
+	}
+
+	for (uint32_t i = 0; i < 9; i++) {
+		if (!venus_float_is_finite(matrix9[i]))
+			return false;
+		out_cmd->ctm[i] = venus_float_to_drm_ctm(matrix9[i]);
+	}
+	return true;
+}
+
+static inline bool
+venus_build_hdr_cmd(uint32_t output_id, bool has_metadata,
+	uint32_t transfer_function, uint16_t max_luminance,
+	uint16_t max_fall, struct venus_cmd_kms_set_color* out_cmd)
+{
+	if (out_cmd == NULL || output_id >= VENUS_KMS_MAX_OUTPUTS)
+		return false;
+
+	memset(out_cmd, 0, sizeof(*out_cmd));
+	out_cmd->output_id = output_id;
+	out_cmd->flags = VENUS_KMS_COLOR_SET_HDR;
+
+	if (!has_metadata || transfer_function == 0U) {
+		out_cmd->hdr.enabled = 0;
+		out_cmd->hdr.eotf = VENUS_HDR_EOTF_TRADITIONAL_SDR;
+		return true;
+	}
+
+	if (transfer_function == 1U) {
+		out_cmd->hdr.eotf = VENUS_HDR_EOTF_SMPTE_ST2084;
+	} else if (transfer_function == 2U) {
+		out_cmd->hdr.eotf = VENUS_HDR_EOTF_BT2100_HLG;
+	} else {
+		return false;
+	}
+
+	out_cmd->hdr.enabled = 1;
+	out_cmd->hdr.max_display_mastering_luminance = max_luminance;
+	out_cmd->hdr.max_cll = max_luminance;
+	out_cmd->hdr.max_fall = max_fall;
+	out_cmd->hdr.white_point_x = 15635;
+	out_cmd->hdr.white_point_y = 16450;
+	return true;
+}
+
+static inline bool
+venus_map_layers_to_overlays(const struct venus_layer_input* layers,
+	uint32_t count, struct venus_kms_overlay_rect* out_overlays,
+	uint32_t* out_count)
+{
+	if (out_overlays == NULL || out_count == NULL)
+		return false;
+	if (count > VENUS_KMS_MAX_OVERLAYS)
+		return false;
+	if (count == 0) {
+		*out_count = 0;
+		return true;
+	}
+	if (layers == NULL)
+		return false;
+
+	for (uint32_t i = 0; i < count; i++) {
+		if (layers[i].buffer == 0 || layers[i].buffer > 0xFFFFFFFFULL)
+			return false;
+		if (layers[i].source.left > layers[i].source.right
+			|| layers[i].source.top > layers[i].source.bottom
+			|| layers[i].destination.left > layers[i].destination.right
+			|| layers[i].destination.top > layers[i].destination.bottom) {
+			return false;
+		}
+		struct venus_kms_overlay_rect r;
+		memset(&r, 0, sizeof(r));
+		r.vk_image_id = (uint32_t)layers[i].buffer;
+		r.flags = layers[i].flags;
+		if (layers[i].alpha < 255U)
+			r.flags |= VENUS_KMS_OVERLAY_ALPHA_BLEND;
+		r.dst_x = (int32_t)layers[i].destination.left;
+		r.dst_y = (int32_t)layers[i].destination.top;
+		r.dst_w = (uint32_t)(layers[i].destination.right
+			- layers[i].destination.left) + 1U;
+		r.dst_h = (uint32_t)(layers[i].destination.bottom
+			- layers[i].destination.top) + 1U;
+		r.src_w = (uint32_t)(layers[i].source.right
+			- layers[i].source.left) + 1U;
+		r.src_h = (uint32_t)(layers[i].source.bottom
+			- layers[i].source.top) + 1U;
+		r.z_order = layers[i].z_order;
+		r.owner_ch = layers[i].owner_ch;
+		out_overlays[i] = r;
+	}
+
+	/* Insertion sort by z_order ascending (max 8 overlays). */
+	for (uint32_t i = 1; i < count; i++) {
+		struct venus_kms_overlay_rect key = out_overlays[i];
+		uint32_t j = i;
+		while (j > 0 && out_overlays[j - 1].z_order > key.z_order) {
+			out_overlays[j] = out_overlays[j - 1];
+			j--;
+		}
+		out_overlays[j] = key;
+	}
+
+	*out_count = count;
+	return true;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif	/* VENUS_DISPLAY_LOGIC_H */
