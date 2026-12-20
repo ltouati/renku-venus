@@ -14,6 +14,10 @@ on:
         options:
           - strict
           - ci
+      version:
+        description: 'Optional release tag override (default: 0.0.1 if untagged, else patch bump)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -22,15 +26,95 @@ concurrency:
   group: venus-security-${{ github.event.pull_request.number || github.ref_name }}
   cancel-in-progress: true
 
+env:
+  LINUX_VERSION: '6.12.13'
+  HPKG_ARCH: 'x86_64'
+  HPKG_VENDOR: 'intel'
+
 jobs:
-  venus-security:
-    name: Reverse Venus build & ASan/UBSan/TSan security gate (${{ inputs.mode || 'strict' }})
+  build-guest:
+    name: Build Linux guest kernel, kmod & initramfs
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Install guest kernel & initramfs build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc make bc bison flex cpio gzip zstd xz-utils \
+            libssl-dev libelf-dev curl \
+            libvulkan1 mesa-vulkan-drivers libvirglrenderer1
+          sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
+
+      - name: Restore cached guest kernel & renku_venus.ko
+        id: cache-guest-kernel
+        uses: actions/cache@v4
+        with:
+          path: /tmp/venus-guest-kernel-out
+          key: venus-guest-kernel-${{ env.LINUX_VERSION }}-${{ hashFiles('guest/linux_microvm_intel.config', 'guest/kmod/renku_venus.c', 'guest/kmod/Makefile') }}
+
+      - name: Build minimal Linux bzImage & renku_venus.ko
+        if: steps.cache-guest-kernel.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          MAJOR="${LINUX_VERSION%%.*}"
+          SRC_DIR="/tmp/linux-${LINUX_VERSION}"
+          OUT_DIR="/tmp/venus-guest-kernel-out"
+          mkdir -p "$OUT_DIR"
+
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/linux-${LINUX_VERSION}.tar.xz" \
+            -o "/tmp/linux-${LINUX_VERSION}.tar.xz"
+          tar -xf "/tmp/linux-${LINUX_VERSION}.tar.xz" -C /tmp
+
+          make -C "$SRC_DIR" allnoconfig
+          "$SRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$SRC_DIR" \
+            "$SRC_DIR/.config" "$GITHUB_WORKSPACE/guest/linux_microvm_intel.config"
+          make -C "$SRC_DIR" olddefconfig
+          make -C "$SRC_DIR" -j"$(nproc)" bzImage modules
+          make -C "$GITHUB_WORKSPACE/guest/kmod" KDIR="$SRC_DIR" all
+
+          cp "$SRC_DIR/arch/x86/boot/bzImage" "$OUT_DIR/bzImage"
+          cp "$GITHUB_WORKSPACE/guest/kmod/renku_venus.ko" "$OUT_DIR/renku_venus.ko"
+
+      - name: Build hardened guest initramfs
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/venus-guest-image
+          cp /tmp/venus-guest-kernel-out/bzImage /tmp/venus-guest-image/bzImage
+          ./guest/build-guest-initramfs.sh \
+            --kmod /tmp/venus-guest-kernel-out/renku_venus.ko \
+            /tmp/venus-guest-image/initramfs.cpio.gz
+          ls -lh /tmp/venus-guest-image/
+
+      - name: Upload guest image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: venus-guest-image
+          path: |
+            /tmp/venus-guest-image/bzImage
+            /tmp/venus-guest-image/initramfs.cpio.gz
+          retention-days: 7
+
+  venus-security:
+    name: Reverse Venus build, ASan/UBSan/TSan & QEMU Mode B2 tests (${{ inputs.mode || 'strict' }})
+    runs-on: ubuntu-latest
+    needs: [ build-guest ]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download guest image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: venus-guest-image
+          path: /tmp/venus-guest-image
 
       - name: Install runtime graphics, QEMU, and compiler dependencies
         run: |
@@ -45,7 +129,7 @@ jobs:
       - name: Build guest & transport libraries
         run: make all
 
-      - name: Run Reverse Venus security CI harness
+      - name: Run Reverse Venus security CI harness (Mode C + QEMU Mode B2)
         env:
           CI_MODE: ${{ inputs.mode || 'strict' }}
         run: |
@@ -53,6 +137,7 @@ jobs:
           mkdir -p /tmp/venus-sec-ci-work
           ./scripts/venus-security-ci.sh \
             --mode "${CI_MODE}" \
+            --guest-image-dir /tmp/venus-guest-image \
             --work-dir /tmp/venus-sec-ci-work
 
       - name: Upload security CI logs
@@ -64,5 +149,212 @@ jobs:
             /tmp/venus-sec-ci-work/sec_results.log
             /tmp/venus-sec-ci-work/mode_c/*.run.log
             /tmp/venus-sec-ci-work/mode_b2/serial_b2.log
+            /tmp/venus-sec-ci-work/mode_b2/serial_b2_sec24.log
           if-no-files-found: ignore
           retention-days: 7
+
+  package-hpkg:
+    name: Build Haiku .hpkg package
+    runs-on: ubuntu-latest
+    needs: [ build-guest, venus-security ]
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prev_tag: ${{ steps.version.outputs.prev_tag }}
+      should_release: ${{ steps.version.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Compute package version & tag gap
+        id: version
+        env:
+          OVERRIDE_VERSION: ${{ inputs.version || '' }}
+        run: |
+          set -euo pipefail
+          PREV_TAG="$(git tag --sort=-v:refname | head -n 1 || true)"
+          SHOULD_RELEASE="true"
+
+          if [ -n "$OVERRIDE_VERSION" ]; then
+            NEXT_VERSION="$OVERRIDE_VERSION"
+          elif [ -z "$PREV_TAG" ]; then
+            NEXT_VERSION="0.0.1"
+          else
+            COMMIT_GAP="$(git rev-list "${PREV_TAG}..HEAD" --count)"
+            if [ "$COMMIT_GAP" -eq 0 ]; then
+              NEXT_VERSION="${PREV_TAG#v}"
+              SHOULD_RELEASE="false"
+            else
+              BASE="${PREV_TAG#v}"
+              if [[ "$BASE" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+                NEXT_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+              else
+                echo "Error: cannot auto-bump non-semver tag '$PREV_TAG'; pass version input" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Version: ${NEXT_VERSION} (previous tag: ${PREV_TAG:-<none>}, should_release=${SHOULD_RELEASE})"
+
+      - name: Download guest image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: venus-guest-image
+          path: /tmp/venus-guest-image
+
+      - name: Install Haiku host package tool build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc g++ make nasm bison flex gawk texinfo \
+            zlib1g-dev libzstd-dev libcurl4-openssl-dev \
+            python3 git
+
+      - name: Restore cached Haiku host 'package' tool
+        id: cache-haiku-pkg-tool
+        uses: actions/cache@v4
+        with:
+          path: /tmp/haiku-host-tools/package
+          key: haiku-host-package-tool-renku-reverse-venus-v1-${{ runner.os }}
+
+      - name: Build Haiku host 'package' tool
+        if: steps.cache-haiku-pkg-tool.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/haiku-src /tmp/haiku-host-tools
+          git clone --depth=1 https://github.com/haiku/buildtools.git /tmp/haiku-src/buildtools
+          git clone --depth=1 --branch renku-reverse-venus https://github.com/ltouati/Source.git /tmp/haiku-src/haiku
+
+          make -C /tmp/haiku-src/buildtools/jam -j"$(nproc)"
+          JAM_BIN="$(find /tmp/haiku-src/buildtools/jam -type f -name jam -perm -u+x | head -n 1)"
+          sudo install -m 0755 "$JAM_BIN" /usr/local/bin/jam
+
+          mkdir -p /tmp/haiku-src/haiku/generated.x86_64
+          cd /tmp/haiku-src/haiku/generated.x86_64
+          ../configure --host-only
+          jam -q '<build>package'
+
+          PKG_BIN="$(find objects/linux -type f -path '*/tools/package/package' | head -n 1)"
+          test -x "$PKG_BIN"
+          install -m 0755 "$PKG_BIN" /tmp/haiku-host-tools/package
+
+      - name: Build Haiku .hpkg packages
+        env:
+          PKG_VER: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="/tmp/venus-hpkg-out"
+          mkdir -p "$OUT_DIR"
+
+          ./guest/build_guest_hpkg.sh \
+            --vendor "${HPKG_VENDOR}" \
+            --version "${PKG_VER}" \
+            --arch "${HPKG_ARCH}" \
+            --kernel /tmp/venus-guest-image/bzImage \
+            --initrd /tmp/venus-guest-image/initramfs.cpio.gz \
+            --kernel-desc "Linux ${LINUX_VERSION} guest kernel" \
+            --driver-desc "Hardened guest_init + venus_guestd + renku_venus.ko + Mesa Lavapipe" \
+            --package-bin /tmp/haiku-host-tools/package \
+            --outdir "$OUT_DIR"
+
+          ./guest/build_guest_hpkg.sh \
+            --meta \
+            --vendors "${HPKG_VENDOR}" \
+            --version "${PKG_VER}" \
+            --arch "${HPKG_ARCH}" \
+            --package-bin /tmp/haiku-host-tools/package \
+            --outdir "$OUT_DIR"
+
+          (cd "$OUT_DIR" && sha256sum *.hpkg > SHA256SUMS.txt)
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/SHA256SUMS.txt"
+
+      - name: Upload .hpkg artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: renku-venus-hpkg-${{ steps.version.outputs.version }}
+          path: |
+            /tmp/venus-hpkg-out/*.hpkg
+            /tmp/venus-hpkg-out/SHA256SUMS.txt
+          retention-days: 30
+
+  release:
+    name: Tag & publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [ package-hpkg ]
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') &&
+      needs.package-hpkg.outputs.should_release == 'true'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download .hpkg artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: renku-venus-hpkg-${{ needs.package-hpkg.outputs.version }}
+          path: /tmp/venus-release-assets
+
+      - name: Generate release notes comparing against last tag
+        env:
+          NEXT_TAG: ${{ needs.package-hpkg.outputs.version }}
+          PREV_TAG: ${{ needs.package-hpkg.outputs.prev_tag }}
+        run: |
+          set -euo pipefail
+          NOTES="/tmp/release-notes.md"
+          {
+            echo "## RenkuOS Reverse Venus ${NEXT_TAG}"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              echo "### Changes since \`${PREV_TAG}\`"
+              echo ""
+              git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (\`%h\`, %an)"
+              echo ""
+              echo ""
+              SHORTSTAT="$(git diff --shortstat "${PREV_TAG}..HEAD" || true)"
+              if [ -n "$SHORTSTAT" ]; then
+                echo "**Diff summary:** ${SHORTSTAT}"
+                echo ""
+              fi
+              echo "**Full Changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${NEXT_TAG}"
+            else
+              echo "Initial release \`${NEXT_TAG}\`."
+              echo ""
+              echo "### Included commits"
+              echo ""
+              git log --pretty=format:"- %s (\`%h\`, %an)"
+              echo ""
+            fi
+            echo ""
+            echo "### Artifacts"
+            echo ""
+            echo "| File | SHA-256 |"
+            echo "| --- | --- |"
+            while read -r hash file; do
+              echo "| \`${file}\` | \`${hash}\` |"
+            done < /tmp/venus-release-assets/SHA256SUMS.txt
+          } > "$NOTES"
+          cat "$NOTES"
+
+      - name: Create tag and publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.package-hpkg.outputs.version }}
+          name: "RenkuOS Reverse Venus ${{ needs.package-hpkg.outputs.version }}"
+          body_path: /tmp/release-notes.md
+          make_latest: "true"
+          files: |
+            /tmp/venus-release-assets/*.hpkg
+            /tmp/venus-release-assets/SHA256SUMS.txt

@@ -7,13 +7,14 @@
 # for booting inside RenkuOS gpu_microvm.
 #
 # Usage:
-#   build-guest-initramfs.sh [--hw-drivers] [--gpu auto|discrete|integrated|cpu] [OUT_CPIO]
+#   build-guest-initramfs.sh [--hw-drivers] [--gpu auto|discrete|integrated|cpu] [--kmod <renku_venus.ko>] [OUT_CPIO]
 
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HW_DRIVERS=0
 GPU_MODE="auto"
+KMOD_PATH=""
 OUT_CPIO=""
 
 while [ $# -gt 0 ]; do
@@ -36,8 +37,16 @@ while [ $# -gt 0 ]; do
 			esac
 			shift 2
 			;;
+		--kmod)
+			if [ $# -lt 2 ]; then
+				echo "Error: --kmod requires a path" >&2
+				exit 1
+			fi
+			KMOD_PATH="$2"
+			shift 2
+			;;
 		-h|--help)
-			echo "Usage: $0 [--hw-drivers] [--gpu auto|discrete|integrated|cpu] [OUT_CPIO]"
+			echo "Usage: $0 [--hw-drivers] [--gpu auto|discrete|integrated|cpu] [--kmod <renku_venus.ko>] [OUT_CPIO]"
 			exit 0
 			;;
 		*)
@@ -123,6 +132,16 @@ if [ "$HW_DRIVERS" = "1" ]; then
 			cp "$icd" "$STAGE/usr/share/vulkan/icd.d/"
 		fi
 	done
+fi
+
+if [ -n "$KMOD_PATH" ]; then
+	if [ ! -f "$KMOD_PATH" ]; then
+		echo "Error: --kmod '$KMOD_PATH' not found" >&2
+		exit 1
+	fi
+	mkdir -p "$STAGE/lib/modules"
+	cp "$KMOD_PATH" "$STAGE/lib/modules/renku_venus.ko"
+	chmod 0644 "$STAGE/lib/modules/renku_venus.ko"
 fi
 
 # Hardened production initramfs: minimal static C /init with zero BusyBox/sh
