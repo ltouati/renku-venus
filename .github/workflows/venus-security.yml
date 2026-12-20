@@ -222,8 +222,10 @@ jobs:
         id: cache-haiku-pkg-tool
         uses: actions/cache@v4
         with:
-          path: /tmp/haiku-host-tools
-          key: haiku-host-package-tool-renku-reverse-venus-v2-${{ runner.os }}
+          path: |
+            /tmp/haiku-host-tools
+            /tmp/haiku-src/haiku/data/system/data/licenses
+          key: haiku-host-package-tool-renku-reverse-venus-v3-${{ runner.os }}
 
       - name: Build Haiku host 'package' tool
         if: steps.cache-haiku-pkg-tool.outputs.cache-hit != 'true'
@@ -253,6 +255,11 @@ jobs:
           LD_LIBRARY_PATH: /tmp/haiku-host-tools/lib
         run: |
           set -euo pipefail
+          # libpackage_build.so embeds HAIKU_BUILD_SYSTEM_DATA_DIRECTORY as
+          # /tmp/haiku-src/haiku/generated.x86_64/../data/system/data; ensure
+          # the intermediate directory exists on cache hits.
+          mkdir -p /tmp/haiku-src/haiku/generated.x86_64
+          test -d /tmp/haiku-src/haiku/generated.x86_64/../data/system/data/licenses
           OUT_DIR="/tmp/venus-hpkg-out"
           mkdir -p "$OUT_DIR"
 
