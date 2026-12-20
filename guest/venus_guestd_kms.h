@@ -206,7 +206,7 @@ struct kms_drm_event_vblank {
 #define KMS_DRM_FORMAT_XRGB8888			0x34325258U
 #define KMS_DRM_FORMAT_XRGB2101010		0x30335258U
 #define KMS_VK_FORMAT_A2R10G10B10_UNORM_PACK32	58
-#define KMS_DMABUF_SLOTS			2U
+#define KMS_DMABUF_SLOTS			3U
 
 /* Linux DRM UAPI color management & HDR metadata structs */
 struct kms_drm_color_lut {
@@ -1950,9 +1950,10 @@ retry_format:
 	o->dmabuf_next = 0;
 	o->dmabuf_10bit = use_10bit;
 	o->dmabuf_active = true;
-	fprintf(stderr, "venus_guestd: zero-readback DMA-BUF scanout ready out[%u] %ux%u %s (fb=%u,%u)\n",
+	fprintf(stderr, "venus_guestd: zero-readback DMA-BUF scanout ready out[%u] %ux%u %s (fb=%u,%u,%u)\n",
 		o->output_id, w, h, use_10bit ? "XRGB2101010" : "XRGB8888",
-		o->dmabuf_slots[0].fb_id, o->dmabuf_slots[1].fb_id);
+		o->dmabuf_slots[0].fb_id, o->dmabuf_slots[1].fb_id,
+		o->dmabuf_slots[2].fb_id);
 	return true;
 
 fail:
@@ -3229,6 +3230,8 @@ kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 				copy_buf_off = sb->scanout_offset;
 				if (sb->scanout_shm_map != NULL &&
 				    sb->scanout_vk_buf_ptr != NULL) {
+					if (guestd_vk_has_in_flight(g))
+						(void)guestd_vk_drain_in_flight(g);
 					const uint8_t *sp = (const uint8_t *)sb->scanout_shm_map
 						+ sb->scanout_offset;
 					uint8_t *dp = (uint8_t *)sb->scanout_vk_buf_ptr;
@@ -3772,6 +3775,16 @@ guestd_handle_kms_hotplug_test(struct guestd_state *g,
 	send_generic_reply(g, req, VENUS_ERR_INVALID);
 }
 
+/* Helper: TSan-safe drain of in-flight GPU work before CPU overwrites staging/SSBO */
+static void
+guestd_kms_drain_vk_if_in_flight(struct guestd_state *g)
+{
+	pthread_mutex_lock(&g->vk_lock);
+	if (guestd_vk_has_in_flight(g))
+		(void)guestd_vk_drain_in_flight(g);
+	pthread_mutex_unlock(&g->vk_lock);
+}
+
 /* Helper: GPU-scale src_img onto dst_out's next DMA-BUF scanout slot and flip */
 static void
 kms_mirror_vk_to_output(struct guestd_state *g, struct kms_state *k,
@@ -3784,8 +3797,6 @@ kms_mirror_vk_to_output(struct guestd_state *g, struct kms_state *k,
 		return;
 
 	struct kms_dmabuf_slot *slot = &dst_out->dmabuf_slots[dst_out->dmabuf_next];
-	if (dst_out->drm_flip_pending)
-		kms_drain_drm_events_for(k, 50, dst_out);
 
 	struct vk_funcs *vk = &g->vk;
 	if (vk->CmdBlitImage == NULL)
@@ -3796,6 +3807,8 @@ kms_mirror_vk_to_output(struct guestd_state *g, struct kms_state *k,
 		&vp_x, &vp_y, &vp_w, &vp_h);
 
 	pthread_mutex_lock(&g->vk_lock);
+	if (guestd_vk_has_in_flight(g))
+		(void)guestd_vk_drain_in_flight(g);
 	VkCommandBuffer cb = NULL;
 	VkResult vr = guestd_vk_begin_reusable(g, &cb);
 	if (vr == VK_SUCCESS) {
@@ -3979,7 +3992,10 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				kms_slot_mark_full(&o->dmabuf_slots[si]);
 		}
 		const uint8_t *shm_src = ch0_shm + cmd.desktop_shm_offset;
+		bool vk_cpu_drained = false;
 		if (!overlay_only) {
+			guestd_kms_drain_vk_if_in_flight(g);
+			vk_cpu_drained = true;
 			uint8_t *stg_dst = (uint8_t *)k->stg_ptr;
 			for (uint32_t y = 0; y < dh; y++) {
 				memcpy(stg_dst + (size_t)y * dw * 4U,
@@ -3987,8 +4003,6 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					(size_t)dw * 4U);
 			}
 		}
-		if (flip_slot != NULL && o->drm_flip_pending)
-			kms_drain_drm_events_for(k, 50, o);
 
 		if (flip_slot != NULL) {
 			bool ov_geom_changed = (cmd.overlay_count != o->last_overlay_count)
@@ -4113,6 +4127,10 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					if (hit) {
 						slice_has_alpha[s] = k->underlay_cache[s].has_alpha;
 					} else {
+						if (!vk_cpu_drained) {
+							guestd_kms_drain_vk_if_in_flight(g);
+							vk_cpu_drained = true;
+						}
 						uint32_t *hdr_u32 = (uint32_t *)((uint8_t *)k->underlay_ssbo_ptr
 							+ slice_offsets[s]);
 						hdr_u32[0] = slices[s].x;
@@ -4167,7 +4185,8 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				memset(&mb, 0, sizeof(mb));
 				mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 				mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | 0x100U;
-				mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+				mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT
+					| VK_ACCESS_TRANSFER_WRITE_BIT;
 				vk->CmdPipelineBarrier(cb,
 					0x400U | VK_PIPELINE_STAGE_TRANSFER_BIT,
 					VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
@@ -4500,8 +4519,14 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			} /* end !fullscreen_bypass */
 			vr = vk->EndCommandBuffer(cb);
 		}
-		if (vr == VK_SUCCESS)
-			vr = guestd_vk_submit_reusable(g);
+		if (vr == VK_SUCCESS) {
+			if (venus_kms_can_async_submit(flip_slot != NULL, want_crc,
+					want_readback_to_drm)) {
+				vr = guestd_vk_submit_reusable_async(g);
+			} else {
+				vr = guestd_vk_submit_reusable(g);
+			}
+		}
 		pthread_mutex_unlock(&g->vk_lock);
 
 		if (vr == VK_SUCCESS) {
@@ -4706,6 +4731,8 @@ guestd_handle_kms_capture_frame(struct guestd_state *g,
 
 	struct vk_funcs *vk = &g->vk;
 	pthread_mutex_lock(&g->vk_lock);
+	if (guestd_vk_has_in_flight(g))
+		(void)guestd_vk_drain_in_flight(g);
 	VkCommandBuffer cb = NULL;
 	VkResult vr = guestd_vk_begin_reusable(g, &cb);
 	if (vr == VK_SUCCESS) {

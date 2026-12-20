@@ -339,8 +339,7 @@ present_thread_entry(void* arg)
 		bigtime_t timeout;
 		pthread_mutex_lock(&st->state_lock);
 		bool complete = st->damage.reporting_complete;
-		bool hasOverlays = st->overlay_count > 0;
-		timeout = (complete && !hasOverlays)
+		timeout = complete
 			? 100000LL
 			: venus_mode_refresh_interval_us(st->refresh_mhz);
 		pthread_mutex_unlock(&st->state_lock);

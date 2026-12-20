@@ -330,10 +330,10 @@ test_async_overlay_present_and_owner_cache(void)
 		&dx, &dy, &dw, &dh, &overlay_only));
 	CHECK(overlay_only && dx == 0 && dy == 0 && dw == 0 && dh == 0);
 
-	/* Active overlay refresh tick with zero 2D damage -> overlay_only=true */
-	CHECK(venus_damage_consume_for_present(&dmg, false, true,
+	/* Paused/idle overlay with overlays_dirty=false and zero 2D damage -> zero-wake skip */
+	CHECK(!venus_damage_consume_for_present(&dmg, false, true,
 		&dx, &dy, &dw, &dh, &overlay_only));
-	CHECK(overlay_only && dw == 0 && dh == 0);
+	CHECK(!overlay_only);
 
 	/* When 2D damage IS present alongside overlays -> exact 2D dirty rect, overlay_only=false */
 	struct venus_rect16 r = { 10, 20, 49, 79 };
@@ -415,6 +415,44 @@ test_underlay_ssbo_cache_and_alpha_scan(void)
 		8U * 4U, 2, 2, 4, 4, (uint8_t*)ssbo);
 	CHECK(has_alpha);
 	CHECK(ssbo[2 * 4 + 1] == 0x01000000U);
+
+	/* Fused SSE2 copy+alpha-OR across odd/unaligned widths and tail lanes */
+	static const uint32_t widths[] = { 1, 2, 3, 4, 5, 7, 8, 13, 16, 17 };
+	uint32_t wide_src[2 * 24];
+	uint32_t wide_dst[2 * 24 + 2];
+	const uint32_t kGuard = 0xDEADBEEFU;
+	for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+		uint32_t w = widths[wi];
+		for (uint32_t ux = 0; ux < 4; ux++) {
+			for (uint32_t i = 0; i < 48; i++)
+				wide_src[i] = 0x00123400U | i; /* alpha=0, non-zero RGB */
+			for (uint32_t i = 0; i < 50; i++)
+				wide_dst[i] = kGuard;
+
+			/* All alpha=0 -> false, exact pixel copy, sentinels untouched */
+			bool a = venus_underlay_copy_scan_alpha((const uint8_t*)wide_src,
+				24U * 4U, ux, 0, w, 2, (uint8_t*)(wide_dst + 1));
+			CHECK(!a);
+			CHECK(wide_dst[0] == kGuard);
+			CHECK(wide_dst[1 + w * 2U] == kGuard);
+			CHECK(wide_dst[1] == wide_src[ux]);
+			CHECK(wide_dst[1 + w * 2U - 1U] == wide_src[24U + ux + w - 1U]);
+
+			/* Single non-zero alpha in the very last (tail) pixel -> true */
+			wide_src[24U + ux + w - 1U] |= 0x01000000U;
+			a = venus_underlay_copy_scan_alpha((const uint8_t*)wide_src,
+				24U * 4U, ux, 0, w, 2, (uint8_t*)(wide_dst + 1));
+			CHECK(a);
+			CHECK(wide_dst[1 + w * 2U - 1U] == wide_src[24U + ux + w - 1U]);
+		}
+	}
+
+	/* Async GPU KMS submit predicate */
+	CHECK(venus_kms_can_async_submit(true, false, false));
+	CHECK(!venus_kms_can_async_submit(false, false, false));
+	CHECK(!venus_kms_can_async_submit(true, true, false));
+	CHECK(!venus_kms_can_async_submit(true, false, true));
+	CHECK(!venus_kms_can_async_submit(true, true, true));
 
 	/* Opt #2: 1:1 direct copy predicate */
 	CHECK(venus_overlay_can_direct_copy(640, 480, 100, 100, 640, 480,

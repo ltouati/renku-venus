@@ -13,6 +13,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__SSE2__)
+#	include <emmintrin.h>
+#endif
 
 #include <graphics/venus/venus_kms_wire.h>
 
@@ -71,8 +74,9 @@ venus_underlay_cache_hit(bool cache_valid, uint32_t cache_out_id,
 
 /*
  * Copies the BGRA8888 sub-rect [ux0..ux0+uw) x [uy0..uy0+uh) from desktop SHM
- * into dst_rgba (tightly packed uw*4 stride) in a single pass, returning true
- * iff at least one pixel has a non-zero alpha byte (top byte of LE uint32).
+ * into dst_rgba (tightly packed uw*4 stride) in a single fused pass without
+ * reading back from dst_rgba (critical when dst_rgba is WC GPU SSBO memory),
+ * returning true iff at least one pixel has a non-zero alpha byte.
  */
 static inline bool
 venus_underlay_copy_scan_alpha(const uint8_t* shm_src, uint32_t desktop_stride,
@@ -82,16 +86,35 @@ venus_underlay_copy_scan_alpha(const uint8_t* shm_src, uint32_t desktop_stride,
 		return false;
 	uint32_t alpha_or = 0U;
 	const size_t row_bytes = (size_t)uw * 4U;
+#if defined(__SSE2__)
+	__m128i alpha_vec = _mm_setzero_si128();
+#endif
 	for (uint32_t y = 0U; y < uh; y++) {
 		const uint8_t* srow = shm_src
 			+ (size_t)(uy0 + y) * (size_t)desktop_stride
 			+ (size_t)ux0 * 4U;
 		uint8_t* drow = dst_rgba + (size_t)y * row_bytes;
-		memcpy(drow, srow, row_bytes);
-		const uint32_t* px = (const uint32_t*)drow;
-		for (uint32_t x = 0U; x < uw; x++)
-			alpha_or |= px[x];
+		uint32_t x = 0U;
+#if defined(__SSE2__)
+		for (; x + 4U <= uw; x += 4U) {
+			__m128i v;
+			memcpy(&v, srow + (size_t)x * 4U, sizeof(v));
+			memcpy(drow + (size_t)x * 4U, &v, sizeof(v));
+			alpha_vec = _mm_or_si128(alpha_vec, v);
+		}
+#endif
+		for (; x < uw; x++) {
+			uint32_t px;
+			memcpy(&px, srow + (size_t)x * 4U, sizeof(px));
+			memcpy(drow + (size_t)x * 4U, &px, sizeof(px));
+			alpha_or |= px;
+		}
 	}
+#if defined(__SSE2__)
+	uint32_t lanes[4];
+	memcpy(lanes, &alpha_vec, sizeof(lanes));
+	alpha_or |= lanes[0] | lanes[1] | lanes[2] | lanes[3];
+#endif
 	return (alpha_or & 0xFF000000U) != 0U;
 }
 
@@ -212,6 +235,19 @@ venus_can_fullscreen_direct_bypass(bool dmabuf_ready, bool exact_1x,
 	return dst_x == 0 && dst_y == 0
 		&& dst_w == desktop_w && dst_h == desktop_h
 		&& desktop_w > 0U && desktop_h > 0U;
+}
+
+/*
+ * Returns true when a KMS GPU present can submit asynchronously without
+ * stalling the CPU on vkWaitForFences under vk_lock: DMA-BUF scanout relies on
+ * kernel dma_resv implicit synchronization, whereas CRC or dumb-buffer CPU
+ * readback requires the GPU copy into k->stg_ptr to finish before returning.
+ */
+static inline bool
+venus_kms_can_async_submit(bool dmabuf_ready, bool want_crc,
+	bool want_readback_to_drm)
+{
+	return dmabuf_ready && !want_crc && !want_readback_to_drm;
 }
 
 #ifdef __cplusplus
