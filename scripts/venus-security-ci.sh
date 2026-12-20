@@ -620,11 +620,11 @@ EOF
 	local t0 t1 rc_sec24=0
 	t0="$(ms_now)"
 	timeout -k 5 90 qemu-system-x86_64 \
-		-machine q35 -accel tcg,thread=multi -smp "$(nproc)" \
+		-machine q35 -accel tcg,thread=multi -cpu max -smp "$(nproc)" \
 		-m 512 -display none -monitor none -nic none -no-reboot \
 		-kernel "$bzimage" \
 		-initrd "$out/combined.cpio.gz" \
-		-append "console=ttyS0,115200 rdinit=/sec24_boot quiet panic=-1" \
+		-append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/sec24_boot quiet panic=-1" \
 		-object memory-backend-ram,id=shm0,size=16M \
 		-device ivshmem-plain,memdev=shm0 \
 		-serial file:"$log_sec24" </dev/null || rc_sec24=$?
@@ -646,11 +646,11 @@ EOF
 	local rc=0
 	t0="$(ms_now)"
 	timeout -k 5 90 qemu-system-x86_64 \
-		-machine q35 -accel tcg,thread=multi -smp "$(nproc)" \
+		-machine q35 -accel tcg,thread=multi -cpu max -smp "$(nproc)" \
 		-m 512 -display none -monitor none -nic none -no-reboot \
 		-kernel "$bzimage" \
 		-initrd "$out/combined.cpio.gz" \
-		-append "console=ttyS0,115200 rdinit=/sec_b2_runner quiet panic=-1" \
+		-append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/sec_b2_runner quiet panic=-1" \
 		-object memory-backend-ram,id=shm0,size=16M \
 		-device ivshmem-plain,memdev=shm0 \
 		-serial file:"$log" </dev/null || rc=$?

@@ -873,9 +873,9 @@ main(int argc, char **argv)
 			perror("execl venus_guestd");
 			_exit(127);
 		}
-		/* Wait up to 3s for loopback socket to appear */
+		/* Wait up to 10s for loopback socket to appear */
 		bool ready = false;
-		for (int i = 0; i < 150; i++) {
+		for (int i = 0; i < 500; i++) {
 			struct stat st;
 			if (stat(tmp_sock, &st) == 0) {
 				ready = true;

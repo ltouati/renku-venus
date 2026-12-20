@@ -59,6 +59,7 @@ done
 OUT_CPIO="${OUT_CPIO:-$SCRIPT_DIR/venus-guest-initramfs.cpio.gz}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
+chmod 0755 "$STAGE"
 
 make -C "$SCRIPT_DIR" venus_guestd
 
