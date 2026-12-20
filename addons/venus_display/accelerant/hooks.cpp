@@ -97,6 +97,8 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)venus_validate_layer_buffer;
 		case RENKU_ACC_COMMIT_LAYERS:
 			return (void*)venus_commit_layers;
+		case RENKU_ACC_CAPTURE_FRAME:
+			return (void*)venus_capture_frame;
 	}
 
 	return NULL;

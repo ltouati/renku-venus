@@ -402,6 +402,8 @@ struct kms_output {
 	/* Persistent GPU VRAM scanout target (zero-readback 2D + 3D composite) */
 	VkImage scanout_img;
 	VkDeviceMemory scanout_mem;
+	VkImageView scanout_view;
+	VkFramebuffer scanout_fb;
 	uint32_t scanout_w;
 	uint32_t scanout_h;
 	bool scanout_initialized;
@@ -484,6 +486,18 @@ struct kms_state {
 	VkDeviceMemory stg_mem;
 	void *stg_ptr;
 	VkDeviceSize stg_cap;
+
+	/* Device-wide Vulkan 1.0 SRC_OVER pipeline for desktop-over-underlay blend */
+	VkRenderPass underlay_rp;
+	uint64_t underlay_dsl;
+	uint64_t underlay_dpool;
+	uint64_t underlay_dset;
+	VkPipelineLayout underlay_pl;
+	VkPipeline underlay_pipe;
+	VkBuffer underlay_ssbo;
+	VkDeviceMemory underlay_ssbo_mem;
+	void *underlay_ssbo_ptr;
+	VkDeviceSize underlay_ssbo_cap;
 };
 
 static const char *
@@ -2090,6 +2104,14 @@ kms_destroy_output_vk(struct guestd_state *g, struct kms_output *o)
 	pthread_mutex_lock(&g->vk_lock);
 	if (vk->DeviceWaitIdle != NULL)
 		vk->DeviceWaitIdle(g->vk_device);
+	if (o->scanout_fb != 0) {
+		vk->DestroyFramebuffer(g->vk_device, o->scanout_fb, NULL);
+		o->scanout_fb = 0;
+	}
+	if (o->scanout_view != 0) {
+		vk->DestroyImageView(g->vk_device, o->scanout_view, NULL);
+		o->scanout_view = 0;
+	}
 	if (o->scanout_img != 0) {
 		vk->DestroyImage(g->vk_device, o->scanout_img, NULL);
 		o->scanout_img = 0;
@@ -2102,6 +2124,52 @@ kms_destroy_output_vk(struct guestd_state *g, struct kms_output *o)
 	o->scanout_w = 0;
 	o->scanout_h = 0;
 	o->scanout_initialized = false;
+}
+
+static void
+kms_destroy_underlay_vk(struct guestd_state *g, struct kms_state *k)
+{
+	if (g == NULL || !g->vk_ready || k == NULL)
+		return;
+	struct vk_funcs *vk = &g->vk;
+	pthread_mutex_lock(&g->vk_lock);
+	if (vk->DeviceWaitIdle != NULL)
+		vk->DeviceWaitIdle(g->vk_device);
+	if (k->underlay_pipe != 0) {
+		vk->DestroyPipeline(g->vk_device, k->underlay_pipe, NULL);
+		k->underlay_pipe = 0;
+	}
+	if (k->underlay_pl != 0) {
+		vk->DestroyPipelineLayout(g->vk_device, k->underlay_pl, NULL);
+		k->underlay_pl = 0;
+	}
+	if (k->underlay_dpool != 0 && vk->DestroyDescriptorPool != NULL) {
+		vk->DestroyDescriptorPool(g->vk_device, k->underlay_dpool, NULL);
+		k->underlay_dpool = 0;
+		k->underlay_dset = 0;
+	}
+	if (k->underlay_dsl != 0 && vk->DestroyDescriptorSetLayout != NULL) {
+		vk->DestroyDescriptorSetLayout(g->vk_device, k->underlay_dsl, NULL);
+		k->underlay_dsl = 0;
+	}
+	if (k->underlay_rp != 0) {
+		vk->DestroyRenderPass(g->vk_device, k->underlay_rp, NULL);
+		k->underlay_rp = 0;
+	}
+	if (k->underlay_ssbo_ptr != NULL && k->underlay_ssbo_mem != 0) {
+		vk->UnmapMemory(g->vk_device, k->underlay_ssbo_mem);
+		k->underlay_ssbo_ptr = NULL;
+	}
+	if (k->underlay_ssbo != 0) {
+		vk->DestroyBuffer(g->vk_device, k->underlay_ssbo, NULL);
+		k->underlay_ssbo = 0;
+	}
+	if (k->underlay_ssbo_mem != 0) {
+		vk->FreeMemory(g->vk_device, k->underlay_ssbo_mem, NULL);
+		k->underlay_ssbo_mem = 0;
+	}
+	pthread_mutex_unlock(&g->vk_lock);
+	k->underlay_ssbo_cap = 0;
 }
 
 static void
@@ -2584,6 +2652,7 @@ guestd_kms_destroy(struct guestd_state *g)
 	kms_publish_kdl_scanout(g, k, -1, 0, 0, 0, 0);
 	for (uint32_t i = 0; i < VENUS_KMS_MAX_OUTPUTS; i++)
 		kms_teardown_output(g, k, &k->outputs[i], false);
+	kms_destroy_underlay_vk(g, k);
 	kms_destroy_staging(g, k);
 	if (k->kdl_disp_mmio != NULL) {
 		munmap((void *)(uintptr_t)k->kdl_disp_mmio, 0x4000);
@@ -2629,7 +2698,8 @@ kms_ensure_vk_targets(struct guestd_state *g, struct kms_state *k,
 		ici.arrayLayers = 1;
 		ici.samples = VK_SAMPLE_COUNT_1_BIT;
 		ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-		ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+			| VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 		ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 		ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -2712,6 +2782,568 @@ kms_ensure_vk_targets(struct guestd_state *g, struct kms_state *k,
 		k->stg_cap = bytes;
 	}
 	return true;
+}
+
+/*
+ * Precompiled Vulkan 1.0 SPIR-V shaders for premultiplied SRC_OVER blending
+ * of the 2D desktop buffer on top of underlay composition layers in VRAM.
+ */
+static const uint32_t kUnderlayBlendVS[134] = {
+	0x07230203U, 0x00010000U, 0x00000000U, 0x00000020U, 0x00000000U, 0x00020011U,
+	0x00000001U, 0x0003000EU, 0x00000000U, 0x00000001U, 0x0007000FU, 0x00000000U,
+	0x00000004U, 0x6E69616DU, 0x00000000U, 0x00000010U, 0x00000013U, 0x00040047U,
+	0x00000010U, 0x0000000BU, 0x0000002AU, 0x00040047U, 0x00000013U, 0x0000000BU,
+	0x00000000U, 0x00020013U, 0x00000002U, 0x00030021U, 0x00000003U, 0x00000002U,
+	0x00040015U, 0x00000007U, 0x00000020U, 0x00000001U, 0x00030016U, 0x00000008U,
+	0x00000020U, 0x00040017U, 0x00000009U, 0x00000008U, 0x00000004U, 0x00040020U,
+	0x0000000FU, 0x00000001U, 0x00000007U, 0x00040020U, 0x00000012U, 0x00000003U,
+	0x00000009U, 0x0004002BU, 0x00000007U, 0x0000000AU, 0x00000001U, 0x0004002BU,
+	0x00000007U, 0x0000000BU, 0x00000002U, 0x0004002BU, 0x00000008U, 0x0000000CU,
+	0x00000000U, 0x0004002BU, 0x00000008U, 0x0000000DU, 0x3F800000U, 0x0004003BU,
+	0x0000000FU, 0x00000010U, 0x00000001U, 0x0004003BU, 0x00000012U, 0x00000013U,
+	0x00000003U, 0x00050036U, 0x00000002U, 0x00000004U, 0x00000000U, 0x00000003U,
+	0x000200F8U, 0x00000005U, 0x0004003DU, 0x00000007U, 0x00000014U, 0x00000010U,
+	0x000500C7U, 0x00000007U, 0x00000015U, 0x00000014U, 0x0000000AU, 0x000500C4U,
+	0x00000007U, 0x00000016U, 0x00000015U, 0x0000000BU, 0x0004006FU, 0x00000008U,
+	0x00000017U, 0x00000016U, 0x00050083U, 0x00000008U, 0x00000018U, 0x00000017U,
+	0x0000000DU, 0x000500C7U, 0x00000007U, 0x00000019U, 0x00000014U, 0x0000000BU,
+	0x000500C4U, 0x00000007U, 0x0000001AU, 0x00000019U, 0x0000000AU, 0x0004006FU,
+	0x00000008U, 0x0000001BU, 0x0000001AU, 0x00050083U, 0x00000008U, 0x0000001CU,
+	0x0000001BU, 0x0000000DU, 0x00070050U, 0x00000009U, 0x0000001DU, 0x00000018U,
+	0x0000001CU, 0x0000000CU, 0x0000000DU, 0x0003003EU, 0x00000013U, 0x0000001DU,
+	0x000100FDU, 0x00010038U,
+};
+
+static const uint32_t kUnderlayBlendFS[323] = {
+	0x07230203U, 0x00010000U, 0x00000000U, 0x0000004CU, 0x00000000U, 0x00020011U,
+	0x00000001U, 0x0003000EU, 0x00000000U, 0x00000001U, 0x0007000FU, 0x00000004U,
+	0x00000004U, 0x6E69616DU, 0x00000000U, 0x00000014U, 0x00000016U, 0x00030010U,
+	0x00000004U, 0x00000007U, 0x00040047U, 0x0000000AU, 0x00000006U, 0x00000004U,
+	0x00050048U, 0x0000000BU, 0x00000000U, 0x00000023U, 0x00000000U, 0x00040048U,
+	0x0000000BU, 0x00000000U, 0x00000018U, 0x00030047U, 0x0000000BU, 0x00000003U,
+	0x00040047U, 0x0000000DU, 0x00000022U, 0x00000000U, 0x00040047U, 0x0000000DU,
+	0x00000021U, 0x00000000U, 0x00040047U, 0x00000014U, 0x0000000BU, 0x0000000FU,
+	0x00040047U, 0x00000016U, 0x0000001EU, 0x00000000U, 0x00020013U, 0x00000002U,
+	0x00030021U, 0x00000003U, 0x00000002U, 0x00040015U, 0x00000006U, 0x00000020U,
+	0x00000000U, 0x00040015U, 0x00000007U, 0x00000020U, 0x00000001U, 0x00030016U,
+	0x00000008U, 0x00000020U, 0x00040017U, 0x00000009U, 0x00000008U, 0x00000004U,
+	0x0003001DU, 0x0000000AU, 0x00000006U, 0x0003001EU, 0x0000000BU, 0x0000000AU,
+	0x00040020U, 0x0000000CU, 0x00000002U, 0x0000000BU, 0x00040020U, 0x0000000EU,
+	0x00000002U, 0x00000006U, 0x00040020U, 0x00000013U, 0x00000001U, 0x00000009U,
+	0x00040020U, 0x00000015U, 0x00000003U, 0x00000009U, 0x0004002BU, 0x00000007U,
+	0x00000019U, 0x00000000U, 0x0004002BU, 0x00000006U, 0x0000001AU, 0x00000000U,
+	0x0004002BU, 0x00000006U, 0x0000001BU, 0x00000001U, 0x0004002BU, 0x00000006U,
+	0x0000001CU, 0x00000002U, 0x0004002BU, 0x00000006U, 0x0000001DU, 0x00000004U,
+	0x0004002BU, 0x00000006U, 0x0000001EU, 0x00000008U, 0x0004002BU, 0x00000006U,
+	0x0000001FU, 0x00000010U, 0x0004002BU, 0x00000006U, 0x00000020U, 0x00000018U,
+	0x0004002BU, 0x00000006U, 0x00000021U, 0x000000FFU, 0x0004002BU, 0x00000008U,
+	0x00000022U, 0x3B808081U, 0x0004003BU, 0x0000000CU, 0x0000000DU, 0x00000002U,
+	0x0004003BU, 0x00000013U, 0x00000014U, 0x00000001U, 0x0004003BU, 0x00000015U,
+	0x00000016U, 0x00000003U, 0x00050036U, 0x00000002U, 0x00000004U, 0x00000000U,
+	0x00000003U, 0x000200F8U, 0x00000005U, 0x0004003DU, 0x00000009U, 0x00000028U,
+	0x00000014U, 0x00050051U, 0x00000008U, 0x00000029U, 0x00000028U, 0x00000000U,
+	0x00050051U, 0x00000008U, 0x0000002AU, 0x00000028U, 0x00000001U, 0x0004006DU,
+	0x00000006U, 0x0000002BU, 0x00000029U, 0x0004006DU, 0x00000006U, 0x0000002CU,
+	0x0000002AU, 0x00060041U, 0x0000000EU, 0x0000002DU, 0x0000000DU, 0x00000019U,
+	0x0000001AU, 0x0004003DU, 0x00000006U, 0x0000002EU, 0x0000002DU, 0x00060041U,
+	0x0000000EU, 0x0000002FU, 0x0000000DU, 0x00000019U, 0x0000001BU, 0x0004003DU,
+	0x00000006U, 0x00000030U, 0x0000002FU, 0x00060041U, 0x0000000EU, 0x00000031U,
+	0x0000000DU, 0x00000019U, 0x0000001CU, 0x0004003DU, 0x00000006U, 0x00000032U,
+	0x00000031U, 0x00050082U, 0x00000006U, 0x00000033U, 0x0000002BU, 0x0000002EU,
+	0x00050082U, 0x00000006U, 0x00000034U, 0x0000002CU, 0x00000030U, 0x00050084U,
+	0x00000006U, 0x00000035U, 0x00000034U, 0x00000032U, 0x00050080U, 0x00000006U,
+	0x00000036U, 0x00000035U, 0x00000033U, 0x00050080U, 0x00000006U, 0x00000037U,
+	0x00000036U, 0x0000001DU, 0x00060041U, 0x0000000EU, 0x00000038U, 0x0000000DU,
+	0x00000019U, 0x00000037U, 0x0004003DU, 0x00000006U, 0x00000039U, 0x00000038U,
+	0x000500C7U, 0x00000006U, 0x0000003AU, 0x00000039U, 0x00000021U, 0x00040070U,
+	0x00000008U, 0x0000003BU, 0x0000003AU, 0x00050085U, 0x00000008U, 0x0000003CU,
+	0x0000003BU, 0x00000022U, 0x000500C2U, 0x00000006U, 0x0000003DU, 0x00000039U,
+	0x0000001EU, 0x000500C7U, 0x00000006U, 0x0000003EU, 0x0000003DU, 0x00000021U,
+	0x00040070U, 0x00000008U, 0x0000003FU, 0x0000003EU, 0x00050085U, 0x00000008U,
+	0x00000040U, 0x0000003FU, 0x00000022U, 0x000500C2U, 0x00000006U, 0x00000041U,
+	0x00000039U, 0x0000001FU, 0x000500C7U, 0x00000006U, 0x00000042U, 0x00000041U,
+	0x00000021U, 0x00040070U, 0x00000008U, 0x00000043U, 0x00000042U, 0x00050085U,
+	0x00000008U, 0x00000044U, 0x00000043U, 0x00000022U, 0x000500C2U, 0x00000006U,
+	0x00000045U, 0x00000039U, 0x00000020U, 0x000500C7U, 0x00000006U, 0x00000046U,
+	0x00000045U, 0x00000021U, 0x00040070U, 0x00000008U, 0x00000047U, 0x00000046U,
+	0x00050085U, 0x00000008U, 0x00000048U, 0x00000047U, 0x00000022U, 0x00070050U,
+	0x00000009U, 0x00000049U, 0x00000044U, 0x00000040U, 0x0000003CU, 0x00000048U,
+	0x0003003EU, 0x00000016U, 0x00000049U, 0x000100FDU, 0x00010038U,
+};
+
+static bool
+kms_ensure_underlay_vk(struct guestd_state *g, struct kms_state *k,
+	struct kms_output *o, uint32_t uw, uint32_t uh)
+{
+	struct vk_funcs *vk = &g->vk;
+	if (!g->vk_ready || o == NULL || o->scanout_img == 0 ||
+	    vk->CreateDescriptorSetLayout == NULL ||
+	    vk->CreateDescriptorPool == NULL ||
+	    vk->AllocateDescriptorSets == NULL ||
+	    vk->UpdateDescriptorSets == NULL ||
+	    vk->CmdBindDescriptorSets == NULL ||
+	    vk->CmdSetViewport == NULL ||
+	    vk->CmdSetScissor == NULL) {
+		return false;
+	}
+
+	VkDeviceSize needed = 16ULL + (VkDeviceSize)uw * (VkDeviceSize)uh * 4ULL;
+	if (needed > (128ULL << 20))
+		return false;
+
+	pthread_mutex_lock(&g->vk_lock);
+
+	if (k->underlay_rp == 0) {
+		struct VkAttachmentDescription att;
+		memset(&att, 0, sizeof(att));
+		att.format = VK_FORMAT_B8G8R8A8_UNORM;
+		att.samples = VK_SAMPLE_COUNT_1_BIT;
+		att.loadOp = 0;  /* LOAD */
+		att.storeOp = 0; /* STORE */
+		att.stencilLoadOp = 2;
+		att.stencilStoreOp = 1;
+		att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		struct VkAttachmentReference ref;
+		ref.attachment = 0;
+		ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		struct VkSubpassDescription sub;
+		memset(&sub, 0, sizeof(sub));
+		sub.pipelineBindPoint = 0;
+		sub.colorAttachmentCount = 1;
+		sub.pColorAttachments = &ref;
+
+		struct VkRenderPassCreateInfo rpci;
+		memset(&rpci, 0, sizeof(rpci));
+		rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+		rpci.attachmentCount = 1;
+		rpci.pAttachments = &att;
+		rpci.subpassCount = 1;
+		rpci.pSubpasses = &sub;
+		if (vk->CreateRenderPass(g->vk_device, &rpci, NULL, &k->underlay_rp) != VK_SUCCESS)
+			goto fail;
+	}
+
+	if (k->underlay_pipe == 0) {
+		struct VkDescriptorSetLayoutBinding bind;
+		memset(&bind, 0, sizeof(bind));
+		bind.binding = 0;
+		bind.descriptorType = 7; /* STORAGE_BUFFER */
+		bind.descriptorCount = 1;
+		bind.stageFlags = 0x10U; /* FRAGMENT */
+
+		struct VkDescriptorSetLayoutCreateInfo dlci;
+		memset(&dlci, 0, sizeof(dlci));
+		dlci.sType = 32;
+		dlci.bindingCount = 1;
+		dlci.pBindings = &bind;
+		if (vk->CreateDescriptorSetLayout(g->vk_device, &dlci, NULL, &k->underlay_dsl) != VK_SUCCESS)
+			goto fail;
+
+		struct VkDescriptorPoolSize dps;
+		dps.type = 7;
+		dps.descriptorCount = 1;
+		struct VkDescriptorPoolCreateInfo dpci;
+		memset(&dpci, 0, sizeof(dpci));
+		dpci.sType = 33;
+		dpci.maxSets = 1;
+		dpci.poolSizeCount = 1;
+		dpci.pPoolSizes = &dps;
+		if (vk->CreateDescriptorPool(g->vk_device, &dpci, NULL, &k->underlay_dpool) != VK_SUCCESS)
+			goto fail;
+
+		struct VkDescriptorSetAllocateInfo dsai;
+		memset(&dsai, 0, sizeof(dsai));
+		dsai.sType = 34;
+		dsai.descriptorPool = k->underlay_dpool;
+		dsai.descriptorSetCount = 1;
+		dsai.pSetLayouts = &k->underlay_dsl;
+		if (vk->AllocateDescriptorSets(g->vk_device, &dsai, &k->underlay_dset) != VK_SUCCESS)
+			goto fail;
+
+		struct VkPipelineLayoutCreateInfo plci;
+		memset(&plci, 0, sizeof(plci));
+		plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		plci.setLayoutCount = 1;
+		plci.pSetLayouts = &k->underlay_dsl;
+		if (vk->CreatePipelineLayout(g->vk_device, &plci, NULL, &k->underlay_pl) != VK_SUCCESS)
+			goto fail;
+
+		VkShaderModule vs = 0, fs = 0;
+		struct VkShaderModuleCreateInfo smci;
+		memset(&smci, 0, sizeof(smci));
+		smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+		smci.codeSize = sizeof(kUnderlayBlendVS);
+		smci.pCode = kUnderlayBlendVS;
+		if (vk->CreateShaderModule(g->vk_device, &smci, NULL, &vs) != VK_SUCCESS)
+			goto fail;
+		smci.codeSize = sizeof(kUnderlayBlendFS);
+		smci.pCode = kUnderlayBlendFS;
+		if (vk->CreateShaderModule(g->vk_device, &smci, NULL, &fs) != VK_SUCCESS) {
+			vk->DestroyShaderModule(g->vk_device, vs, NULL);
+			goto fail;
+		}
+
+		struct VkPipelineShaderStageCreateInfo stages[2];
+		memset(stages, 0, sizeof(stages));
+		stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		stages[0].stage = 0x01U;
+		stages[0].module = vs;
+		stages[0].pName = "main";
+		stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		stages[1].stage = 0x10U;
+		stages[1].module = fs;
+		stages[1].pName = "main";
+
+		struct VkPipelineVertexInputStateCreateInfo vi;
+		memset(&vi, 0, sizeof(vi));
+		vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+		struct VkPipelineInputAssemblyStateCreateInfo ia;
+		memset(&ia, 0, sizeof(ia));
+		ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+		ia.topology = 3;
+
+		struct VkPipelineViewportStateCreateInfo vps;
+		memset(&vps, 0, sizeof(vps));
+		vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+		vps.viewportCount = 1;
+		vps.scissorCount = 1;
+
+		struct VkPipelineRasterizationStateCreateInfo rs;
+		memset(&rs, 0, sizeof(rs));
+		rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+		rs.polygonMode = 0;
+		rs.cullMode = 0;
+		rs.frontFace = 0;
+		rs.lineWidth = 1.0f;
+
+		struct VkPipelineMultisampleStateCreateInfo ms;
+		memset(&ms, 0, sizeof(ms));
+		ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+		ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+		struct VkPipelineColorBlendAttachmentState cba;
+		memset(&cba, 0, sizeof(cba));
+		cba.blendEnable = 1;
+		cba.srcColorBlendFactor = 1; /* ONE (premultiplied) */
+		cba.dstColorBlendFactor = 7; /* ONE_MINUS_SRC_ALPHA */
+		cba.colorBlendOp = 0;
+		cba.srcAlphaBlendFactor = 1;
+		cba.dstAlphaBlendFactor = 7;
+		cba.alphaBlendOp = 0;
+		cba.colorWriteMask = 0xFU;
+
+		struct VkPipelineColorBlendStateCreateInfo cbs;
+		memset(&cbs, 0, sizeof(cbs));
+		cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+		cbs.attachmentCount = 1;
+		cbs.pAttachments = &cba;
+
+		const int dynStates[2] = { 0, 1 };
+		struct VkPipelineDynamicStateCreateInfo dsci;
+		memset(&dsci, 0, sizeof(dsci));
+		dsci.sType = 27;
+		dsci.dynamicStateCount = 2;
+		dsci.pDynamicStates = dynStates;
+
+		struct VkGraphicsPipelineCreateInfo gpci;
+		memset(&gpci, 0, sizeof(gpci));
+		gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+		gpci.stageCount = 2;
+		gpci.pStages = stages;
+		gpci.pVertexInputState = &vi;
+		gpci.pInputAssemblyState = &ia;
+		gpci.pViewportState = &vps;
+		gpci.pRasterizationState = &rs;
+		gpci.pMultisampleState = &ms;
+		gpci.pColorBlendState = &cbs;
+		gpci.pDynamicState = &dsci;
+		gpci.layout = k->underlay_pl;
+		gpci.renderPass = k->underlay_rp;
+
+		VkResult pr = vk->CreateGraphicsPipelines(g->vk_device, 0, 1, &gpci, NULL,
+			&k->underlay_pipe);
+		vk->DestroyShaderModule(g->vk_device, fs, NULL);
+		vk->DestroyShaderModule(g->vk_device, vs, NULL);
+		if (pr != VK_SUCCESS)
+			goto fail;
+	}
+
+	if (o->scanout_view == 0) {
+		struct VkImageViewCreateInfo ivci;
+		memset(&ivci, 0, sizeof(ivci));
+		ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+		ivci.image = o->scanout_img;
+		ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		ivci.format = VK_FORMAT_B8G8R8A8_UNORM;
+		ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		ivci.subresourceRange.levelCount = 1;
+		ivci.subresourceRange.layerCount = 1;
+		if (vk->CreateImageView(g->vk_device, &ivci, NULL, &o->scanout_view) != VK_SUCCESS)
+			goto fail;
+	}
+
+	if (o->scanout_fb == 0) {
+		struct VkFramebufferCreateInfo fbci;
+		memset(&fbci, 0, sizeof(fbci));
+		fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+		fbci.renderPass = k->underlay_rp;
+		fbci.attachmentCount = 1;
+		fbci.pAttachments = &o->scanout_view;
+		fbci.width = o->scanout_w;
+		fbci.height = o->scanout_h;
+		fbci.layers = 1;
+		if (vk->CreateFramebuffer(g->vk_device, &fbci, NULL, &o->scanout_fb) != VK_SUCCESS)
+			goto fail;
+	}
+
+	if (k->underlay_ssbo == 0 || k->underlay_ssbo_cap < needed) {
+		if (vk->DeviceWaitIdle != NULL)
+			vk->DeviceWaitIdle(g->vk_device);
+		if (k->underlay_ssbo_ptr != NULL && k->underlay_ssbo_mem != 0) {
+			vk->UnmapMemory(g->vk_device, k->underlay_ssbo_mem);
+			k->underlay_ssbo_ptr = NULL;
+		}
+		if (k->underlay_ssbo != 0) {
+			vk->DestroyBuffer(g->vk_device, k->underlay_ssbo, NULL);
+			k->underlay_ssbo = 0;
+		}
+		if (k->underlay_ssbo_mem != 0) {
+			vk->FreeMemory(g->vk_device, k->underlay_ssbo_mem, NULL);
+			k->underlay_ssbo_mem = 0;
+		}
+		k->underlay_ssbo_cap = 0;
+
+		struct VkBufferCreateInfo bci;
+		memset(&bci, 0, sizeof(bci));
+		bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		bci.size = needed;
+		bci.usage = 0x20U; /* STORAGE_BUFFER */
+		bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		if (vk->CreateBuffer(g->vk_device, &bci, NULL, &k->underlay_ssbo) != VK_SUCCESS)
+			goto fail;
+
+		struct VkMemoryRequirements mr;
+		vk->GetBufferMemoryRequirements(g->vk_device, k->underlay_ssbo, &mr);
+		uint32_t mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		if (mt == UINT32_MAX)
+			goto fail;
+
+		struct VkMemoryAllocateInfo mai;
+		memset(&mai, 0, sizeof(mai));
+		mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		mai.allocationSize = mr.size;
+		mai.memoryTypeIndex = mt;
+		if (vk->AllocateMemory(g->vk_device, &mai, NULL, &k->underlay_ssbo_mem) != VK_SUCCESS ||
+		    vk->BindBufferMemory(g->vk_device, k->underlay_ssbo, k->underlay_ssbo_mem, 0) != VK_SUCCESS ||
+		    vk->MapMemory(g->vk_device, k->underlay_ssbo_mem, 0, needed, 0, &k->underlay_ssbo_ptr) != VK_SUCCESS) {
+			goto fail;
+		}
+		k->underlay_ssbo_cap = needed;
+
+		struct VkDescriptorBufferInfo dbi;
+		dbi.buffer = k->underlay_ssbo;
+		dbi.offset = 0;
+		dbi.range = VK_WHOLE_SIZE;
+		struct VkWriteDescriptorSet wds;
+		memset(&wds, 0, sizeof(wds));
+		wds.sType = 35;
+		wds.dstSet = k->underlay_dset;
+		wds.dstBinding = 0;
+		wds.descriptorCount = 1;
+		wds.descriptorType = 7;
+		wds.pBufferInfo = &dbi;
+		vk->UpdateDescriptorSets(g->vk_device, 1, &wds, 0, NULL);
+	}
+
+	pthread_mutex_unlock(&g->vk_lock);
+	return true;
+
+fail:
+	pthread_mutex_unlock(&g->vk_lock);
+	return false;
+}
+
+static uint32_t
+kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
+	struct kms_output *o, const struct venus_cmd_kms_present_frame *cmd,
+	bool want_underlay)
+{
+	struct vk_funcs *vk = &g->vk;
+	if (vk->CmdBlitImage == NULL)
+		return 0;
+
+	uint32_t done = 0;
+	for (uint32_t i = 0; i < cmd->overlay_count; i++) {
+		const struct venus_kms_overlay_rect *ov = &cmd->overlays[i];
+		bool is_underlay = (ov->flags & VENUS_KMS_OVERLAY_UNDERLAY) != 0U;
+		if (is_underlay != want_underlay)
+			continue;
+		if (ov->dst_w == 0 || ov->dst_h == 0)
+			continue;
+
+		VkImage src_img = 0;
+		uint32_t src_img_w = 0, src_img_h = 0;
+		int src_img_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+		if ((ov->flags & VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN) != 0) {
+			VkBuffer copy_vk_buf = 0;
+			VkImage copy_vk_img = 0;
+			uint32_t copy_w = 0, copy_h = 0, copy_row_pixels = 0;
+			VkDeviceSize copy_buf_off = 0;
+
+			struct guest_blob_entry *sb =
+				guestd_find_scanout_blob(g, ov->owner_ch, ov->vk_image_id);
+			if (sb != NULL && sb->scanout_vk_buf != 0 &&
+			    sb->scanout_vk_img != 0 &&
+			    sb->scanout_width > 0 && sb->scanout_height > 0) {
+				copy_vk_buf = sb->scanout_vk_buf;
+				copy_vk_img = sb->scanout_vk_img;
+				copy_w = sb->scanout_width;
+				copy_h = sb->scanout_height;
+				copy_row_pixels = sb->scanout_stride / 4U;
+				copy_buf_off = sb->scanout_offset;
+				if (sb->scanout_shm_map != NULL &&
+				    sb->scanout_vk_buf_ptr != NULL) {
+					const uint8_t *sp = (const uint8_t *)sb->scanout_shm_map
+						+ sb->scanout_offset;
+					uint8_t *dp = (uint8_t *)sb->scanout_vk_buf_ptr;
+					size_t rb = (size_t)sb->scanout_width * 4U;
+					for (uint32_t y = 0; y < sb->scanout_height; y++) {
+						memcpy(dp + (size_t)y * rb,
+							sp + (size_t)y * sb->scanout_stride, rb);
+					}
+					copy_row_pixels = sb->scanout_width;
+					copy_buf_off = 0;
+				}
+			} else {
+				uint32_t vstride = 0;
+				if (!guestd_video_find_scanout(g, ov->owner_ch, ov->vk_image_id,
+				    &copy_vk_buf, &copy_vk_img, &copy_w, &copy_h,
+				    &vstride))
+					continue;
+				copy_row_pixels = vstride / 4U;
+				copy_buf_off = 0;
+			}
+
+			struct VkImageMemoryBarrier oimb;
+			memset(&oimb, 0, sizeof(oimb));
+			oimb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			oimb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			oimb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			oimb.image = copy_vk_img;
+			oimb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			oimb.subresourceRange.levelCount = 1;
+			oimb.subresourceRange.layerCount = 1;
+
+			if (copy_vk_buf != 0) {
+				oimb.srcAccessMask = 0;
+				oimb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				oimb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+				oimb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
+
+				struct VkBufferImageCopy oreg;
+				memset(&oreg, 0, sizeof(oreg));
+				oreg.bufferOffset = copy_buf_off;
+				oreg.bufferRowLength = copy_row_pixels;
+				oreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				oreg.imageSubresource.layerCount = 1;
+				oreg.imageExtent.width = copy_w;
+				oreg.imageExtent.height = copy_h;
+				oreg.imageExtent.depth = 1;
+				vk->CmdCopyBufferToImage(cb, copy_vk_buf,
+					copy_vk_img,
+					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &oreg);
+
+				oimb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				oimb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+				oimb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+				oimb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
+			} else {
+				oimb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+				oimb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+				oimb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+				oimb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
+				src_img_layout = VK_IMAGE_LAYOUT_GENERAL;
+			}
+
+			src_img = copy_vk_img;
+			src_img_w = copy_w;
+			src_img_h = copy_h;
+		} else if ((ov->flags & VENUS_KMS_OVERLAY_SRC_VRAM_VK) != 0) {
+			struct rvk_img_entry *im = guestd_find_overlay_img(
+				g, ov->owner_ch, ov->vk_image_id);
+			if (im == NULL || im->width == 0 || im->height == 0)
+				continue;
+			src_img = im->handle;
+			src_img_w = im->width;
+			src_img_h = im->height;
+		} else {
+			continue;
+		}
+
+		uint32_t u_sx1 = (ov->src_w != 0 && ov->src_w < src_img_w)
+			? ov->src_w : src_img_w;
+		uint32_t u_sy1 = (ov->src_h != 0 && ov->src_h < src_img_h)
+			? ov->src_h : src_img_h;
+		if (u_sx1 == 0 || u_sy1 == 0 ||
+		    u_sx1 > INT32_MAX || u_sy1 > INT32_MAX)
+			continue;
+		int32_t sx1 = (int32_t)u_sx1;
+		int32_t sy1 = (int32_t)u_sy1;
+
+		int64_t dx0_64 = (int64_t)ov->dst_x;
+		int64_t dy0_64 = (int64_t)ov->dst_y;
+		int64_t dx1_64 = dx0_64 + (int64_t)ov->dst_w;
+		int64_t dy1_64 = dy0_64 + (int64_t)ov->dst_h;
+		if (dx0_64 < 0) dx0_64 = 0;
+		if (dy0_64 < 0) dy0_64 = 0;
+		if (dx1_64 > (int64_t)cmd->desktop_width)
+			dx1_64 = (int64_t)cmd->desktop_width;
+		if (dy1_64 > (int64_t)cmd->desktop_height)
+			dy1_64 = (int64_t)cmd->desktop_height;
+		if (dx0_64 >= dx1_64 || dy0_64 >= dy1_64)
+			continue;
+		int32_t dx0 = (int32_t)dx0_64;
+		int32_t dy0 = (int32_t)dy0_64;
+		int32_t dx1 = (int32_t)dx1_64;
+		int32_t dy1 = (int32_t)dy1_64;
+
+		struct VkImageBlit blit;
+		memset(&blit, 0, sizeof(blit));
+		blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		blit.srcSubresource.layerCount = 1;
+		blit.srcOffsets[1].x = sx1;
+		blit.srcOffsets[1].y = sy1;
+		blit.srcOffsets[1].z = 1;
+		blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		blit.dstSubresource.layerCount = 1;
+		blit.dstOffsets[0].x = dx0;
+		blit.dstOffsets[0].y = dy0;
+		blit.dstOffsets[1].x = dx1;
+		blit.dstOffsets[1].y = dy1;
+		blit.dstOffsets[1].z = 1;
+
+		int ov_filter = ((uint32_t)(dx1 - dx0) == (uint32_t)sx1 &&
+			(uint32_t)(dy1 - dy0) == (uint32_t)sy1)
+			? 0 : 1;
+		vk->CmdBlitImage(cb, src_img,
+			src_img_layout,
+			o->scanout_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			1, &blit, ov_filter);
+		done++;
+	}
+	return done;
 }
 
 static void
@@ -3326,6 +3958,51 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			}
 		}
 
+		/* Compute underlay union bounding box before taking vk_lock. */
+		bool do_underlay_blend = false;
+		uint32_t ux0 = cmd.desktop_width, uy0 = cmd.desktop_height;
+		uint32_t ux1 = 0, uy1 = 0;
+		if ((cmd.flags & VENUS_KMS_PRESENT_DESKTOP_UNDERLAY) != 0U) {
+			for (uint32_t ui = 0; ui < cmd.overlay_count; ui++) {
+				if ((cmd.overlays[ui].flags & VENUS_KMS_OVERLAY_UNDERLAY) == 0U)
+					continue;
+				int64_t x0 = (int64_t)cmd.overlays[ui].dst_x;
+				int64_t y0 = (int64_t)cmd.overlays[ui].dst_y;
+				int64_t x1 = x0 + (int64_t)cmd.overlays[ui].dst_w;
+				int64_t y1 = y0 + (int64_t)cmd.overlays[ui].dst_h;
+				if (x0 < 0) x0 = 0;
+				if (y0 < 0) y0 = 0;
+				if (x1 > (int64_t)cmd.desktop_width) x1 = (int64_t)cmd.desktop_width;
+				if (y1 > (int64_t)cmd.desktop_height) y1 = (int64_t)cmd.desktop_height;
+				if (x0 < x1 && y0 < y1) {
+					if ((uint32_t)x0 < ux0) ux0 = (uint32_t)x0;
+					if ((uint32_t)y0 < uy0) uy0 = (uint32_t)y0;
+					if ((uint32_t)x1 > ux1) ux1 = (uint32_t)x1;
+					if ((uint32_t)y1 > uy1) uy1 = (uint32_t)y1;
+				}
+			}
+			if (ux0 < ux1 && uy0 < uy1) {
+				uint32_t uw = ux1 - ux0;
+				uint32_t uh = uy1 - uy0;
+				if (kms_ensure_underlay_vk(g, k, o, uw, uh) &&
+				    k->underlay_ssbo_ptr != NULL) {
+					uint32_t *hdr_u32 = (uint32_t *)k->underlay_ssbo_ptr;
+					hdr_u32[0] = ux0;
+					hdr_u32[1] = uy0;
+					hdr_u32[2] = uw;
+					hdr_u32[3] = uh;
+					uint8_t *dst_u = (uint8_t *)(hdr_u32 + 4);
+					for (uint32_t y = 0; y < uh; y++) {
+						memcpy(dst_u + (size_t)y * uw * 4U,
+							shm_src + (size_t)(uy0 + y) * cmd.desktop_stride
+								+ (size_t)ux0 * 4U,
+							(size_t)uw * 4U);
+					}
+					do_underlay_blend = true;
+				}
+			}
+		}
+
 		pthread_mutex_lock(&g->vk_lock);
 		bool had_in_flight = guestd_vk_has_in_flight(g);
 		VkCommandBuffer cb = NULL;
@@ -3372,170 +4049,81 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			vk->CmdCopyBufferToImage(cb, k->stg_buf, o->scanout_img,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
 
-			if (vk->CmdBlitImage != NULL) {
-				for (uint32_t i = 0; i < cmd.overlay_count; i++) {
-					const struct venus_kms_overlay_rect *ov = &cmd.overlays[i];
-					if (ov->dst_w == 0 || ov->dst_h == 0)
-						continue;
+			/* Pass 1: Underlay layers beneath the premultiplied 2D desktop */
+			uint32_t underlays_done = kms_record_overlay_pass(g, cb, o, &cmd, true);
+			overlays_done += underlays_done;
 
-					VkImage src_img = 0;
-					uint32_t src_img_w = 0, src_img_h = 0;
-					int src_img_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			/* Pass 2: Premultiplied SRC_OVER blend of 2D desktop over underlays */
+			if (do_underlay_blend && underlays_done > 0 && o->scanout_fb != 0) {
+				uint32_t uw = ux1 - ux0;
+				uint32_t uh = uy1 - uy0;
 
-					if ((ov->flags & VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN) != 0) {
-						VkBuffer copy_vk_buf = 0;
-						VkImage copy_vk_img = 0;
-						uint32_t copy_w = 0, copy_h = 0, copy_row_pixels = 0;
-						VkDeviceSize copy_buf_off = 0;
+				memset(&imb, 0, sizeof(imb));
+				imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				imb.dstAccessMask = 0x180U;
+				imb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+				imb.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				imb.image = o->scanout_img;
+				imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				imb.subresourceRange.levelCount = 1;
+				imb.subresourceRange.layerCount = 1;
+				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+					0x400U, 0, 0, NULL, 0, NULL, 1, &imb);
 
-						struct guest_blob_entry *sb =
-							guestd_find_scanout_blob(g, ov->owner_ch, ov->vk_image_id);
-						if (sb != NULL && sb->scanout_vk_buf != 0 &&
-						    sb->scanout_vk_img != 0 &&
-						    sb->scanout_width > 0 && sb->scanout_height > 0) {
-							copy_vk_buf = sb->scanout_vk_buf;
-							copy_vk_img = sb->scanout_vk_img;
-							copy_w = sb->scanout_width;
-							copy_h = sb->scanout_height;
-							copy_row_pixels = sb->scanout_stride / 4U;
-							copy_buf_off = sb->scanout_offset;
-							if (sb->scanout_shm_map != NULL &&
-							    sb->scanout_vk_buf_ptr != NULL) {
-								const uint8_t *sp = (const uint8_t *)sb->scanout_shm_map
-									+ sb->scanout_offset;
-								uint8_t *dp = (uint8_t *)sb->scanout_vk_buf_ptr;
-								size_t rb = (size_t)sb->scanout_width * 4U;
-								for (uint32_t y = 0; y < sb->scanout_height; y++) {
-									memcpy(dp + (size_t)y * rb,
-										sp + (size_t)y * sb->scanout_stride, rb);
-								}
-								copy_row_pixels = sb->scanout_width;
-								copy_buf_off = 0;
-							}
-						} else {
-							uint32_t vstride = 0;
-							if (!guestd_video_find_scanout(g, ov->owner_ch, ov->vk_image_id,
-							    &copy_vk_buf, &copy_vk_img, &copy_w, &copy_h,
-							    &vstride))
-								continue;
-							copy_row_pixels = vstride / 4U;
-							copy_buf_off = 0;
-						}
+				struct VkRenderPassBeginInfo rpbi;
+				memset(&rpbi, 0, sizeof(rpbi));
+				rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+				rpbi.renderPass = k->underlay_rp;
+				rpbi.framebuffer = o->scanout_fb;
+				rpbi.renderArea.offset.x = (int32_t)ux0;
+				rpbi.renderArea.offset.y = (int32_t)uy0;
+				rpbi.renderArea.extent.width = uw;
+				rpbi.renderArea.extent.height = uh;
+				vk->CmdBeginRenderPass(cb, &rpbi, 0);
 
-						struct VkImageMemoryBarrier oimb;
-						memset(&oimb, 0, sizeof(oimb));
-						oimb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-						oimb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-						oimb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-						oimb.image = copy_vk_img;
-						oimb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-						oimb.subresourceRange.levelCount = 1;
-						oimb.subresourceRange.layerCount = 1;
+				struct VkViewport vp;
+				vp.x = 0.0f;
+				vp.y = 0.0f;
+				vp.width = (float)cmd.desktop_width;
+				vp.height = (float)cmd.desktop_height;
+				vp.minDepth = 0.0f;
+				vp.maxDepth = 1.0f;
+				vk->CmdSetViewport(cb, 0, 1, &vp);
 
-						if (copy_vk_buf != 0) {
-							oimb.srcAccessMask = 0;
-							oimb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-							oimb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-							oimb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-							vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-								VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
+				struct VkRect2D sc;
+				sc.offset.x = (int32_t)ux0;
+				sc.offset.y = (int32_t)uy0;
+				sc.extent.width = uw;
+				sc.extent.height = uh;
+				vk->CmdSetScissor(cb, 0, 1, &sc);
 
-							struct VkBufferImageCopy oreg;
-							memset(&oreg, 0, sizeof(oreg));
-							oreg.bufferOffset = copy_buf_off;
-							oreg.bufferRowLength = copy_row_pixels;
-							oreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-							oreg.imageSubresource.layerCount = 1;
-							oreg.imageExtent.width = copy_w;
-							oreg.imageExtent.height = copy_h;
-							oreg.imageExtent.depth = 1;
-							vk->CmdCopyBufferToImage(cb, copy_vk_buf,
-								copy_vk_img,
-								VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &oreg);
+				vk->CmdBindPipeline(cb, 0, k->underlay_pipe);
+				vk->CmdBindDescriptorSets(cb, 0, k->underlay_pl,
+					0, 1, &k->underlay_dset, 0, NULL);
+				vk->CmdDraw(cb, 3, 1, 0, 0);
+				vk->CmdEndRenderPass(cb);
 
-							oimb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-							oimb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-							oimb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-							oimb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-							vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-								VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
-						} else {
-							oimb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-							oimb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-							oimb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-							oimb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-							vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-								VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
-							src_img_layout = VK_IMAGE_LAYOUT_GENERAL;
-						}
-
-						src_img = copy_vk_img;
-						src_img_w = copy_w;
-						src_img_h = copy_h;
-					} else if ((ov->flags & VENUS_KMS_OVERLAY_SRC_VRAM_VK) != 0) {
-						struct rvk_img_entry *im = guestd_find_overlay_img(
-							g, ov->owner_ch, ov->vk_image_id);
-						if (im == NULL || im->width == 0 || im->height == 0)
-							continue;
-						src_img = im->handle;
-						src_img_w = im->width;
-						src_img_h = im->height;
-					} else {
-						continue;
-					}
-
-					uint32_t u_sx1 = (ov->src_w != 0 && ov->src_w < src_img_w)
-						? ov->src_w : src_img_w;
-					uint32_t u_sy1 = (ov->src_h != 0 && ov->src_h < src_img_h)
-						? ov->src_h : src_img_h;
-					if (u_sx1 == 0 || u_sy1 == 0 ||
-					    u_sx1 > INT32_MAX || u_sy1 > INT32_MAX)
-						continue;
-					int32_t sx1 = (int32_t)u_sx1;
-					int32_t sy1 = (int32_t)u_sy1;
-
-					int64_t dx0_64 = (int64_t)ov->dst_x;
-					int64_t dy0_64 = (int64_t)ov->dst_y;
-					int64_t dx1_64 = dx0_64 + (int64_t)ov->dst_w;
-					int64_t dy1_64 = dy0_64 + (int64_t)ov->dst_h;
-					if (dx0_64 < 0) dx0_64 = 0;
-					if (dy0_64 < 0) dy0_64 = 0;
-					if (dx1_64 > (int64_t)cmd.desktop_width)
-						dx1_64 = (int64_t)cmd.desktop_width;
-					if (dy1_64 > (int64_t)cmd.desktop_height)
-						dy1_64 = (int64_t)cmd.desktop_height;
-					if (dx0_64 >= dx1_64 || dy0_64 >= dy1_64)
-						continue;
-					int32_t dx0 = (int32_t)dx0_64;
-					int32_t dy0 = (int32_t)dy0_64;
-					int32_t dx1 = (int32_t)dx1_64;
-					int32_t dy1 = (int32_t)dy1_64;
-
-					struct VkImageBlit blit;
-					memset(&blit, 0, sizeof(blit));
-					blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-					blit.srcSubresource.layerCount = 1;
-					blit.srcOffsets[1].x = sx1;
-					blit.srcOffsets[1].y = sy1;
-					blit.srcOffsets[1].z = 1;
-					blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-					blit.dstSubresource.layerCount = 1;
-					blit.dstOffsets[0].x = dx0;
-					blit.dstOffsets[0].y = dy0;
-					blit.dstOffsets[1].x = dx1;
-					blit.dstOffsets[1].y = dy1;
-					blit.dstOffsets[1].z = 1;
-
-					int ov_filter = ((uint32_t)(dx1 - dx0) == (uint32_t)sx1 &&
-						(uint32_t)(dy1 - dy0) == (uint32_t)sy1)
-						? 0 : 1;
-					vk->CmdBlitImage(cb, src_img,
-						src_img_layout,
-						o->scanout_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-						1, &blit, ov_filter);
-					overlays_done++;
-				}
+				memset(&imb, 0, sizeof(imb));
+				imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				imb.srcAccessMask = 0x100U;
+				imb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+				imb.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+				imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				imb.image = o->scanout_img;
+				imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				imb.subresourceRange.levelCount = 1;
+				imb.subresourceRange.layerCount = 1;
+				vk->CmdPipelineBarrier(cb, 0x400U,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 			}
+
+			/* Pass 3: Legacy top overlays above the 2D desktop (if any) */
+			overlays_done += kms_record_overlay_pass(g, cb, o, &cmd, false);
 
 			memset(&imb, 0, sizeof(imb));
 			imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -3858,6 +4446,103 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 
 	guestd_kms_worker_wait_idle(g);
 	guestd_kms_present_frame_exec(g, req, &cmd);
+}
+
+static void
+guestd_handle_kms_capture_frame(struct guestd_state *g,
+	const struct venus_msg_header *req, const uint8_t *payload)
+{
+	if (g->kms == NULL || req->payload_size < sizeof(struct venus_cmd_kms_capture_frame)) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+	struct kms_state *k = g->kms;
+	if (k->suspended) {
+		send_generic_reply(g, req, VENUS_ERR_AGAIN);
+		return;
+	}
+
+	struct venus_cmd_kms_capture_frame cmd;
+	memcpy(&cmd, payload, sizeof(cmd));
+
+	guestd_kms_worker_wait_idle(g);
+
+	if (cmd.output_id >= k->cfg.output_count ||
+	    cmd.output_id >= VENUS_KMS_MAX_OUTPUTS ||
+	    !k->outputs[cmd.output_id].active) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+
+	struct kms_output *o = &k->outputs[cmd.output_id];
+	if (!o->scanout_initialized || o->scanout_img == 0 ||
+	    o->scanout_w == 0 || o->scanout_h == 0 ||
+	    cmd.width != o->scanout_w || cmd.height != o->scanout_h ||
+	    (cmd.stride & 3U) != 0U ||
+	    (uint64_t)cmd.stride < (uint64_t)cmd.width * 4ULL) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+
+	uint64_t total_shm = (uint64_t)cmd.stride * (uint64_t)cmd.height;
+	if (total_shm == 0ULL || total_shm > (128ULL << 20) ||
+	    !guestd_shm_range_valid_ch(g, 0, cmd.dst_shm_offset, total_shm)) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+
+	if (!kms_ensure_vk_targets(g, k, o, o->scanout_w, o->scanout_h) ||
+	    k->stg_ptr == NULL) {
+		send_generic_reply(g, req, VENUS_ERR_NOMEM);
+		return;
+	}
+
+	struct vk_funcs *vk = &g->vk;
+	pthread_mutex_lock(&g->vk_lock);
+	VkCommandBuffer cb = NULL;
+	VkResult vr = guestd_vk_begin_reusable(g, &cb);
+	if (vr == VK_SUCCESS) {
+		struct VkBufferImageCopy rb;
+		memset(&rb, 0, sizeof(rb));
+		rb.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		rb.imageSubresource.layerCount = 1;
+		rb.imageExtent.width = o->scanout_w;
+		rb.imageExtent.height = o->scanout_h;
+		rb.imageExtent.depth = 1;
+		vk->CmdCopyImageToBuffer(cb, o->scanout_img,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, k->stg_buf, 1, &rb);
+		vr = vk->EndCommandBuffer(cb);
+	}
+	if (vr == VK_SUCCESS)
+		vr = guestd_vk_submit_reusable(g);
+	pthread_mutex_unlock(&g->vk_lock);
+
+	if (vr != VK_SUCCESS) {
+		send_generic_reply(g, req, VENUS_ERR_IO);
+		return;
+	}
+
+	uint8_t *dst = g->channels[0].shm_base + cmd.dst_shm_offset;
+	const uint8_t *src = (const uint8_t *)k->stg_ptr;
+	size_t row_bytes = (size_t)cmd.width * 4U;
+	for (uint32_t y = 0; y < cmd.height; y++)
+		memcpy(dst + (size_t)y * cmd.stride, src + (size_t)y * row_bytes, row_bytes);
+
+	struct venus_msg_header rsp_hdr;
+	struct venus_rsp_kms_capture_frame rsp;
+	memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+	memset(&rsp, 0, sizeof(rsp));
+	rsp_hdr.opcode = VENUS_RSP_KMS_CAPTURE_FRAME;
+	rsp_hdr.request_id = req->request_id;
+	rsp_hdr.ctx_id = req->ctx_id;
+	rsp_hdr.status = VENUS_OK;
+
+	rsp.width = cmd.width;
+	rsp.height = cmd.height;
+	rsp.stride = cmd.stride;
+	rsp.bytes_written = (uint32_t)total_shm;
+	rsp.crc32 = venus_crc32(src, row_bytes * (size_t)cmd.height);
+	guestd_push_g2h_ch(g, 0, &rsp_hdr, &rsp, sizeof(rsp));
 }
 
 static void

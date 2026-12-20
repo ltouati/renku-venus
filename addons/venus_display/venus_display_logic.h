@@ -27,13 +27,15 @@ extern "C" {
 #define VENUS_DISPLAY_MAX_WIDTH			7680U
 #define VENUS_DISPLAY_MAX_HEIGHT		4320U
 #define VENUS_DISPLAY_MAX_OWNER_CH		15U
+#define VENUS_DISPLAY_CAPTURE_MAX_BYTES	(128ULL << 20)
 #define VENUS_DISPLAY_CLONE_DEVICE_PATH	"graphics/venus_display"
 
 #define VENUS_KMS_OVERLAY_VALID_FLAGS \
 	(VENUS_KMS_OVERLAY_ALPHA_BLEND \
 	| VENUS_KMS_OVERLAY_SRC_VRAM_VK \
 	| VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN \
-	| VENUS_KMS_OVERLAY_FMT_RGBA8888)
+	| VENUS_KMS_OVERLAY_FMT_RGBA8888 \
+	| VENUS_KMS_OVERLAY_UNDERLAY)
 
 struct venus_rect16 {
 	uint16_t	left;
@@ -436,7 +438,7 @@ venus_map_layers_to_overlays(const struct venus_layer_input* layers,
 		out_overlays[i] = r;
 	}
 
-	/* Insertion sort by z_order ascending (max 8 overlays). */
+	/* Insertion sort by z_order ascending (max VENUS_KMS_MAX_OVERLAYS). */
 	for (uint32_t i = 1; i < count; i++) {
 		struct venus_kms_overlay_rect key = out_overlays[i];
 		uint32_t j = i;
@@ -449,6 +451,32 @@ venus_map_layers_to_overlays(const struct venus_layer_input* layers,
 
 	*out_count = count;
 	return true;
+}
+
+static inline bool
+venus_layers_have_underlay(const struct venus_kms_overlay_rect* overlays,
+	uint32_t count)
+{
+	if (overlays == NULL)
+		return false;
+	for (uint32_t i = 0; i < count && i < VENUS_KMS_MAX_OVERLAYS; i++) {
+		if ((overlays[i].flags & VENUS_KMS_OVERLAY_UNDERLAY) != 0U)
+			return true;
+	}
+	return false;
+}
+
+static inline bool
+venus_capture_params_valid(const void* buffer, uint32_t bytes_per_row,
+	uint32_t width, uint32_t height)
+{
+	if (buffer == NULL || !venus_mode_dims_valid(width, height))
+		return false;
+	uint64_t min_row = (uint64_t)width * 4ULL;
+	if ((uint64_t)bytes_per_row < min_row)
+		return false;
+	uint64_t total = (uint64_t)bytes_per_row * (uint64_t)height;
+	return total > 0ULL && total <= VENUS_DISPLAY_CAPTURE_MAX_BYTES;
 }
 
 #ifdef __cplusplus

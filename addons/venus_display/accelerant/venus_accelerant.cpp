@@ -50,6 +50,7 @@ struct venus_accelerant_state {
 	uint32_t							ctx_id;
 	struct venus_blob					desktop_blob;
 	struct venus_blob					cursor_blob;
+	struct venus_blob					capture_blob;
 
 	/* Protected by state_lock */
 	uint32_t							output_index;
@@ -216,6 +217,36 @@ ensure_desktop_blob_ipc_locked(struct venus_accelerant_state* st,
 }
 
 
+/* Caller MUST hold ipc_lock and NOT hold state_lock. */
+static bool
+ensure_capture_blob_ipc_locked(struct venus_accelerant_state* st,
+	uint64_t needed)
+{
+	if (needed == 0 || needed > (64ULL << 20))
+		return false;
+	if (st->capture_blob.resource_id != 0 && st->capture_blob.size >= needed
+		&& st->capture_blob.host_ptr != NULL) {
+		return true;
+	}
+
+	struct venus_blob nextBlob;
+	memset(&nextBlob, 0, sizeof(nextBlob));
+	if (venus_client_blob_create(st->client, st->ctx_id, VENUS_BLOB_MEM_GUEST,
+			VENUS_BLOB_FLAG_MAPPABLE, 0, needed, &nextBlob) != 0
+		|| nextBlob.host_ptr == NULL) {
+		if (nextBlob.resource_id != 0)
+			(void)venus_client_blob_destroy(st->client, st->ctx_id, &nextBlob);
+		return false;
+	}
+
+	struct venus_blob oldBlob = st->capture_blob;
+	st->capture_blob = nextBlob;
+	if (oldBlob.resource_id != 0)
+		(void)venus_client_blob_destroy(st->client, st->ctx_id, &oldBlob);
+	return true;
+}
+
+
 /* Acquires ipc_lock (and briefly state_lock); never holds state_lock across IPC. */
 static void
 present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
@@ -256,6 +287,8 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 	if (st->overlay_count > 0) {
 		memcpy(cmd.overlays, st->overlays,
 			st->overlay_count * sizeof(struct venus_kms_overlay_rect));
+		if (venus_layers_have_underlay(cmd.overlays, cmd.overlay_count))
+			cmd.flags |= VENUS_KMS_PRESENT_DESKTOP_UNDERLAY;
 	}
 	pthread_mutex_unlock(&st->state_lock);
 
@@ -370,6 +403,10 @@ destroy_state(struct venus_accelerant_state* st)
 			delete_sem(retraceSem);
 
 		if (st->client != NULL) {
+			if (st->capture_blob.resource_id != 0) {
+				(void)venus_client_blob_destroy(st->client, st->ctx_id,
+					&st->capture_blob);
+			}
 			if (st->cursor_blob.resource_id != 0) {
 				(void)venus_client_blob_destroy(st->client, st->ctx_id,
 					&st->cursor_blob);
@@ -1464,7 +1501,8 @@ venus_get_layer_capabilities(renku_acc_layer_capabilities* caps)
 
 	caps->max_layers = VENUS_KMS_MAX_OVERLAYS;
 	/* Clip regions are not yet supported on the KMS wire; advertise honestly. */
-	caps->flags = RENKU_ACC_LAYER_CAP_ALPHA | RENKU_ACC_LAYER_CAP_SCALING;
+	caps->flags = RENKU_ACC_LAYER_CAP_ALPHA | RENKU_ACC_LAYER_CAP_SCALING
+		| RENKU_ACC_LAYER_CAP_UNDERLAY;
 	return B_OK;
 }
 
@@ -1542,4 +1580,86 @@ venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 		pthread_mutex_unlock(&st->state_lock);
 	}
 	return B_OK;
+}
+
+
+status_t
+venus_capture_frame(const renku_acc_capture_request* request)
+{
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
+		return B_NO_INIT;
+	if (request == NULL || request->size < sizeof(renku_acc_capture_request)
+		|| request->buffer == NULL) {
+		return B_BAD_VALUE;
+	}
+	if (request->space != B_RGB32 && request->space != B_RGBA32)
+		return B_UNSUPPORTED;
+	if (!venus_capture_params_valid(request->buffer, request->bytes_per_row,
+			request->width, request->height)) {
+		return B_BAD_VALUE;
+	}
+
+	pthread_mutex_lock(&st->ipc_lock);
+	if (st->client == NULL) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_NO_INIT;
+	}
+
+	uint32_t outputId = 0;
+	uint32_t curW = 0;
+	uint32_t curH = 0;
+	bool suspended = false;
+	pthread_mutex_lock(&st->state_lock);
+	outputId = st->output_index;
+	curW = st->width;
+	curH = st->height;
+	suspended = st->suspended;
+	pthread_mutex_unlock(&st->state_lock);
+
+	if (suspended) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_BUSY;
+	}
+	if (request->width != curW || request->height != curH) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_BAD_VALUE;
+	}
+
+	uint32_t rowBytes = curW * 4U;
+	uint64_t needed = (uint64_t)rowBytes * (uint64_t)curH;
+	if (!ensure_capture_blob_ipc_locked(st, needed)) {
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_NO_MEMORY;
+	}
+
+	struct venus_cmd_kms_capture_frame cmd;
+	struct venus_rsp_kms_capture_frame rsp;
+	memset(&cmd, 0, sizeof(cmd));
+	memset(&rsp, 0, sizeof(rsp));
+	cmd.output_id = outputId;
+	cmd.width = curW;
+	cmd.height = curH;
+	cmd.stride = rowBytes;
+	cmd.dst_shm_offset = st->capture_blob.shm_offset;
+
+	int rc = venus_client_kms_capture_frame(st->client, &cmd, &rsp);
+	if (rc == 0 && rsp.width == curW && rsp.height == curH
+		&& rsp.bytes_written >= needed) {
+		const uint8* src = (const uint8*)st->capture_blob.host_ptr;
+		uint8* dst = (uint8*)request->buffer;
+		if (request->bytes_per_row == rowBytes) {
+			memcpy(dst, src, (size_t)needed);
+		} else {
+			for (uint32_t y = 0; y < curH; y++) {
+				memcpy(dst + (size_t)y * request->bytes_per_row,
+					src + (size_t)y * rowBytes, rowBytes);
+			}
+		}
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_OK;
+	}
+
+	pthread_mutex_unlock(&st->ipc_lock);
+	return B_ERROR;
 }

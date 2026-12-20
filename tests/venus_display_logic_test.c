@@ -214,6 +214,37 @@ test_layer_mapping_and_zorder(void)
 	in[0].flags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN;
 	in[0].owner_ch = 16U;
 	CHECK(!venus_map_layers_to_overlays(in, 1, ov, &out_count));
+	/* Underlay flag & 32-layer capacity */
+	CHECK(VENUS_KMS_MAX_OVERLAYS == 32U);
+	struct venus_layer_input many[32];
+	struct venus_kms_overlay_rect many_ov[32];
+	uint32_t many_count = 0;
+	for (uint32_t i = 0; i < 32; i++) {
+		memset(&many[i], 0, sizeof(many[i]));
+		many[i].buffer = 100U + i;
+		many[i].source = (struct venus_rect16){ 0, 0, 63, 63 };
+		many[i].destination = (struct venus_rect16){ 0, 0, 63, 63 };
+		many[i].z_order = 31U - i;
+		many[i].alpha = 255;
+		many[i].flags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN
+			| VENUS_KMS_OVERLAY_UNDERLAY;
+		many[i].owner_ch = 1;
+	}
+	CHECK(venus_map_layers_to_overlays(many, 32, many_ov, &many_count));
+	CHECK(many_count == 32U);
+	CHECK(many_ov[0].z_order == 0U && many_ov[31].z_order == 31U);
+	CHECK((many_ov[0].flags & VENUS_KMS_OVERLAY_UNDERLAY) != 0U);
+	CHECK(venus_layers_have_underlay(many_ov, many_count));
+	CHECK(!venus_layers_have_underlay(ov, 2));
+
+	/* On-demand screen capture parameter validation */
+	uint32_t dummy_buf[4];
+	CHECK(venus_capture_params_valid(dummy_buf, 1920 * 4, 1920, 1080));
+	CHECK(!venus_capture_params_valid(NULL, 1920 * 4, 1920, 1080));
+	CHECK(!venus_capture_params_valid(dummy_buf, 1920 * 4 - 4, 1920, 1080));
+	CHECK(!venus_capture_params_valid(dummy_buf, 1920 * 4, 0, 1080));
+	CHECK(!venus_capture_params_valid(dummy_buf, 7681 * 4, 7681, 1080));
+	CHECK(!venus_capture_params_valid(dummy_buf, 0xFFFFFFFFU, 1920, 1080));
 }
 
 

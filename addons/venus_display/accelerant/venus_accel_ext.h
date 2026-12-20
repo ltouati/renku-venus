@@ -27,16 +27,19 @@
 #define RENKU_ACC_GET_LAYER_CAPABILITIES		0x10000300U
 #define RENKU_ACC_VALIDATE_LAYER_BUFFER			0x10000301U
 #define RENKU_ACC_COMMIT_LAYERS					0x10000302U
+#define RENKU_ACC_CAPTURE_FRAME					0x10000303U
 
 /* Colour capability flags */
 #define RENKU_ACC_COLOR_GAMMA_LUT				0x01U
 #define RENKU_ACC_COLOR_TRANSFORM				0x02U
 #define RENKU_ACC_COLOR_HDR_METADATA			0x04U
 
-/* Composition layer capability flags */
+/* Composition layer capability & per-layer flags */
 #define RENKU_ACC_LAYER_CAP_ALPHA				0x01U
 #define RENKU_ACC_LAYER_CAP_SCALING				0x02U
 #define RENKU_ACC_LAYER_CAP_CLIP_REGION			0x04U
+#define RENKU_ACC_LAYER_CAP_UNDERLAY			0x08U
+#define RENKU_ACC_LAYER_FLAG_UNDERLAY			0x10U
 
 #ifdef __cplusplus
 extern "C" {
@@ -81,6 +84,15 @@ typedef struct {
 	uint8					alpha;
 	uint32					flags;
 } renku_acc_layer;
+
+typedef struct {
+	uint32		size;
+	void*		buffer;
+	uint32		bytes_per_row;
+	uint32		width;
+	uint32		height;
+	color_space	space;
+} renku_acc_capture_request;
 
 #ifdef __cplusplus
 }

@@ -601,6 +601,286 @@ test_acpi_vfct_forwarding(const char *real_vfct_path)
 }
 
 
+static int
+test_underlay_alpha_punch_and_capture(struct venus_client *vc, uint32_t ctx_id,
+	const char *socket_path)
+{
+	printf("=== Test: Underlay Alpha-Punch GPU SRC_OVER & On-Demand Capture ===\n");
+	const uint32_t W = 128, H = 128;
+	const uint32_t UW = 64, UH = 64;
+	const uint32_t UX = 16, UY = 16;
+
+	struct venus_blob desktop_blob, capture_blob;
+	memset(&desktop_blob, 0, sizeof(desktop_blob));
+	memset(&capture_blob, 0, sizeof(capture_blob));
+
+	CHECK(venus_client_blob_create(vc, ctx_id, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, (uint64_t)W * H * 4ULL, &desktop_blob) == 0,
+		"create desktop blob");
+	CHECK(venus_client_blob_create(vc, ctx_id, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, (uint64_t)W * H * 4ULL, &capture_blob) == 0,
+		"create capture blob");
+
+	/* Render a real 64x64 DEVICE_LOCAL VRAM 3D image cleared to (R=50, G=100, B=200, A=255) */
+	setenv("RENKU_VENUS_SOCKET", socket_path, 1);
+	VkApplicationInfo app = { 0 };
+	app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+	app.pApplicationName = "venus_underlay_test";
+	app.apiVersion = VK_API_VERSION_1_3;
+	VkInstanceCreateInfo ici = { 0 };
+	ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	ici.pApplicationInfo = &app;
+	VkInstance inst = NULL;
+	CHECK(vkCreateInstance(&ici, NULL, &inst) == VK_SUCCESS, "underlay vkCreateInstance");
+	uint32_t pdev_cnt = 1;
+	VkPhysicalDevice pdev = NULL;
+	CHECK(vkEnumeratePhysicalDevices(inst, &pdev_cnt, &pdev) == VK_SUCCESS && pdev_cnt == 1,
+		"underlay vkEnumeratePhysicalDevices");
+	float prio = 1.0f;
+	VkDeviceQueueCreateInfo qci = { 0 };
+	qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+	qci.queueCount = 1;
+	qci.pQueuePriorities = &prio;
+	VkDeviceCreateInfo dci = { 0 };
+	dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+	dci.queueCreateInfoCount = 1;
+	dci.pQueueCreateInfos = &qci;
+	VkDevice dev = NULL;
+	CHECK(vkCreateDevice(pdev, &dci, NULL, &dev) == VK_SUCCESS, "underlay vkCreateDevice");
+	VkQueue queue = NULL;
+	vkGetDeviceQueue(dev, 0, 0, &queue);
+
+	VkImageCreateInfo imci = { 0 };
+	imci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	imci.imageType = VK_IMAGE_TYPE_2D;
+	imci.format = VK_FORMAT_B8G8R8A8_UNORM;
+	imci.extent.width = UW;
+	imci.extent.height = UH;
+	imci.extent.depth = 1;
+	imci.mipLevels = 1;
+	imci.arrayLayers = 1;
+	imci.samples = VK_SAMPLE_COUNT_1_BIT;
+	imci.tiling = VK_IMAGE_TILING_OPTIMAL;
+	imci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	imci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkImage vram_img = VK_NULL_HANDLE;
+	CHECK(vkCreateImage(dev, &imci, NULL, &vram_img) == VK_SUCCESS, "underlay vkCreateImage");
+
+	VkMemoryRequirements mr;
+	vkGetImageMemoryRequirements(dev, vram_img, &mr);
+	VkPhysicalDeviceMemoryProperties mp;
+	vkGetPhysicalDeviceMemoryProperties(pdev, &mp);
+	uint32_t mem_idx = find_mem_type(&mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (mem_idx == UINT32_MAX)
+		mem_idx = find_mem_type(&mp, mr.memoryTypeBits, 0);
+	CHECK(mem_idx != UINT32_MAX, "underlay memory type");
+	VkMemoryAllocateInfo mai = { 0 };
+	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	mai.allocationSize = mr.size;
+	mai.memoryTypeIndex = mem_idx;
+	VkDeviceMemory img_mem = VK_NULL_HANDLE;
+	CHECK(vkAllocateMemory(dev, &mai, NULL, &img_mem) == VK_SUCCESS, "underlay vkAllocateMemory");
+	CHECK(vkBindImageMemory(dev, vram_img, img_mem, 0) == VK_SUCCESS, "underlay vkBindImageMemory");
+
+	VkImageViewCreateInfo ivci = { 0 };
+	ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	ivci.image = vram_img;
+	ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	ivci.format = VK_FORMAT_B8G8R8A8_UNORM;
+	ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	ivci.subresourceRange.levelCount = 1;
+	ivci.subresourceRange.layerCount = 1;
+	VkImageView view = VK_NULL_HANDLE;
+	CHECK(vkCreateImageView(dev, &ivci, NULL, &view) == VK_SUCCESS, "underlay vkCreateImageView");
+
+	VkAttachmentDescription att = { 0 };
+	att.format = VK_FORMAT_B8G8R8A8_UNORM;
+	att.samples = VK_SAMPLE_COUNT_1_BIT;
+	att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+	VkSubpassDescription subp = { 0 };
+	subp.colorAttachmentCount = 1;
+	subp.pColorAttachments = &cref;
+	VkRenderPassCreateInfo rpci = { 0 };
+	rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	rpci.attachmentCount = 1;
+	rpci.pAttachments = &att;
+	rpci.subpassCount = 1;
+	rpci.pSubpasses = &subp;
+	VkRenderPass rp = VK_NULL_HANDLE;
+	CHECK(vkCreateRenderPass(dev, &rpci, NULL, &rp) == VK_SUCCESS, "underlay vkCreateRenderPass");
+
+	VkFramebufferCreateInfo fbci = { 0 };
+	fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+	fbci.renderPass = rp;
+	fbci.attachmentCount = 1;
+	fbci.pAttachments = &view;
+	fbci.width = UW;
+	fbci.height = UH;
+	fbci.layers = 1;
+	VkFramebuffer vfb = VK_NULL_HANDLE;
+	CHECK(vkCreateFramebuffer(dev, &fbci, NULL, &vfb) == VK_SUCCESS, "underlay vkCreateFramebuffer");
+
+	VkCommandPoolCreateInfo cpci = { 0 };
+	cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	VkCommandPool cpool = VK_NULL_HANDLE;
+	CHECK(vkCreateCommandPool(dev, &cpci, NULL, &cpool) == VK_SUCCESS, "underlay vkCreateCommandPool");
+	VkCommandBufferAllocateInfo cbai = { 0 };
+	cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cbai.commandPool = cpool;
+	cbai.commandBufferCount = 1;
+	VkCommandBuffer cb = NULL;
+	CHECK(vkAllocateCommandBuffers(dev, &cbai, &cb) == VK_SUCCESS, "underlay vkAllocateCommandBuffers");
+
+	VkCommandBufferBeginInfo cbbi = { 0 };
+	cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	CHECK(vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS, "underlay vkBeginCommandBuffer");
+	VkClearValue clear;
+	memset(&clear, 0, sizeof(clear));
+	clear.color.float32[0] = 50.0f / 255.0f;  /* R=50 */
+	clear.color.float32[1] = 100.0f / 255.0f; /* G=100 */
+	clear.color.float32[2] = 200.0f / 255.0f; /* B=200 */
+	clear.color.float32[3] = 1.0f;
+	VkRenderPassBeginInfo rpbi = { 0 };
+	rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	rpbi.renderPass = rp;
+	rpbi.framebuffer = vfb;
+	rpbi.renderArea.extent.width = UW;
+	rpbi.renderArea.extent.height = UH;
+	rpbi.clearValueCount = 1;
+	rpbi.pClearValues = &clear;
+	vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+	vkCmdEndRenderPass(cb);
+	CHECK(vkEndCommandBuffer(cb) == VK_SUCCESS, "underlay vkEndCommandBuffer");
+	VkSubmitInfo si = { 0 };
+	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &cb;
+	CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS, "underlay vkQueueSubmit");
+	CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS, "underlay vkQueueWaitIdle");
+
+	/* Build premultiplied desktop:
+	 *   - Outside [16..80)x[16..80): opaque red (B=10, G=20, R=200, A=255)
+	 *   - Left half of underlay [16..48)x[16..80): punched hole (0,0,0,0)
+	 *   - Top-right quarter [48..80)x[16..48): soft shadow (0,0,0,100)
+	 *   - Bottom-right quarter [48..80)x[48..80): premul menu (188,188,188,200)
+	 */
+	uint32_t *dpx = (uint32_t *)desktop_blob.host_ptr;
+	for (uint32_t y = 0; y < H; y++) {
+		for (uint32_t x = 0; x < W; x++) {
+			uint32_t p = 0xFFC8140AU; /* opaque red B=10,G=20,R=200,A=255 */
+			if (x >= UX && x < UX + UW && y >= UY && y < UY + UH) {
+				if (x < UX + 32U)
+					p = 0x00000000U; /* punched hole */
+				else if (y < UY + 32U)
+					p = 0x64000000U; /* shadow alpha=100 */
+				else
+					p = 0xC8BCBCBCU; /* premul menu rgb=188, alpha=200 */
+			}
+			dpx[y * W + x] = p;
+		}
+	}
+
+	struct venus_cmd_kms_present_frame pcmd;
+	struct venus_rsp_kms_present_frame prsp;
+	memset(&pcmd, 0, sizeof(pcmd));
+	memset(&prsp, 0, sizeof(prsp));
+	pcmd.output_id = 0;
+	pcmd.flags = VENUS_KMS_PRESENT_DESKTOP_UNDERLAY;
+	pcmd.desktop_resource_id = desktop_blob.resource_id;
+	pcmd.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pcmd.desktop_shm_offset = desktop_blob.shm_offset;
+	pcmd.desktop_width = W;
+	pcmd.desktop_height = H;
+	pcmd.desktop_stride = W * 4U;
+	pcmd.overlay_count = 1;
+	pcmd.frame_seq = 9001;
+	pcmd.overlays[0].vk_image_id = (uint32_t)vram_img;
+	pcmd.overlays[0].flags = VENUS_KMS_OVERLAY_SRC_VRAM_VK
+		| VENUS_KMS_OVERLAY_UNDERLAY;
+	pcmd.overlays[0].dst_x = (int32_t)UX;
+	pcmd.overlays[0].dst_y = (int32_t)UY;
+	pcmd.overlays[0].dst_w = UW;
+	pcmd.overlays[0].dst_h = UH;
+	pcmd.overlays[0].src_w = UW;
+	pcmd.overlays[0].src_h = UH;
+	pcmd.overlays[0].z_order = 0;
+	pcmd.overlays[0].owner_ch = 1U;
+
+	CHECK(venus_client_kms_present_frame(vc, &pcmd, &prsp) == 0,
+		"present underlay frame");
+	CHECK(prsp.used_vram_gpu == 1U, "underlay frame used GPU path");
+	CHECK(prsp.overlays_composited == 1U, "underlay composited count == 1");
+
+	/* Capture composited frame on demand via Channel 0 */
+	struct venus_cmd_kms_capture_frame ccmd;
+	struct venus_rsp_kms_capture_frame crsp;
+	memset(&ccmd, 0, sizeof(ccmd));
+	memset(&crsp, 0, sizeof(crsp));
+	ccmd.output_id = 0;
+	ccmd.width = W;
+	ccmd.height = H;
+	ccmd.stride = W * 4U;
+	ccmd.dst_shm_offset = capture_blob.shm_offset;
+	CHECK(venus_client_kms_capture_frame(vc, &ccmd, &crsp) == 0,
+		"capture composited frame on channel 0");
+	CHECK(crsp.width == W && crsp.height == H && crsp.bytes_written == W * H * 4U,
+		"capture response dimensions and byte count");
+
+	const uint8_t *cap = (const uint8_t *)capture_blob.host_ptr;
+	/* 1. Outside underlay (4, 4): opaque red B=10, G=20, R=200 */
+	const uint8_t *p_out = cap + (4U * W + 4U) * 4U;
+	CHECK(abs((int)p_out[0] - 10) <= 1 && abs((int)p_out[1] - 20) <= 1
+		&& abs((int)p_out[2] - 200) <= 1, "outside underlay is opaque red");
+	/* 2. Punched hole (24, 24): pure underlay B=200, G=100, R=50 */
+	const uint8_t *p_hole = cap + (24U * W + 24U) * 4U;
+	CHECK(abs((int)p_hole[0] - 200) <= 1 && abs((int)p_hole[1] - 100) <= 1
+		&& abs((int)p_hole[2] - 50) <= 1, "punched hole reveals pure underlay");
+	/* 3. Shadow (60, 24): underlay * (1 - 100/255) = (122, 61, 30) */
+	const uint8_t *p_sh = cap + (24U * W + 60U) * 4U;
+	CHECK(abs((int)p_sh[0] - 122) <= 2 && abs((int)p_sh[1] - 61) <= 2
+		&& abs((int)p_sh[2] - 30) <= 2, "soft shadow SRC_OVER over underlay");
+	/* 4. Translucent menu (60, 60): 188 + underlay * (55/255) = (231, 210, 199) */
+	const uint8_t *p_menu = cap + (60U * W + 60U) * 4U;
+	CHECK(abs((int)p_menu[0] - 231) <= 2 && abs((int)p_menu[1] - 210) <= 2
+		&& abs((int)p_menu[2] - 199) <= 2, "premul menu SRC_OVER over underlay");
+
+	printf("  Captured pixels: outside=(%u,%u,%u) hole=(%u,%u,%u) shadow=(%u,%u,%u) menu=(%u,%u,%u)\n",
+		p_out[0], p_out[1], p_out[2],
+		p_hole[0], p_hole[1], p_hole[2],
+		p_sh[0], p_sh[1], p_sh[2],
+		p_menu[0], p_menu[1], p_menu[2]);
+
+	/* Security: unprivileged 3D client MUST be rejected on CAPTURE_FRAME */
+	struct venus_client *unpriv = NULL;
+	CHECK(venus_client_connect_ex(socket_path, "unpriv_capture_probe",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &unpriv) == 0 && unpriv != NULL,
+		"connect unprivileged 3D client");
+	if (unpriv != NULL) {
+		int prc = venus_client_kms_capture_frame(unpriv, &ccmd, &crsp);
+		CHECK(prc == VENUS_ERR_PERM, "unprivileged CAPTURE_FRAME returns VENUS_ERR_PERM");
+		venus_client_disconnect(unpriv);
+	}
+
+	vkFreeCommandBuffers(dev, cpool, 1, &cb);
+	vkDestroyCommandPool(dev, cpool, NULL);
+	vkDestroyFramebuffer(dev, vfb, NULL);
+	vkDestroyRenderPass(dev, rp, NULL);
+	vkDestroyImageView(dev, view, NULL);
+	vkDestroyImage(dev, vram_img, NULL);
+	vkFreeMemory(dev, img_mem, NULL);
+	vkDestroyDevice(dev, NULL);
+	vkDestroyInstance(inst, NULL);
+
+	(void)venus_client_blob_destroy(vc, ctx_id, &capture_blob);
+	(void)venus_client_blob_destroy(vc, ctx_id, &desktop_blob);
+	return g_failures == 0 ? 0 : -1;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -690,6 +970,7 @@ main(int argc, char **argv)
 	} else {
 		if (test_kms_config_and_cursor(vc, ctx_id) == 0 &&
 		    test_mode_b_vram_compositing(vc, ctx_id, socket_path) == 0 &&
+		    test_underlay_alpha_punch_and_capture(vc, ctx_id, socket_path) == 0 &&
 		    test_power_suspend_resume(vc, ctx_id) == 0) {
 			(void)test_acpi_vfct_forwarding(vfct_path);
 		}

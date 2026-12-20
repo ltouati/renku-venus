@@ -22,7 +22,7 @@ extern "C" {
 
 #define VENUS_KMS_MAX_OUTPUTS		4U
 #define VENUS_KMS_MAX_MODES		16U
-#define VENUS_KMS_MAX_OVERLAYS		8U
+#define VENUS_KMS_MAX_OVERLAYS		32U
 #define VENUS_KMS_MAX_CURSOR_DIM	64U
 
 /* Output flags */
@@ -48,10 +48,12 @@ extern "C" {
 #define VENUS_KMS_OVERLAY_SRC_VRAM_VK		(1U << 1) /* vk_image_id resides in VRAM */
 #define VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN	(1U << 2) /* vk_image_id is blob scanout_token */
 #define VENUS_KMS_OVERLAY_FMT_RGBA8888		(1U << 3) /* source is RGBA8888 (swizzle to BGRA8888) */
+#define VENUS_KMS_OVERLAY_UNDERLAY		(1U << 4) /* composited beneath premultiplied 2D desktop */
 
 /* Present flags */
-#define VENUS_KMS_PRESENT_VSYNC		(1U << 0)
-#define VENUS_KMS_PRESENT_READBACK_CRC	(1U << 1) /* Verification/test readback */
+#define VENUS_KMS_PRESENT_VSYNC			(1U << 0)
+#define VENUS_KMS_PRESENT_READBACK_CRC		(1U << 1) /* Verification/test readback */
+#define VENUS_KMS_PRESENT_DESKTOP_UNDERLAY	(1U << 2) /* Desktop has valid premul alpha over underlays */
 
 /* Power state commands */
 #define VENUS_POWER_CMD_SUSPEND		1U
@@ -158,6 +160,30 @@ struct venus_rsp_kms_present_frame {
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_kms_present_frame) == 40,
 	"venus_rsp_kms_present_frame size mismatch");
+
+/* Privileged Channel-0 on-demand composited frame capture (for Screenshot) */
+struct venus_cmd_kms_capture_frame {
+	uint32_t output_id;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint64_t dst_shm_offset;
+	uint32_t flags;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_capture_frame) == 32,
+	"venus_cmd_kms_capture_frame size mismatch");
+
+struct venus_rsp_kms_capture_frame {
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t bytes_written;
+	uint32_t crc32;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_kms_capture_frame) == 24,
+	"venus_rsp_kms_capture_frame size mismatch");
 
 struct venus_cmd_kms_set_cursor {
 	uint32_t output_id;

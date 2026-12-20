@@ -72,6 +72,7 @@ status_t venus_validate_layer_buffer(renku_acc_buffer_handle buffer,
 	team_id team);
 status_t venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 	uint64* _sequence);
+status_t venus_capture_frame(const renku_acc_capture_request* request);
 
 #ifdef __cplusplus
 }

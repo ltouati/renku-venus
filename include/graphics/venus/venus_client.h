@@ -199,6 +199,10 @@ int venus_client_gpu_policy(struct venus_client *client,
 	const struct venus_cmd_gpu_policy *cmd,
 	struct venus_rsp_gpu_policy *out_rsp);
 
+int venus_client_kms_capture_frame(struct venus_client *c,
+	const struct venus_cmd_kms_capture_frame *cmd,
+	struct venus_rsp_kms_capture_frame *out_rsp);
+
 #ifdef __cplusplus
 }
 #endif

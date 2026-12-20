@@ -4569,6 +4569,15 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			guestd_handle_kms_present_frame(g, req, payload);
 			break;
 
+		case VENUS_CMD_KMS_CAPTURE_FRAME:
+			if (g->active_ch != 0 ||
+			    (g->channels[0].flags & VENUS_CHAN_FLAG_KMS) == 0) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
+			guestd_handle_kms_capture_frame(g, req, payload);
+			break;
+
 		case VENUS_CMD_KMS_SET_CURSOR:
 			if (g->active_ch != 0 ||
 			    (g->channels[0].flags & VENUS_CHAN_FLAG_KMS) == 0) {

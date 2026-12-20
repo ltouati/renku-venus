@@ -213,6 +213,7 @@ enum venus_opcode {
 	VENUS_CMD_AUDIO_WRITE		= 0x001E, /* Write interleaved PCM frames */
 	VENUS_CMD_AUDIO_CLOSE		= 0x001F, /* Close PCM playback stream */
 	VENUS_CMD_GPU_POLICY		= 0x0020, /* Query / set hybrid dGPU PRIME policy */
+	VENUS_CMD_KMS_CAPTURE_FRAME	= 0x0021, /* Channel-0 on-demand composited frame capture */
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,
@@ -234,6 +235,7 @@ enum venus_opcode {
 	VENUS_RSP_AUDIO_OPEN		= 0x801D,
 	VENUS_RSP_AUDIO_WRITE		= 0x801E,
 	VENUS_RSP_GPU_POLICY		= 0x8020,
+	VENUS_RSP_KMS_CAPTURE_FRAME	= 0x8021,
 
 	VENUS_EVT_FENCE_SIGNAL		= 0x9001,
 	VENUS_EVT_GUEST_SHUTDOWN	= 0x9002,

@@ -1787,6 +1787,42 @@ venus_client_kms_present_frame(struct venus_client *c,
 
 
 int
+venus_client_kms_capture_frame(struct venus_client *c,
+	const struct venus_cmd_kms_capture_frame *cmd,
+	struct venus_rsp_kms_capture_frame *out_rsp)
+{
+	struct venus_msg_header hdr;
+	struct venus_rsp_kms_capture_frame rsp;
+	uint32_t rsp_len = 0;
+	int rc;
+
+	if (c == NULL || cmd == NULL)
+		return VENUS_ERR_INVALID;
+
+	venus_client_lock(c);
+	memset(&hdr, 0, sizeof(hdr));
+	memset(&rsp, 0, sizeof(rsp));
+	hdr.opcode = VENUS_CMD_KMS_CAPTURE_FRAME;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = venus_alloc_request_id(c);
+
+	rc = venus_push_h2g_blocking(c, &hdr, cmd, sizeof(*cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_KMS_CAPTURE_FRAME, &rsp, sizeof(rsp),
+			&rsp_len, VENUS_DEFAULT_TIMEOUT_MS);
+		if (rc == 0 && rsp_len < sizeof(rsp))
+			rc = VENUS_ERR_PROTO;
+	}
+	if (rc == 0 && out_rsp != NULL)
+		*out_rsp = rsp;
+	venus_client_unlock(c);
+	return rc;
+}
+
+
+int
 venus_client_kms_set_cursor(struct venus_client *c,
 	const struct venus_cmd_kms_set_cursor *cmd)
 {
