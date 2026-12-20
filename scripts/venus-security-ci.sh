@@ -635,7 +635,7 @@ EOF
 	local t0 t1 rc_sec24=0
 	t0="$(ms_now)"
 	timeout -k 5 90 qemu-system-x86_64 \
-		-machine q35 -accel tcg,thread=multi -cpu max -smp "$(nproc)" \
+		-machine q35 -accel tcg,thread=multi -cpu max,-avx,-avx2,-fma -smp "$(nproc)" \
 		-m 768 -display none -monitor none -nic none -no-reboot \
 		-kernel "$bzimage" \
 		-initrd "$out/combined.cpio.gz" \
@@ -664,7 +664,7 @@ EOF
 	local rc=0
 	t0="$(ms_now)"
 	timeout -k 5 90 qemu-system-x86_64 \
-		-machine q35 -accel tcg,thread=multi -cpu max -smp "$(nproc)" \
+		-machine q35 -accel tcg,thread=multi -cpu max,-avx,-avx2,-fma -smp "$(nproc)" \
 		-m 768 -display none -monitor none -nic none -no-reboot \
 		-kernel "$bzimage" \
 		-initrd "$out/combined.cpio.gz" \
