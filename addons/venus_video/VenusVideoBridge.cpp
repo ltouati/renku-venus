@@ -589,3 +589,61 @@ void
 VenusVideoBridge::Reset() {}
 
 #endif // __x86_64__
+
+extern "C" {
+
+void*
+renku_venus_video_create(int codecId, int width, int height,
+	const uint8_t* extradata, int extradataSize)
+{
+	return VenusVideoBridge::Create((AVCodecID)codecId, width, height,
+		extradata, extradataSize);
+}
+
+void
+renku_venus_video_destroy(void* handle)
+{
+	delete static_cast<VenusVideoBridge*>(handle);
+}
+
+status_t
+renku_venus_video_decode(void* handle, const uint8_t* data, size_t size,
+	int64_t pts, bool wantBgra32, bool exportScanout, bool skipCpuCopy,
+	AVFrame* outFrame, bool* outFrameReady, uint32* outScanoutToken,
+	bool* outSkippedCpuCopy)
+{
+	if (handle == NULL)
+		return B_BAD_VALUE;
+	return static_cast<VenusVideoBridge*>(handle)->DecodePacket(data, size, pts,
+		wantBgra32, exportScanout, skipCpuCopy, outFrame, outFrameReady,
+		outScanoutToken, outSkippedCpuCopy);
+}
+
+status_t
+renku_venus_video_flush(void* handle, bool wantBgra32, bool exportScanout,
+	bool skipCpuCopy, AVFrame* outFrame, bool* outFrameReady,
+	uint32* outScanoutToken, bool* outSkippedCpuCopy)
+{
+	if (handle == NULL)
+		return B_BAD_VALUE;
+	return static_cast<VenusVideoBridge*>(handle)->FlushDrain(wantBgra32,
+		exportScanout, skipCpuCopy, outFrame, outFrameReady, outScanoutToken,
+		outSkippedCpuCopy);
+}
+
+void
+renku_venus_video_reset(void* handle)
+{
+	if (handle != NULL)
+		static_cast<VenusVideoBridge*>(handle)->Reset();
+}
+
+const char*
+renku_venus_video_driver_name(const void* handle)
+{
+	if (handle == NULL)
+		return "venus-vaapi";
+	return static_cast<const VenusVideoBridge*>(handle)->DriverName();
+}
+
+} // extern "C"

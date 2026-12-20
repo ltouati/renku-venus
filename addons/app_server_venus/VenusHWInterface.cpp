@@ -1810,3 +1810,11 @@ VenusHWInterface::CopyBackToFront(const BRect& frame)
 		(uint32)(frame.IntegerWidth() + 1),
 		(uint32)(frame.IntegerHeight() + 1), false);
 }
+
+extern "C" HWInterface*
+renku_create_venus_hw_interface(uint32 index)
+{
+	if (VenusHWInterface::IsDisabledBySafeMode())
+		return NULL;
+	return new(std::nothrow) VenusHWInterface(index);
+}
