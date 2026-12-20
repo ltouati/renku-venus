@@ -175,6 +175,26 @@ int venus_client_video_session_destroy(struct venus_client *client,
 	uint32_t session_id);
 
 /*
+ * Hardware Video Encode & Zero-Readback KMS Capture API (VA-API in Guest).
+ */
+int venus_client_video_enc_query_caps(struct venus_client *client,
+	struct venus_rsp_video_enc_query_caps *out_caps);
+
+int venus_client_video_enc_session_create(struct venus_client *client,
+	const struct venus_cmd_video_enc_session_create *cmd,
+	struct venus_rsp_video_enc_session_create *out_rsp);
+
+int venus_client_video_enc_reconfig(struct venus_client *client,
+	const struct venus_cmd_video_enc_reconfig *cmd);
+
+int venus_client_video_enc_encode(struct venus_client *client,
+	const struct venus_cmd_video_enc_encode *cmd,
+	struct venus_rsp_video_enc_encode *out_rsp);
+
+int venus_client_video_enc_session_destroy(struct venus_client *client,
+	uint32_t session_id);
+
+/*
  * HDMI / DisplayPort Digital Audio Bridge API (Guest ALSA -> Host media_server).
  */
 int venus_client_audio_query(struct venus_client *client,

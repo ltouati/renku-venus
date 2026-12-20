@@ -250,6 +250,11 @@ run_mode_c() {
 		-I"$REPO_ROOT/include" -I"$REPO_ROOT/guest" \
 		"$REPO_ROOT/tests/venus_test_vaapi_shim.c" \
 		-o "$out/libvenus_test_vaapi_shim.so"
+	build_c libvenus_test_vaapi_shim_tsan \
+		gcc -fsanitize=thread -fno-omit-frame-pointer -O1 -g -shared -fPIC -std=c11 -D_GNU_SOURCE $warn \
+		-I"$REPO_ROOT/include" -I"$REPO_ROOT/guest" \
+		"$REPO_ROOT/tests/venus_test_vaapi_shim.c" \
+		-o "$out/libvenus_test_vaapi_shim_tsan.so"
 	build_c venus_guestd_tsan \
 		gcc -fsanitize=thread -fno-omit-frame-pointer -O1 -g -std=c11 -D_GNU_SOURCE $warn \
 		-I"$REPO_ROOT/include" \
@@ -341,7 +346,8 @@ run_mode_c() {
 		"$out/venus_kms_m4_test" --guestd "$out/venus_guestd_asan"
 	run_c_step venus_perf_concurrency_test 0 \
 		env VK_DRIVER_FILES="$lvp_icd" ASAN_OPTIONS="$asan_noleak" UBSAN_OPTIONS="$ubsan_opts" \
-		"$out/venus_perf_concurrency_test" --guestd "$out/venus_guestd_asan"
+		"$out/venus_perf_concurrency_test" --guestd "$out/venus_guestd_asan" \
+		--vaapi-helper "$out/libvenus_test_vaapi_shim.so"
 
 	# Security suites (run with --audit so every SEC-XX emits a structured verdict)
 	run_c_step venus_vmm_host_sec_test 1 \
@@ -360,6 +366,11 @@ run_mode_c() {
 		env VK_DRIVER_FILES="$lvp_icd" TSAN_OPTIONS="halt_on_error=1" \
 		"$out/venus_guestd_sec_test_tsan" --guestd "$out/venus_guestd_tsan" \
 		--only SEC-06 --strict --mode C
+	run_c_step venus_guestd_sec65_tsan 1 \
+		env VK_DRIVER_FILES="$lvp_icd" TSAN_OPTIONS="halt_on_error=1" \
+		"$out/venus_guestd_sec_test_tsan" --guestd "$out/venus_guestd_tsan" \
+		--vaapi-helper "$out/libvenus_test_vaapi_shim_tsan.so" \
+		--only SEC-65 --strict --mode C
 }
 
 # ==============================================================================
@@ -625,7 +636,7 @@ EOF
 	t0="$(ms_now)"
 	timeout -k 5 90 qemu-system-x86_64 \
 		-machine q35 -accel tcg,thread=multi -cpu max -smp "$(nproc)" \
-		-m 512 -display none -monitor none -nic none -no-reboot \
+		-m 768 -display none -monitor none -nic none -no-reboot \
 		-kernel "$bzimage" \
 		-initrd "$out/combined.cpio.gz" \
 		-append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/sec24_boot quiet panic=-1" \
@@ -641,6 +652,9 @@ EOF
 	elif grep -qE 'Kernel panic|BUG:|Oops:|Call Trace:' "$log_sec24"; then
 		grep -nE 'Kernel panic|BUG:|Oops:|Call Trace:' "$log_sec24" | head -n 20 >&2
 		fail_hard "Mode B2 TCG SEC-24 guest kernel error detected"
+	elif grep -qE 'finit_module\([^)]*\) failed' "$log_sec24"; then
+		grep -nE 'finit_module\([^)]*\) failed' "$log_sec24" | head -n 20 >&2
+		fail_hard "Mode B2 TCG SEC-24 guest module load failed"
 	else
 		record_sec_lines "$log_sec24"
 	fi
@@ -651,7 +665,7 @@ EOF
 	t0="$(ms_now)"
 	timeout -k 5 90 qemu-system-x86_64 \
 		-machine q35 -accel tcg,thread=multi -cpu max -smp "$(nproc)" \
-		-m 512 -display none -monitor none -nic none -no-reboot \
+		-m 768 -display none -monitor none -nic none -no-reboot \
 		-kernel "$bzimage" \
 		-initrd "$out/combined.cpio.gz" \
 		-append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 rdinit=/sec_b2_runner quiet panic=-1" \

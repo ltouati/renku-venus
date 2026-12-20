@@ -29,6 +29,7 @@
 
 #define GUESTD_MAX_VIDEO_SESSIONS	16U
 #define GUESTD_MAX_VIDEO_PER_CHAN	4U
+#define GUESTD_MAX_VIDEO_ENC_PER_CHAN	4U
 #define GUESTD_VIDEO_SCANOUT_SLOTS	2U
 #define GUESTD_VIDEO_RPC_TIMEOUT_MS	5000
 
@@ -59,14 +60,46 @@ struct guest_video_session {
 	struct guest_video_scanout_slot slots[GUESTD_VIDEO_SCANOUT_SLOTS];
 };
 
+struct guest_video_enc_session {
+	bool in_use;
+	uint32_t session_id;
+	uint32_t worker_sess_id;
+	uint32_t owner_ch;
+	uint32_t codec;
+	uint32_t src_width;
+	uint32_t src_height;
+	uint32_t enc_width;
+	uint32_t enc_height;
+	uint32_t in_pixfmt;
+	uint32_t bitrate_kbps;
+	uint32_t fps_num;
+	uint32_t fps_den;
+	uint32_t gop_size;
+	uint32_t flags;
+	uint32_t hw_active;
+	uint32_t kms_output_id;
+	bool source_kms;
+	uint32_t sent_slot_gen[KMS_DMABUF_SLOTS];
+	int in_memfd;
+	void *in_memfd_map;
+	size_t in_memfd_cap;
+	int out_memfd;
+	void *out_memfd_map;
+	size_t out_memfd_cap;
+};
+
 struct guest_video_state {
 	bool initialized;
 	bool worker_alive;
+	bool enc_supported;
 	pid_t worker_pid;
 	int worker_fd;
 	struct venus_vaapi_caps caps;
+	struct venus_vaapi_enc_caps enc_caps;
 	uint32_t next_session_id;
+	uint32_t next_enc_session_id;
 	struct guest_video_session sessions[GUESTD_MAX_VIDEO_SESSIONS];
+	struct guest_video_enc_session enc_sessions[GUESTD_MAX_VIDEO_SESSIONS];
 };
 
 static int
@@ -91,6 +124,62 @@ guestd_create_memfd(const char *name, size_t size, const void *initial_data)
 		}
 	}
 	return fd;
+}
+
+static void
+guestd_video_enc_release_memfds(struct guest_video_enc_session *s)
+{
+	if (s == NULL)
+		return;
+	if (s->in_memfd_map != NULL && s->in_memfd_cap > 0) {
+		munmap(s->in_memfd_map, s->in_memfd_cap);
+		s->in_memfd_map = NULL;
+		s->in_memfd_cap = 0;
+	}
+	if (s->in_memfd >= 0) {
+		close(s->in_memfd);
+		s->in_memfd = -1;
+	}
+	if (s->out_memfd_map != NULL && s->out_memfd_cap > 0) {
+		munmap(s->out_memfd_map, s->out_memfd_cap);
+		s->out_memfd_map = NULL;
+		s->out_memfd_cap = 0;
+	}
+	if (s->out_memfd >= 0) {
+		close(s->out_memfd);
+		s->out_memfd = -1;
+	}
+}
+
+static bool
+guestd_video_enc_ensure_memfd(int *fd_p, void **map_p, size_t *cap_p,
+	const char *name, size_t needed, size_t min_alloc)
+{
+	if (needed == 0)
+		return false;
+	if (*fd_p >= 0 && *map_p != NULL && *cap_p >= needed)
+		return true;
+
+	size_t alloc_sz = (needed < min_alloc) ? min_alloc : needed;
+	alloc_sz = (alloc_sz + 4095U) & ~(size_t)4095U;
+	int fd = guestd_create_memfd(name, alloc_sz, NULL);
+	if (fd < 0)
+		return false;
+	void *m = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED) {
+		close(fd);
+		return false;
+	}
+
+	if (*map_p != NULL && *cap_p > 0)
+		munmap(*map_p, *cap_p);
+	if (*fd_p >= 0)
+		close(*fd_p);
+
+	*fd_p = fd;
+	*map_p = m;
+	*cap_p = alloc_sz;
+	return true;
 }
 
 static bool
@@ -200,13 +289,23 @@ guestd_video_kill_worker(struct guestd_state *g)
 		v->worker_pid = -1;
 	}
 	v->worker_alive = false;
+	g->vk_has_video_decode = false;
+	g->vk_has_video_encode = false;
+	g->vk_has_kms_capture = false;
 
-	/* Release all scanout slots from dead worker sessions safely */
+	/* Release all scanout slots and encode memfds from dead worker sessions safely */
 	for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++) {
 		struct guest_video_session *s = &v->sessions[i];
 		if (s->in_use) {
 			guestd_video_release_all_scanouts(g, s, true);
 			memset(s, 0, sizeof(*s));
+		}
+		struct guest_video_enc_session *es = &v->enc_sessions[i];
+		if (es->in_use) {
+			guestd_video_enc_release_memfds(es);
+			memset(es, 0, sizeof(*es));
+			es->in_memfd = -1;
+			es->out_memfd = -1;
 		}
 	}
 }
@@ -254,6 +353,10 @@ guestd_video_init(struct guestd_state *g)
 			return false;
 		g->video->worker_pid = -1;
 		g->video->worker_fd = -1;
+		for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++) {
+			g->video->enc_sessions[i].in_memfd = -1;
+			g->video->enc_sessions[i].out_memfd = -1;
+		}
 	}
 	struct guest_video_state *v = g->video;
 	if (v->initialized)
@@ -325,7 +428,8 @@ guestd_video_init(struct guestd_state *g)
 	if (rrc != 0 || init_rsp.magic != VAAPI_IPC_MAGIC ||
 	    init_rsp.status != VENUS_OK ||
 	    init_rsp.caps.abi_version != VENUS_VAAPI_ABI_VERSION ||
-	    init_rsp.caps.codec_mask == 0) {
+	    (init_rsp.caps.codec_mask == 0 &&
+	     (init_rsp.enc_supported == 0 || init_rsp.enc_caps.codec_mask == 0))) {
 		guestd_video_kill_worker(g);
 		return false;
 	}
@@ -336,13 +440,33 @@ guestd_video_init(struct guestd_state *g)
 		v->caps.max_width = 4096U;
 	if (v->caps.max_height == 0 || v->caps.max_height > VENUS_VIDEO_MAX_DIMENSION)
 		v->caps.max_height = 4096U;
+
+	v->enc_supported = (init_rsp.enc_supported != 0 &&
+		init_rsp.enc_caps.codec_mask != 0);
+	if (v->enc_supported) {
+		v->enc_caps = init_rsp.enc_caps;
+		v->enc_caps.driver_name[sizeof(v->enc_caps.driver_name) - 1] = '\0';
+		if (v->enc_caps.max_width == 0 ||
+		    v->enc_caps.max_width > VENUS_VIDEO_MAX_DIMENSION)
+			v->enc_caps.max_width = 4096U;
+		if (v->enc_caps.max_height == 0 ||
+		    v->enc_caps.max_height > VENUS_VIDEO_MAX_DIMENSION)
+			v->enc_caps.max_height = 4096U;
+	}
+
 	v->worker_alive = true;
 	if (v->caps.hw_backend != 0)
 		g->vk_has_video_decode = true;
+	if (v->enc_supported && (v->enc_caps.hw_backend != 0 || g->loopback)) {
+		g->vk_has_video_encode = true;
+		if ((v->enc_caps.flags & VENUS_VIDEO_ENC_CAP_KMS_CAPTURE) != 0 || g->loopback)
+			g->vk_has_kms_capture = true;
+	}
 
-	fprintf(stderr, "venus_guestd: out-of-process video worker active (pid=%d backend=%u driver='%s' codecs=0x%x drm_mod=%d)\n",
+	fprintf(stderr, "venus_guestd: out-of-process video worker active (pid=%d backend=%u driver='%s' dec=0x%x enc=0x%x drm_mod=%d)\n",
 		(int)v->worker_pid, v->caps.hw_backend, v->caps.driver_name,
-		v->caps.codec_mask, g->vk_has_drm_modifier ? 1 : 0);
+		v->caps.codec_mask, v->enc_supported ? v->enc_caps.codec_mask : 0U,
+		g->vk_has_drm_modifier ? 1 : 0);
 	return true;
 }
 
@@ -750,6 +874,28 @@ guestd_video_destroy_session_entry(struct guestd_state *g,
 }
 
 static void
+guestd_video_enc_destroy_session_entry(struct guestd_state *g,
+	struct guest_video_enc_session *s)
+{
+	if (s == NULL || !s->in_use)
+		return;
+	if (s->worker_sess_id != 0 && g->video != NULL && g->video->worker_alive) {
+		struct vaapi_ipc_req req;
+		struct vaapi_ipc_rsp rsp;
+		memset(&req, 0, sizeof(req));
+		memset(&rsp, 0, sizeof(rsp));
+		req.magic = VAAPI_IPC_MAGIC;
+		req.op = VAAPI_IPC_ENC_DESTROY;
+		req.sess_id = s->worker_sess_id;
+		(void)guestd_video_rpc(g, &req, NULL, 0, &rsp, NULL);
+	}
+	guestd_video_enc_release_memfds(s);
+	memset(s, 0, sizeof(*s));
+	s->in_memfd = -1;
+	s->out_memfd = -1;
+}
+
+static void
 guestd_video_cleanup_channel(struct guestd_state *g, uint32_t ch)
 {
 	if (g->video == NULL)
@@ -758,6 +904,9 @@ guestd_video_cleanup_channel(struct guestd_state *g, uint32_t ch)
 		struct guest_video_session *s = &g->video->sessions[i];
 		if (s->in_use && s->owner_ch == ch)
 			guestd_video_destroy_session_entry(g, s);
+		struct guest_video_enc_session *es = &g->video->enc_sessions[i];
+		if (es->in_use && es->owner_ch == ch)
+			guestd_video_enc_destroy_session_entry(g, es);
 	}
 }
 
@@ -766,8 +915,10 @@ guestd_video_shutdown(struct guestd_state *g)
 {
 	if (g->video == NULL)
 		return;
-	for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++)
+	for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++) {
 		guestd_video_destroy_session_entry(g, &g->video->sessions[i]);
+		guestd_video_enc_destroy_session_entry(g, &g->video->enc_sessions[i]);
+	}
 	guestd_video_kill_worker(g);
 	free(g->video);
 	g->video = NULL;
@@ -1171,6 +1322,570 @@ guestd_handle_video_session_destroy(struct guestd_state *g,
 		return;
 	}
 	guestd_video_destroy_session_entry(g, s);
+	send_generic_reply(g, req, VENUS_OK);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Hardware Video Encode & Zero-Readback KMS Capture Handlers                 */
+/* -------------------------------------------------------------------------- */
+
+static struct guest_video_enc_session *
+guestd_find_video_enc_session(struct guestd_state *g, uint32_t session_id,
+	int32_t *out_err)
+{
+	if (g->video == NULL || session_id == 0) {
+		*out_err = VENUS_ERR_INVALID;
+		return NULL;
+	}
+	for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++) {
+		struct guest_video_enc_session *s = &g->video->enc_sessions[i];
+		if (s->in_use && s->session_id == session_id) {
+			if (s->owner_ch != g->active_ch) {
+				*out_err = VENUS_ERR_PERM;
+				return NULL;
+			}
+			*out_err = 0;
+			return s;
+		}
+	}
+	*out_err = VENUS_ERR_NOENT;
+	return NULL;
+}
+
+static void
+guestd_handle_video_enc_query_caps(struct guestd_state *g,
+	const struct venus_msg_header *req)
+{
+	struct venus_msg_header rsp_hdr;
+	struct venus_rsp_video_enc_query_caps rsp;
+	memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+	memset(&rsp, 0, sizeof(rsp));
+	rsp_hdr.opcode = VENUS_RSP_VIDEO_ENC_QUERY_CAPS;
+	rsp_hdr.request_id = req->request_id;
+	rsp_hdr.ctx_id = req->ctx_id;
+
+	if (g->video != NULL && g->video->worker_alive && g->video->enc_supported) {
+		rsp.hw_backend = g->video->enc_caps.hw_backend;
+		rsp.codec_mask = g->video->enc_caps.codec_mask;
+		rsp.max_width = g->video->enc_caps.max_width;
+		rsp.max_height = g->video->enc_caps.max_height;
+		rsp.in_pixfmt_mask = g->video->enc_caps.in_pixfmt_mask;
+		rsp.flags = g->video->enc_caps.flags;
+		if (g->loopback)
+			rsp.flags |= VENUS_VIDEO_ENC_CAP_KMS_CAPTURE;
+		snprintf(rsp.driver_name, sizeof(rsp.driver_name), "%s",
+			g->video->enc_caps.driver_name);
+	}
+	guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+}
+
+static void
+guestd_handle_video_enc_session_create(struct guestd_state *g,
+	const struct venus_msg_header *req, const uint8_t *payload)
+{
+	struct venus_msg_header rsp_hdr;
+	struct venus_rsp_video_enc_session_create rsp;
+	memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+	memset(&rsp, 0, sizeof(rsp));
+	rsp_hdr.opcode = VENUS_RSP_VIDEO_ENC_SESSION_CREATE;
+	rsp_hdr.request_id = req->request_id;
+	rsp_hdr.ctx_id = req->ctx_id;
+
+	if (req->payload_size < sizeof(struct venus_cmd_video_enc_session_create)) {
+		rsp_hdr.status = VENUS_ERR_INVALID;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	struct venus_cmd_video_enc_session_create cmd;
+	memcpy(&cmd, payload, sizeof(cmd));
+
+	const uint32_t allowed_flags = VENUS_VIDEO_ENC_FLAG_FORCE_IDR
+		| VENUS_VIDEO_ENC_FLAG_LOW_LATENCY
+		| VENUS_VIDEO_ENC_FLAG_SKIP_UNCHANGED
+		| VENUS_VIDEO_ENC_FLAG_SOURCE_KMS;
+	if ((cmd.flags & ~allowed_flags) != 0) {
+		rsp_hdr.status = VENUS_ERR_INVALID;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	bool source_kms = (cmd.flags & VENUS_VIDEO_ENC_FLAG_SOURCE_KMS) != 0;
+	if (source_kms) {
+		if ((g->channels[g->active_ch].flags & VENUS_CHAN_FLAG_CAPTURE) == 0) {
+			rsp_hdr.status = VENUS_ERR_PERM;
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+			return;
+		}
+		if (cmd.kms_output_id >= VENUS_KMS_MAX_OUTPUTS) {
+			rsp_hdr.status = VENUS_ERR_INVALID;
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+			return;
+		}
+	}
+
+	if (g->video == NULL || !g->video->worker_alive || !g->video->enc_supported) {
+		rsp_hdr.status = VENUS_ERR_NOTSUP;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	uint32_t max_w = g->video->enc_caps.max_width;
+	uint32_t max_h = g->video->enc_caps.max_height;
+	if (max_w == 0 || max_w > VENUS_VIDEO_MAX_DIMENSION)
+		max_w = 4096U;
+	if (max_h == 0 || max_h > VENUS_VIDEO_MAX_DIMENSION)
+		max_h = 4096U;
+
+	uint32_t src_w = cmd.src_width;
+	uint32_t src_h = cmd.src_height;
+	if (source_kms && src_w == 0 && src_h == 0 && g->kms != NULL &&
+	    cmd.kms_output_id < VENUS_KMS_MAX_OUTPUTS) {
+		src_w = g->kms->cfg.outputs[cmd.kms_output_id].current_mode.width;
+		src_h = g->kms->cfg.outputs[cmd.kms_output_id].current_mode.height;
+	}
+	uint32_t enc_w = cmd.enc_width ? cmd.enc_width : src_w;
+	uint32_t enc_h = cmd.enc_height ? cmd.enc_height : src_h;
+	uint32_t in_pixfmt = cmd.in_pixfmt;
+	if (source_kms && in_pixfmt == 0)
+		in_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+
+	if (cmd.codec < VENUS_VIDEO_CODEC_H264 || cmd.codec > VENUS_VIDEO_CODEC_AV1 ||
+	    (g->video->enc_caps.codec_mask & VENUS_VIDEO_CODEC_BIT(cmd.codec)) == 0 ||
+	    src_w < 16U || src_h < 16U || src_w > max_w || src_h > max_h ||
+	    enc_w < 16U || enc_h < 16U || enc_w > max_w || enc_h > max_h ||
+	    (enc_w & 1U) != 0 || (enc_h & 1U) != 0 ||
+	    (in_pixfmt != VENUS_VIDEO_PIXFMT_NV12 &&
+	     in_pixfmt != VENUS_VIDEO_PIXFMT_BGRA32) ||
+	    cmd.bitrate_kbps > 500000U ||
+	    ((cmd.fps_num == 0) != (cmd.fps_den == 0)) ||
+	    cmd.fps_num > 240000U || cmd.fps_den > 10000U ||
+	    cmd.gop_size > 10000U) {
+		rsp_hdr.status = VENUS_ERR_INVALID;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	uint32_t chan_count = 0;
+	struct guest_video_enc_session *slot = NULL;
+	for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++) {
+		if (g->video->enc_sessions[i].in_use) {
+			if (g->video->enc_sessions[i].owner_ch == g->active_ch)
+				chan_count++;
+		} else if (slot == NULL) {
+			slot = &g->video->enc_sessions[i];
+		}
+	}
+	if (slot == NULL || chan_count >= GUESTD_MAX_VIDEO_ENC_PER_CHAN) {
+		rsp_hdr.status = VENUS_ERR_NOBUFS;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	struct vaapi_ipc_req wreq;
+	struct vaapi_ipc_rsp wrsp;
+	memset(&wreq, 0, sizeof(wreq));
+	memset(&wrsp, 0, sizeof(wrsp));
+	wreq.magic = VAAPI_IPC_MAGIC;
+	wreq.op = VAAPI_IPC_ENC_CREATE;
+	wreq.enc_cfg.codec = cmd.codec;
+	wreq.enc_cfg.src_width = src_w;
+	wreq.enc_cfg.src_height = src_h;
+	wreq.enc_cfg.enc_width = enc_w;
+	wreq.enc_cfg.enc_height = enc_h;
+	wreq.enc_cfg.in_pixfmt = in_pixfmt;
+	wreq.enc_cfg.bitrate_kbps = cmd.bitrate_kbps ? cmd.bitrate_kbps : 4000U;
+	wreq.enc_cfg.fps_num = cmd.fps_num ? cmd.fps_num : 60U;
+	wreq.enc_cfg.fps_den = cmd.fps_den ? cmd.fps_den : 1U;
+	wreq.enc_cfg.gop_size = cmd.gop_size ? cmd.gop_size : 60U;
+	wreq.enc_cfg.flags = cmd.flags;
+
+	int rpc_rc = guestd_video_rpc(g, &wreq, NULL, 0, &wrsp, NULL);
+	if (rpc_rc != 0 || wrsp.status != VENUS_OK || wrsp.sess_id == 0) {
+		rsp_hdr.status = (rpc_rc != 0) ? rpc_rc
+			: (wrsp.status != 0 ? wrsp.status : VENUS_ERR_NOTSUP);
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	if (++g->video->next_enc_session_id == 0)
+		g->video->next_enc_session_id = 1U;
+
+	memset(slot, 0, sizeof(*slot));
+	slot->in_memfd = -1;
+	slot->out_memfd = -1;
+	slot->in_use = true;
+	slot->session_id = g->video->next_enc_session_id;
+	slot->worker_sess_id = wrsp.sess_id;
+	slot->owner_ch = g->active_ch;
+	slot->codec = cmd.codec;
+	slot->src_width = src_w;
+	slot->src_height = src_h;
+	slot->enc_width = enc_w;
+	slot->enc_height = enc_h;
+	slot->in_pixfmt = in_pixfmt;
+	slot->bitrate_kbps = wreq.enc_cfg.bitrate_kbps;
+	slot->fps_num = wreq.enc_cfg.fps_num;
+	slot->fps_den = wreq.enc_cfg.fps_den;
+	slot->gop_size = wreq.enc_cfg.gop_size;
+	slot->flags = cmd.flags;
+	slot->hw_active = wrsp.hw_active;
+	slot->kms_output_id = source_kms ? cmd.kms_output_id : 0U;
+	slot->source_kms = source_kms;
+
+	rsp.session_id = slot->session_id;
+	rsp.hw_active = wrsp.hw_active;
+	rsp.codec = cmd.codec;
+	rsp.flags = cmd.flags;
+	guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+}
+
+static void
+guestd_handle_video_enc_reconfig(struct guestd_state *g,
+	const struct venus_msg_header *req, const uint8_t *payload)
+{
+	if (req->payload_size < sizeof(struct venus_cmd_video_enc_reconfig)) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+	struct venus_cmd_video_enc_reconfig cmd;
+	memcpy(&cmd, payload, sizeof(cmd));
+
+	const uint32_t allowed_flags = VENUS_VIDEO_ENC_FLAG_FORCE_IDR
+		| VENUS_VIDEO_ENC_FLAG_LOW_LATENCY
+		| VENUS_VIDEO_ENC_FLAG_SKIP_UNCHANGED;
+	if ((cmd.flags & ~allowed_flags) != 0 ||
+	    cmd.bitrate_kbps > 500000U ||
+	    ((cmd.fps_num == 0) != (cmd.fps_den == 0)) ||
+	    cmd.fps_num > 240000U || cmd.fps_den > 10000U ||
+	    cmd.gop_size > 10000U) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+
+	int32_t find_err = 0;
+	struct guest_video_enc_session *s = guestd_find_video_enc_session(g,
+		cmd.session_id, &find_err);
+	if (s == NULL) {
+		send_generic_reply(g, req, find_err);
+		return;
+	}
+
+	struct vaapi_ipc_req wreq;
+	struct vaapi_ipc_rsp wrsp;
+	memset(&wreq, 0, sizeof(wreq));
+	memset(&wrsp, 0, sizeof(wrsp));
+	wreq.magic = VAAPI_IPC_MAGIC;
+	wreq.op = VAAPI_IPC_ENC_RECONFIG;
+	wreq.sess_id = s->worker_sess_id;
+	wreq.enc_cfg.codec = s->codec;
+	wreq.enc_cfg.src_width = s->src_width;
+	wreq.enc_cfg.src_height = s->src_height;
+	wreq.enc_cfg.enc_width = s->enc_width;
+	wreq.enc_cfg.enc_height = s->enc_height;
+	wreq.enc_cfg.in_pixfmt = s->in_pixfmt;
+	wreq.enc_cfg.bitrate_kbps = cmd.bitrate_kbps ? cmd.bitrate_kbps : s->bitrate_kbps;
+	wreq.enc_cfg.fps_num = (cmd.fps_num && cmd.fps_den) ? cmd.fps_num : s->fps_num;
+	wreq.enc_cfg.fps_den = (cmd.fps_num && cmd.fps_den) ? cmd.fps_den : s->fps_den;
+	wreq.enc_cfg.gop_size = cmd.gop_size ? cmd.gop_size : s->gop_size;
+	wreq.enc_cfg.flags = (s->source_kms ? VENUS_VIDEO_ENC_FLAG_SOURCE_KMS : 0U)
+		| cmd.flags;
+
+	int rpc_rc = guestd_video_rpc(g, &wreq, NULL, 0, &wrsp, NULL);
+	if (rpc_rc != 0 || wrsp.status != VENUS_OK) {
+		send_generic_reply(g, req, (rpc_rc != 0) ? rpc_rc : wrsp.status);
+		return;
+	}
+
+	s->bitrate_kbps = wreq.enc_cfg.bitrate_kbps;
+	s->fps_num = wreq.enc_cfg.fps_num;
+	s->fps_den = wreq.enc_cfg.fps_den;
+	s->gop_size = wreq.enc_cfg.gop_size;
+	s->flags = wreq.enc_cfg.flags;
+	send_generic_reply(g, req, VENUS_OK);
+}
+
+static void
+guestd_handle_video_enc_encode(struct guestd_state *g,
+	const struct venus_msg_header *req, const uint8_t *payload)
+{
+	struct venus_msg_header rsp_hdr;
+	struct venus_rsp_video_enc_encode rsp;
+	memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+	memset(&rsp, 0, sizeof(rsp));
+	rsp_hdr.opcode = VENUS_RSP_VIDEO_ENC_ENCODE;
+	rsp_hdr.request_id = req->request_id;
+	rsp_hdr.ctx_id = req->ctx_id;
+
+	if (req->payload_size < sizeof(struct venus_cmd_video_enc_encode)) {
+		rsp_hdr.status = VENUS_ERR_INVALID;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+	struct venus_cmd_video_enc_encode cmd;
+	memcpy(&cmd, payload, sizeof(cmd));
+
+	const uint32_t allowed_flags = VENUS_VIDEO_ENC_FLAG_FORCE_IDR
+		| VENUS_VIDEO_ENC_FLAG_LOW_LATENCY
+		| VENUS_VIDEO_ENC_FLAG_SKIP_UNCHANGED
+		| VENUS_VIDEO_ENC_FLAG_SOURCE_KMS;
+	if ((cmd.flags & ~allowed_flags) != 0) {
+		rsp_hdr.status = VENUS_ERR_INVALID;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	int32_t find_err = 0;
+	struct guest_video_enc_session *s = guestd_find_video_enc_session(g,
+		cmd.session_id, &find_err);
+	if (s == NULL) {
+		rsp_hdr.status = find_err;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	if ((cmd.flags & VENUS_VIDEO_ENC_FLAG_SOURCE_KMS) != 0 && !s->source_kms) {
+		rsp_hdr.status = ((g->channels[g->active_ch].flags & VENUS_CHAN_FLAG_CAPTURE) == 0)
+			? VENUS_ERR_PERM : VENUS_ERR_INVALID;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	if (s->source_kms &&
+	    (g->channels[g->active_ch].flags & VENUS_CHAN_FLAG_CAPTURE) == 0) {
+		rsp_hdr.status = VENUS_ERR_PERM;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	if (cmd.out_shm_size == 0 || cmd.out_shm_size > VENUS_VIDEO_MAX_PACKET_SIZE ||
+	    !guestd_shm_range_valid_ch(g, g->active_ch,
+	    cmd.out_shm_offset, cmd.out_shm_size)) {
+		rsp_hdr.status = VENUS_ERR_INVALID;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	if (!guestd_video_enc_ensure_memfd(&s->out_memfd, &s->out_memfd_map,
+	    &s->out_memfd_cap, "venus-venc-out", (size_t)cmd.out_shm_size, 65536U)) {
+		rsp_hdr.status = VENUS_ERR_NOMEM;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	struct vaapi_ipc_req wreq;
+	struct vaapi_ipc_rsp wrsp;
+	memset(&wreq, 0, sizeof(wreq));
+	memset(&wrsp, 0, sizeof(wrsp));
+	wreq.magic = VAAPI_IPC_MAGIC;
+	wreq.op = VAAPI_IPC_ENC_ENCODE;
+	wreq.sess_id = s->worker_sess_id;
+	wreq.out_size = (uint32_t)cmd.out_shm_size;
+	wreq.flags = cmd.flags;
+	wreq.pts = cmd.pts;
+	wreq.has_out_fd = 1U;
+
+	int send_fds[VAAPI_IPC_MAX_FDS];
+	size_t send_fd_count = 0;
+	uint64_t kms_seq = 0;
+	uint32_t actual_src_w = s->src_width;
+	uint32_t actual_src_h = s->src_height;
+	int close_dmabuf_fd = -1;
+	bool update_slot_gen = false;
+	uint32_t exp_slot = 0;
+	uint32_t exp_gen = 0;
+
+	if (s->source_kms) {
+		struct kms_scanout_export exp;
+		bool skip_unch = ((cmd.flags | s->flags) & VENUS_VIDEO_ENC_FLAG_SKIP_UNCHANGED) != 0;
+		enum kms_scanout_export_status est = guestd_kms_export_active_scanout(
+			g, s->kms_output_id, cmd.last_kms_frame_seq, skip_unch,
+			s->sent_slot_gen, KMS_DMABUF_SLOTS, &exp);
+		if (est == KMS_EXPORT_UNCHANGED) {
+			rsp.encode_status = VENUS_VIDEO_ENC_STATUS_UNCHANGED;
+			rsp.packet_bytes = 0;
+			rsp.flags = 0;
+			rsp.pts = cmd.pts;
+			rsp.kms_frame_seq = exp.frame_seq;
+			rsp.encode_time_ns = 0;
+			rsp.src_width = exp.width ? exp.width : s->src_width;
+			rsp.src_height = exp.height ? exp.height : s->src_height;
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+			return;
+		}
+		if (est != KMS_EXPORT_OK) {
+			rsp_hdr.status = VENUS_ERR_AGAIN;
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+			return;
+		}
+
+		kms_seq = exp.frame_seq;
+		actual_src_w = exp.width;
+		actual_src_h = exp.height;
+		exp_slot = exp.slot;
+		exp_gen = exp.generation;
+
+		if (exp.is_dmabuf) {
+			wreq.enc_is_dmabuf = 1U;
+			wreq.enc_dmabuf.dmabuf_fd = -1;
+			wreq.enc_dmabuf.slot = exp.slot;
+			wreq.enc_dmabuf.generation = exp.generation;
+			wreq.enc_dmabuf.width = exp.width;
+			wreq.enc_dmabuf.height = exp.height;
+			wreq.enc_dmabuf.pitch = exp.pitch;
+			wreq.enc_dmabuf.offset = exp.offset;
+			wreq.enc_dmabuf.drm_fourcc = exp.drm_fourcc;
+			wreq.enc_dmabuf.size = exp.size;
+			wreq.enc_dmabuf.drm_modifier = exp.drm_modifier;
+			if (exp.dmabuf_fd >= 0) {
+				wreq.has_in_fd = 1U;
+				send_fds[send_fd_count++] = exp.dmabuf_fd;
+				close_dmabuf_fd = exp.dmabuf_fd;
+			}
+			send_fds[send_fd_count++] = s->out_memfd;
+			update_slot_gen = true;
+		} else {
+			/* Loopback virtual scanout capture fallback */
+			if (exp.virt_pixels == NULL || exp.virt_size == 0 ||
+			    exp.virt_size > (256ULL << 20)) {
+				free(exp.virt_pixels);
+				rsp_hdr.status = VENUS_ERR_IO;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				return;
+			}
+			if (!guestd_video_enc_ensure_memfd(&s->in_memfd, &s->in_memfd_map,
+			    &s->in_memfd_cap, "venus-venc-in", exp.virt_size, 65536U)) {
+				free(exp.virt_pixels);
+				rsp_hdr.status = VENUS_ERR_NOMEM;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				return;
+			}
+			memcpy(s->in_memfd_map, exp.virt_pixels, exp.virt_size);
+			free(exp.virt_pixels);
+
+			wreq.enc_is_dmabuf = 0U;
+			wreq.width = exp.width;
+			wreq.height = exp.height;
+			wreq.enc_stride = exp.pitch;
+			wreq.out_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+			wreq.pkt_size = (uint32_t)exp.virt_size;
+			wreq.has_in_fd = 1U;
+			send_fds[send_fd_count++] = s->in_memfd;
+			send_fds[send_fd_count++] = s->out_memfd;
+			update_slot_gen = true;
+		}
+	} else {
+		/* Generic BAR4 SHM input encode */
+		uint64_t required_bytes = 0;
+		bool stride_ok = false;
+		if (s->in_pixfmt == VENUS_VIDEO_PIXFMT_BGRA32) {
+			uint64_t min_stride = (uint64_t)s->src_width * 4ULL;
+			if (cmd.in_stride >= min_stride && (cmd.in_stride & 3U) == 0) {
+				required_bytes = (uint64_t)cmd.in_stride * (uint64_t)s->src_height;
+				stride_ok = true;
+			}
+		} else if (s->in_pixfmt == VENUS_VIDEO_PIXFMT_NV12) {
+			uint32_t uv_w = (s->src_width + 1U) & ~1U;
+			uint32_t uv_h = (s->src_height + 1U) / 2U;
+			if (cmd.in_stride >= uv_w && (cmd.in_stride & 1U) == 0) {
+				required_bytes = (uint64_t)cmd.in_stride *
+					(uint64_t)(s->src_height + uv_h);
+				stride_ok = true;
+			}
+		}
+
+		if (!stride_ok || cmd.in_shm_size == 0 ||
+		    cmd.in_shm_size > (256U << 20) ||
+		    (uint64_t)cmd.in_shm_size < required_bytes ||
+		    !guestd_shm_range_valid_ch(g, g->active_ch,
+		    cmd.in_shm_offset, cmd.in_shm_size)) {
+			rsp_hdr.status = VENUS_ERR_INVALID;
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+			return;
+		}
+
+		if (!guestd_video_enc_ensure_memfd(&s->in_memfd, &s->in_memfd_map,
+		    &s->in_memfd_cap, "venus-venc-in", (size_t)cmd.in_shm_size, 65536U)) {
+			rsp_hdr.status = VENUS_ERR_NOMEM;
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+			return;
+		}
+		memcpy(s->in_memfd_map, g->shm_base + cmd.in_shm_offset,
+			(size_t)cmd.in_shm_size);
+
+		wreq.enc_is_dmabuf = 0U;
+		wreq.width = s->src_width;
+		wreq.height = s->src_height;
+		wreq.enc_stride = cmd.in_stride;
+		wreq.out_pixfmt = s->in_pixfmt;
+		wreq.pkt_size = cmd.in_shm_size;
+		wreq.has_in_fd = 1U;
+		send_fds[send_fd_count++] = s->in_memfd;
+		send_fds[send_fd_count++] = s->out_memfd;
+	}
+
+	int rpc_rc = guestd_video_rpc(g, &wreq, send_fds, send_fd_count,
+		&wrsp, NULL);
+	if (close_dmabuf_fd >= 0)
+		close(close_dmabuf_fd);
+
+	if (rpc_rc != 0 || wrsp.status != VENUS_OK) {
+		rsp_hdr.status = (rpc_rc != 0) ? rpc_rc : wrsp.status;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
+	}
+
+	if (update_slot_gen && exp_slot < KMS_DMABUF_SLOTS) {
+		if (actual_src_w != s->src_width || actual_src_h != s->src_height) {
+			memset(s->sent_slot_gen, 0, sizeof(s->sent_slot_gen));
+			s->src_width = actual_src_w;
+			s->src_height = actual_src_h;
+		}
+		s->sent_slot_gen[exp_slot] = exp_gen;
+	}
+
+	uint32_t pkt_bytes = wrsp.enc_res.packet_bytes;
+	if (wrsp.enc_res.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY &&
+	    pkt_bytes > 0) {
+		if (pkt_bytes > cmd.out_shm_size ||
+		    pkt_bytes > VENUS_VIDEO_MAX_PACKET_SIZE) {
+			rsp_hdr.status = VENUS_ERR_NOBUFS;
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+			return;
+		}
+		memcpy(g->shm_base + cmd.out_shm_offset, s->out_memfd_map, pkt_bytes);
+	}
+
+	rsp.encode_status = wrsp.enc_res.encode_status;
+	rsp.packet_bytes = pkt_bytes;
+	rsp.flags = wrsp.enc_res.pkt_flags;
+	rsp.pts = wrsp.enc_res.pts;
+	rsp.kms_frame_seq = kms_seq;
+	rsp.encode_time_ns = wrsp.enc_res.encode_time_ns;
+	rsp.src_width = wrsp.enc_res.src_width ? wrsp.enc_res.src_width : actual_src_w;
+	rsp.src_height = wrsp.enc_res.src_height ? wrsp.enc_res.src_height : actual_src_h;
+	guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+}
+
+static void
+guestd_handle_video_enc_session_destroy(struct guestd_state *g,
+	const struct venus_msg_header *req, const uint8_t *payload)
+{
+	if (req->payload_size < sizeof(struct venus_cmd_video_enc_session_destroy)) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+	struct venus_cmd_video_enc_session_destroy cmd;
+	memcpy(&cmd, payload, sizeof(cmd));
+
+	int32_t find_err = 0;
+	struct guest_video_enc_session *s = guestd_find_video_enc_session(g,
+		cmd.session_id, &find_err);
+	if (s == NULL) {
+		send_generic_reply(g, req, find_err);
+		return;
+	}
+	guestd_video_enc_destroy_session_entry(g, s);
 	send_generic_reply(g, req, VENUS_OK);
 }
 

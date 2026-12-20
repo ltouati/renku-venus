@@ -11,9 +11,15 @@ all: venus_guestd guest_init
 
 VENUS_HEADERS = $(wildcard ../include/graphics/venus/*.h)
 AUDIO_ROUTE_TEST = ../tests/venus_audio_route_test.c
+VAAPI_PKGS = libavcodec libavutil libswscale libva libva-drm
+VAAPI_CFLAGS = $(shell pkg-config --cflags $(VAAPI_PKGS) 2>/dev/null)
+VAAPI_LIBS = $(shell pkg-config --libs $(VAAPI_PKGS) 2>/dev/null || echo "-lavcodec -lavutil -lswscale -lva -lva-drm")
 
 venus_guestd: venus_guestd.c $(wildcard venus_*.h) $(VENUS_HEADERS)
 	$(CC) $(CFLAGS) -o $@ venus_guestd.c $(LDFLAGS)
+
+libvenus_vaapi.so: venus_vaapi_helper.c venus_vaapi_abi.h $(VENUS_HEADERS)
+	$(CC) -O2 -Wall -Wextra -std=c11 -I../include -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -shared -fPIC -fvisibility=hidden $(VAAPI_CFLAGS) -o $@ venus_vaapi_helper.c -Wl,-z,relro,-z,now $(VAAPI_LIBS)
 
 guest_init: guest_init.c
 	$(CC) -O2 -Wall -Wextra -Werror -std=c11 -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -static -o $@ guest_init.c
@@ -25,6 +31,6 @@ check: venus_audio_route_test
 	./venus_audio_route_test
 
 clean:
-	rm -f venus_guestd guest_init venus_audio_route_test
+	rm -f venus_guestd guest_init libvenus_vaapi.so venus_audio_route_test
 
 .PHONY: all check clean

@@ -245,6 +245,12 @@ struct kms_drm_hdr_output_metadata {
 struct kms_dmabuf_slot {
 	VkImage img;
 	VkDeviceMemory mem;
+	int dmabuf_fd;
+	bool has_dmabuf_fd;
+	uint32_t drm_fourcc;
+	uint64_t drm_modifier;
+	uint32_t dmabuf_size;
+	uint32_t generation;
 	uint32_t gem_handle;
 	uint32_t fb_id;
 	uint32_t pitch;
@@ -369,9 +375,20 @@ struct kms_output {
 	uint32_t dmabuf_w;
 	uint32_t dmabuf_h;
 	uint32_t dmabuf_next;
+	uint32_t active_slot;
+	uint64_t last_frame_seq;
 	struct kms_dmabuf_slot dmabuf_slots[KMS_DMABUF_SLOTS];
 	VkImage last_bypass_img;
 	bool prev_fullscreen_bypass;
+
+	/* Loopback virtual scanout capture buffer (used when DRM DMA-BUF inactive) */
+	uint8_t *virt_scanout_buf;
+	size_t virt_scanout_cap;
+	uint32_t virt_scanout_w;
+	uint32_t virt_scanout_h;
+	uint32_t virt_scanout_stride;
+	uint32_t virt_scanout_gen;
+	bool virt_scanout_valid;
 	uint32_t last_overlay_count;
 	int32_t last_ov_x[VENUS_KMS_MAX_OVERLAYS];
 	int32_t last_ov_y[VENUS_KMS_MAX_OVERLAYS];
@@ -431,6 +448,8 @@ struct kms_state {
 	void *drm_lib;
 	uint64_t hotplug_seq;
 	uint32_t next_virtual_conn_id;
+	uint32_t dmabuf_gen_counter;
+	uint32_t virt_scanout_gen_counter;
 
 	/* libdrm function pointers */
 	struct kms_drm_version *(*fn_get_ver)(int);
@@ -491,6 +510,7 @@ struct kms_state {
 
 	struct kms_output outputs[VENUS_KMS_MAX_OUTPUTS];
 	struct venus_rsp_kms_get_config cfg;
+	pthread_mutex_t scanout_lock;
 
 	/* Shared HOST_CACHED staging buffer for dirty-rect 2D upload / test readback */
 	VkBuffer stg_buf;
@@ -636,6 +656,8 @@ kms_populate_virtual_output_slot(struct kms_state *k, uint32_t idx,
 	ko->gamma_lut_size = VENUS_KMS_GAMMA_LUT_ENTRIES;
 	ko->color_temp_k = 6500U;
 	ko->gamma_x1000 = 1000U;
+	for (uint32_t j = 0; j < KMS_DMABUF_SLOTS; j++)
+		ko->dmabuf_slots[j].dmabuf_fd = -1;
 }
 
 static void
@@ -686,7 +708,15 @@ kms_teardown_output(struct guestd_state *g, struct kms_state *k,
 	kms_destroy_output_vk(g, o);
 	kms_destroy_output_cursor(k, o);
 	kms_destroy_output_drm_fb(k, o);
+	pthread_mutex_lock(&k->scanout_lock);
+	free(o->virt_scanout_buf);
+	o->virt_scanout_buf = NULL;
+	o->virt_scanout_cap = 0;
+	o->virt_scanout_valid = false;
+	pthread_mutex_unlock(&k->scanout_lock);
 	memset(o, 0, sizeof(*o));
+	for (uint32_t i = 0; i < KMS_DMABUF_SLOTS; i++)
+		o->dmabuf_slots[i].dmabuf_fd = -1;
 }
 
 /* Parse a NUL-separated Linux KOBJECT_UEVENT buffer for DRM hotplug events. */
@@ -1333,6 +1363,11 @@ guestd_kms_init(struct guestd_state *g)
 	k->drm_fd = -1;
 	k->uevent_fd = -1;
 	k->kdl_mmio_fd = -1;
+	pthread_mutex_init(&k->scanout_lock, NULL);
+	for (uint32_t i = 0; i < VENUS_KMS_MAX_OUTPUTS; i++) {
+		for (uint32_t j = 0; j < KMS_DMABUF_SLOTS; j++)
+			k->outputs[i].dmabuf_slots[j].dmabuf_fd = -1;
+	}
 	k->initialized = true;
 	kms_populate_default_virtual_output(k);
 	k->cfg.vram_composite_active = g->vk_ready ? 1U : 0U;
@@ -1760,6 +1795,24 @@ kms_destroy_output_dmabuf(struct guestd_state *g, struct kms_state *k,
 		kms_drain_drm_events_for(k, 25, o);
 	o->last_bypass_img = 0;
 	o->prev_fullscreen_bypass = false;
+
+	/* Snapshot and clear exported DMA-BUF FDs under scanout_lock before closing */
+	int fds_to_close[KMS_DMABUF_SLOTS];
+	pthread_mutex_lock(&k->scanout_lock);
+	o->dmabuf_active = false;
+	o->dmabuf_w = 0;
+	o->dmabuf_h = 0;
+	o->dmabuf_next = 0;
+	o->active_slot = 0;
+	for (uint32_t i = 0; i < KMS_DMABUF_SLOTS; i++) {
+		struct kms_dmabuf_slot *s = &o->dmabuf_slots[i];
+		fds_to_close[i] = (s->has_dmabuf_fd && s->dmabuf_fd >= 0) ? s->dmabuf_fd : -1;
+		s->dmabuf_fd = -1;
+		s->has_dmabuf_fd = false;
+		s->generation = 0;
+		s->initialized = false;
+	}
+	pthread_mutex_unlock(&k->scanout_lock);
 	if (g != NULL && g->vk_ready) {
 		pthread_mutex_lock(&g->vk_lock);
 		if (g->vk.DeviceWaitIdle != NULL)
@@ -1779,6 +1832,8 @@ kms_destroy_output_dmabuf(struct guestd_state *g, struct kms_state *k,
 	}
 	for (uint32_t i = 0; i < KMS_DMABUF_SLOTS; i++) {
 		struct kms_dmabuf_slot *s = &o->dmabuf_slots[i];
+		if (fds_to_close[i] >= 0)
+			close(fds_to_close[i]);
 		if (s->fb_id != 0 && k->drm_fd >= 0 && k->fn_rm_fb != NULL) {
 			(void)k->fn_rm_fb(k->drm_fd, s->fb_id);
 			s->fb_id = 0;
@@ -1791,16 +1846,13 @@ kms_destroy_output_dmabuf(struct guestd_state *g, struct kms_state *k,
 			s->gem_handle = 0;
 		}
 		memset(s, 0, sizeof(*s));
+		s->dmabuf_fd = -1;
 	}
 	if (o->drm_mode_blob_id != 0 && k->drm_fd >= 0 &&
 	    k->fn_destroy_prop_blob != NULL) {
 		(void)k->fn_destroy_prop_blob(k->drm_fd, o->drm_mode_blob_id);
 		o->drm_mode_blob_id = 0;
 	}
-	o->dmabuf_active = false;
-	o->dmabuf_w = 0;
-	o->dmabuf_h = 0;
-	o->dmabuf_next = 0;
 	o->drm_atomic_modeset_done = false;
 }
 
@@ -1929,27 +1981,42 @@ retry_format:
 			goto fail;
 
 		int prc = k->fn_prime_fd_to_handle(k->drm_fd, dmabuf_fd, &s->gem_handle);
-		close(dmabuf_fd);
-		if (prc != 0 || s->gem_handle == 0)
+		if (prc != 0 || s->gem_handle == 0) {
+			close(dmabuf_fd);
 			goto fail;
+		}
 
 		uint32_t handles[4] = { s->gem_handle, 0, 0, 0 };
 		uint32_t pitches[4] = { s->pitch, 0, 0, 0 };
 		uint32_t offsets[4] = { s->offset, 0, 0, 0 };
 		if (k->fn_add_fb2(k->drm_fd, w, h, drm_fmt,
-		    handles, pitches, offsets, &s->fb_id, 0) != 0 || s->fb_id == 0)
+		    handles, pitches, offsets, &s->fb_id, 0) != 0 || s->fb_id == 0) {
+			close(dmabuf_fd);
 			goto fail;
+		}
 
+		/* Retain DMA-BUF fd + metadata on slot for zero-readback VA-API capture */
+		s->dmabuf_fd = dmabuf_fd;
+		s->has_dmabuf_fd = true;
+		s->drm_fourcc = drm_fmt;
+		s->drm_modifier = 0ULL; /* DRM_FORMAT_MOD_LINEAR */
+		s->dmabuf_size = (mr.size <= UINT32_MAX) ? (uint32_t)mr.size : 0U;
+		if (++k->dmabuf_gen_counter == 0)
+			k->dmabuf_gen_counter = 1U;
+		s->generation = k->dmabuf_gen_counter;
 		s->initialized = false;
 		s->border_dirty = true;
 		kms_slot_mark_full(s);
 	}
 
+	pthread_mutex_lock(&k->scanout_lock);
 	o->dmabuf_w = w;
 	o->dmabuf_h = h;
 	o->dmabuf_next = 0;
+	o->active_slot = 0;
 	o->dmabuf_10bit = use_10bit;
 	o->dmabuf_active = true;
+	pthread_mutex_unlock(&k->scanout_lock);
 	fprintf(stderr, "venus_guestd: zero-readback DMA-BUF scanout ready out[%u] %ux%u %s (fb=%u,%u,%u)\n",
 		o->output_id, w, h, use_10bit ? "XRGB2101010" : "XRGB8888",
 		o->dmabuf_slots[0].fb_id, o->dmabuf_slots[1].fb_id,
@@ -2688,6 +2755,7 @@ guestd_kms_destroy(struct guestd_state *g)
 		close(k->drm_fd);
 	if (k->drm_lib != NULL)
 		dlclose(k->drm_lib);
+	pthread_mutex_destroy(&k->scanout_lock);
 	memset(k, 0, sizeof(*k));
 	free(k);
 	g->kms = NULL;
@@ -3553,6 +3621,14 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 		}
 		ko->scanout_initialized = false;
 		ko->vk_scanout_dirty = true;
+		pthread_mutex_lock(&k->scanout_lock);
+		if (ko->virt_scanout_w != cmd.width || ko->virt_scanout_h != cmd.height) {
+			if (++k->virt_scanout_gen_counter == 0)
+				k->virt_scanout_gen_counter = 1U;
+			ko->virt_scanout_gen = k->virt_scanout_gen_counter;
+			ko->virt_scanout_valid = false;
+		}
+		pthread_mutex_unlock(&k->scanout_lock);
 		for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
 			ko->dmabuf_slots[si].border_dirty = true;
 			kms_slot_mark_full(&ko->dmabuf_slots[si]);
@@ -3883,11 +3959,21 @@ kms_mirror_vk_to_output(struct guestd_state *g, struct kms_state *k,
 	pthread_mutex_unlock(&g->vk_lock);
 
 	if (vr == VK_SUCCESS) {
-		slot->initialized = true;
 		slot->dirty_full = false;
 		slot->dirty_valid = false;
-		if (kms_drm_flip_fb(k, dst_out, slot->fb_id, want_vsync))
-			dst_out->dmabuf_next = (dst_out->dmabuf_next + 1U) % KMS_DMABUF_SLOTS;
+		uint32_t flipped_idx = dst_out->dmabuf_next;
+		if (kms_drm_flip_fb(k, dst_out, slot->fb_id, want_vsync)) {
+			pthread_mutex_lock(&k->scanout_lock);
+			slot->initialized = true;
+			dst_out->active_slot = flipped_idx;
+			dst_out->last_frame_seq++;
+			dst_out->dmabuf_next = (flipped_idx + 1U) % KMS_DMABUF_SLOTS;
+			pthread_mutex_unlock(&k->scanout_lock);
+		} else {
+			pthread_mutex_lock(&k->scanout_lock);
+			slot->initialized = true;
+			pthread_mutex_unlock(&k->scanout_lock);
+		}
 	}
 }
 
@@ -4543,13 +4629,19 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			bool clamshell_blank_out0 = (cmd.output_id == 0 &&
 				k->cfg.outputs[0].dpms_state == VENUS_KMS_DPMS_REDUCED_ON);
 			if (!clamshell_blank_out0 && flip_slot != NULL) {
-				flip_slot->initialized = true;
 				flip_slot->dirty_full = false;
 				flip_slot->dirty_valid = false;
 				bool want_vsync = (cmd.flags & VENUS_KMS_PRESENT_VSYNC) != 0;
+				uint32_t flipped_idx = o->dmabuf_next;
 				drm_flipped = kms_drm_flip_fb(k, o, flip_slot->fb_id, want_vsync);
 				if (drm_flipped) {
-					o->dmabuf_next = (o->dmabuf_next + 1U) % KMS_DMABUF_SLOTS;
+					pthread_mutex_lock(&k->scanout_lock);
+					flip_slot->initialized = true;
+					o->active_slot = flipped_idx;
+					o->last_frame_seq = (cmd.frame_seq != 0)
+						? cmd.frame_seq : (o->last_frame_seq + 1ULL);
+					o->dmabuf_next = (flipped_idx + 1U) % KMS_DMABUF_SLOTS;
+					pthread_mutex_unlock(&k->scanout_lock);
 					if (cmd.output_id == 0) {
 						kms_publish_kdl_scanout(g, k, (int)o->drm_crtc_index,
 							o->dmabuf_w, o->dmabuf_h,
@@ -4600,6 +4692,46 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 						k->stg_ptr, (size_t)fb_bytes);
 				}
 			}
+		}
+	}
+
+	/* In --loopback mode without real DRM DMA-BUF scanout, retain the latest
+	 * composited desktop frame in a virtual scanout buffer for KMS capture tests. */
+	if (g->loopback && !dmabuf_ready) {
+		uint32_t vw = cmd.desktop_width;
+		uint32_t vh = cmd.desktop_height;
+		uint32_t vstride = vw * 4U;
+		size_t vbytes = (size_t)vstride * (size_t)vh;
+		if (vbytes > 0 && vbytes <= (64ULL << 20)) {
+			pthread_mutex_lock(&k->scanout_lock);
+			bool resized = (!o->virt_scanout_valid ||
+				o->virt_scanout_w != vw || o->virt_scanout_h != vh);
+			if (o->virt_scanout_cap < vbytes) {
+				uint8_t *nb = (uint8_t *)realloc(o->virt_scanout_buf, vbytes);
+				if (nb != NULL) {
+					o->virt_scanout_buf = nb;
+					o->virt_scanout_cap = vbytes;
+				}
+			}
+			if (o->virt_scanout_buf != NULL && o->virt_scanout_cap >= vbytes) {
+				const uint8_t *src = ch0_shm + cmd.desktop_shm_offset;
+				for (uint32_t y = 0; y < vh; y++) {
+					memcpy(o->virt_scanout_buf + (size_t)y * vstride,
+						src + (size_t)y * cmd.desktop_stride, vstride);
+				}
+				if (resized || o->virt_scanout_gen == 0) {
+					if (++k->virt_scanout_gen_counter == 0)
+						k->virt_scanout_gen_counter = 1U;
+					o->virt_scanout_gen = k->virt_scanout_gen_counter;
+				}
+				o->virt_scanout_w = vw;
+				o->virt_scanout_h = vh;
+				o->virt_scanout_stride = vstride;
+				o->virt_scanout_valid = true;
+				o->last_frame_seq = (cmd.frame_seq != 0)
+					? cmd.frame_seq : (o->last_frame_seq + 1ULL);
+			}
+			pthread_mutex_unlock(&k->scanout_lock);
 		}
 	}
 
@@ -5147,6 +5279,146 @@ guestd_handle_kms_set_color(struct guestd_state *g, const struct venus_msg_heade
 		o->has_custom_lut ? 1 : 0, o->has_ctm ? 1 : 0,
 		o->hdr_meta.enabled, o->want_10bit ? 1 : 0);
 	send_generic_reply(g, req, VENUS_OK);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Thread-safe KMS Active Scanout Export (Zero-Readback VA-API Capture)       */
+/* -------------------------------------------------------------------------- */
+
+enum kms_scanout_export_status {
+	KMS_EXPORT_OK		= 0,
+	KMS_EXPORT_UNCHANGED	= 1,
+	KMS_EXPORT_UNAVAILABLE	= 2,
+};
+
+struct kms_scanout_export {
+	bool is_dmabuf;		/* true = real DMA-BUF fd, false = loopback virt copy */
+	int dmabuf_fd;		/* dup'd fd when is_dmabuf && needed, else -1 */
+	uint32_t slot;
+	uint32_t generation;
+	uint32_t width;
+	uint32_t height;
+	uint32_t pitch;
+	uint32_t offset;
+	uint32_t drm_fourcc;
+	uint32_t size;
+	uint64_t drm_modifier;
+	uint64_t frame_seq;
+	uint8_t *virt_pixels;	/* Heap copy in --loopback fallback (caller frees) */
+	size_t virt_size;
+};
+
+static enum kms_scanout_export_status
+guestd_kms_export_active_scanout(struct guestd_state *g, uint32_t output_id,
+	uint64_t last_seen_seq, bool skip_unchanged,
+	const uint32_t *cached_slot_gen, uint32_t cached_slot_count,
+	struct kms_scanout_export *out)
+{
+	if (out == NULL)
+		return KMS_EXPORT_UNAVAILABLE;
+	memset(out, 0, sizeof(*out));
+	out->dmabuf_fd = -1;
+
+	if (g == NULL || g->kms == NULL || output_id >= VENUS_KMS_MAX_OUTPUTS)
+		return KMS_EXPORT_UNAVAILABLE;
+
+	struct kms_state *k = g->kms;
+	struct kms_output *o = &k->outputs[output_id];
+
+	pthread_mutex_lock(&k->scanout_lock);
+	if (!o->active) {
+		pthread_mutex_unlock(&k->scanout_lock);
+		return KMS_EXPORT_UNAVAILABLE;
+	}
+
+	/* Fast-path UNCHANGED when frame_seq has not advanced since last capture */
+	if (skip_unchanged && last_seen_seq != 0 && o->last_frame_seq != 0 &&
+	    o->last_frame_seq == last_seen_seq) {
+		out->frame_seq = o->last_frame_seq;
+		if (o->dmabuf_active) {
+			out->width = o->dmabuf_w;
+			out->height = o->dmabuf_h;
+		} else if (o->virt_scanout_valid) {
+			out->width = o->virt_scanout_w;
+			out->height = o->virt_scanout_h;
+		}
+		pthread_mutex_unlock(&k->scanout_lock);
+		return KMS_EXPORT_UNCHANGED;
+	}
+
+	/* Primary hardware path: zero-readback VRAM DMA-BUF scanout slot */
+	if (o->dmabuf_active && o->active_slot < KMS_DMABUF_SLOTS) {
+		uint32_t idx = o->active_slot;
+		struct kms_dmabuf_slot *s = &o->dmabuf_slots[idx];
+		if (!s->initialized || !s->has_dmabuf_fd || s->dmabuf_fd < 0 ||
+		    s->generation == 0 || o->dmabuf_w == 0 || o->dmabuf_h == 0) {
+			pthread_mutex_unlock(&k->scanout_lock);
+			return KMS_EXPORT_UNAVAILABLE;
+		}
+		bool need_fd = !(cached_slot_gen != NULL && idx < cached_slot_count &&
+			cached_slot_gen[idx] == s->generation);
+		int dup_fd = -1;
+		if (need_fd) {
+			dup_fd = fcntl(s->dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+			if (dup_fd < 0) {
+				pthread_mutex_unlock(&k->scanout_lock);
+				return KMS_EXPORT_UNAVAILABLE;
+			}
+		}
+		out->is_dmabuf = true;
+		out->dmabuf_fd = dup_fd;
+		out->slot = idx;
+		out->generation = s->generation;
+		out->width = o->dmabuf_w;
+		out->height = o->dmabuf_h;
+		out->pitch = s->pitch;
+		out->offset = s->offset;
+		out->drm_fourcc = s->drm_fourcc;
+		out->size = s->dmabuf_size;
+		out->drm_modifier = s->drm_modifier;
+		out->frame_seq = o->last_frame_seq;
+		pthread_mutex_unlock(&k->scanout_lock);
+
+		/* Synchronize against in-flight GPU composite work on the scanout slot */
+		if (g->vk_ready) {
+			pthread_mutex_lock(&g->vk_lock);
+			(void)guestd_vk_drain_in_flight(g);
+			pthread_mutex_unlock(&g->vk_lock);
+		}
+		return KMS_EXPORT_OK;
+	}
+
+	/* Loopback virtual scanout fallback (when DRM hardware is absent) */
+	if (g->loopback && o->virt_scanout_valid && o->virt_scanout_buf != NULL &&
+	    o->virt_scanout_w > 0 && o->virt_scanout_h > 0 &&
+	    o->virt_scanout_stride >= o->virt_scanout_w * 4U) {
+		size_t vbytes = (size_t)o->virt_scanout_stride * (size_t)o->virt_scanout_h;
+		uint8_t *copy = (uint8_t *)malloc(vbytes);
+		if (copy == NULL) {
+			pthread_mutex_unlock(&k->scanout_lock);
+			return KMS_EXPORT_UNAVAILABLE;
+		}
+		memcpy(copy, o->virt_scanout_buf, vbytes);
+		out->is_dmabuf = false;
+		out->dmabuf_fd = -1;
+		out->slot = 0U;
+		out->generation = o->virt_scanout_gen;
+		out->width = o->virt_scanout_w;
+		out->height = o->virt_scanout_h;
+		out->pitch = o->virt_scanout_stride;
+		out->offset = 0U;
+		out->drm_fourcc = KMS_DRM_FORMAT_XRGB8888;
+		out->size = (uint32_t)vbytes;
+		out->drm_modifier = 0ULL;
+		out->frame_seq = o->last_frame_seq;
+		out->virt_pixels = copy;
+		out->virt_size = vbytes;
+		pthread_mutex_unlock(&k->scanout_lock);
+		return KMS_EXPORT_OK;
+	}
+
+	pthread_mutex_unlock(&k->scanout_lock);
+	return KMS_EXPORT_UNAVAILABLE;
 }
 
 #endif /* _VENUS_GUESTD_KMS_H_ */

@@ -2913,6 +2913,541 @@ test_sec_59(const struct run_opts *opts)
 }
 
 /* -------------------------------------------------------------------------- */
+/* SEC-64: Video Encode & KMS Capture Privilege, Isolation, Bounds & Crash    */
+/* -------------------------------------------------------------------------- */
+
+static pid_t
+find_vaapi_worker_child(pid_t parent_pid)
+{
+	DIR *d = opendir("/proc");
+	if (d == NULL)
+		return -1;
+	char ppid_needle[32];
+	snprintf(ppid_needle, sizeof(ppid_needle), "PPid:\t%d\n", (int)parent_pid);
+	pid_t found = -1;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] < '0' || de->d_name[0] > '9')
+			continue;
+		pid_t pid = (pid_t)strtol(de->d_name, NULL, 10);
+		if (pid <= 0 || pid == parent_pid)
+			continue;
+		char st_path[64];
+		snprintf(st_path, sizeof(st_path), "/proc/%d/status", (int)pid);
+		if (!file_contains(st_path, ppid_needle))
+			continue;
+		char cmd_path[64];
+		snprintf(cmd_path, sizeof(cmd_path), "/proc/%d/cmdline", (int)pid);
+		int fd = open(cmd_path, O_RDONLY);
+		if (fd >= 0) {
+			char buf[512];
+			ssize_t n = read(fd, buf, sizeof(buf) - 1);
+			close(fd);
+			if (n > 0) {
+				for (ssize_t i = 0; i < n; i++) {
+					if (buf[i] == '\0')
+						buf[i] = ' ';
+				}
+				buf[n] = '\0';
+				if (strstr(buf, "--vaapi-worker") != NULL) {
+					found = pid;
+					break;
+				}
+			}
+		}
+	}
+	closedir(d);
+	return found;
+}
+
+static enum sec_status
+test_sec_64(const struct run_opts *opts)
+{
+	struct guestd_proc gp;
+	if (!spawn_guestd(opts, "sec64", "16", NULL, true, &gp)) {
+		printf("SEC-64 | STATUS=NOT_REPRODUCED | MODE=%s | DETAIL=failed to spawn venus_guestd\n",
+			opts->mode);
+		return SEC_NOT_REPRODUCED;
+	}
+
+	struct venus_client *kms = NULL, *cap = NULL, *u1 = NULL, *u2 = NULL;
+	if (venus_client_connect_ex(gp.sock, "s64_kms", VENUS_CHAN_CLASS_KMS_REALTIME, &kms) != 0 ||
+	    venus_client_connect_ex(gp.sock, "s64_cap", VENUS_CHAN_CLASS_CAPTURE, &cap) != 0 ||
+	    venus_client_connect(gp.sock, "s64_u1", &u1) != 0 ||
+	    venus_client_connect(gp.sock, "s64_u2", &u2) != 0) {
+		if (u2) venus_client_disconnect(u2);
+		if (u1) venus_client_disconnect(u1);
+		if (cap) venus_client_disconnect(cap);
+		if (kms) venus_client_disconnect(kms);
+		stop_guestd(&gp, false);
+		printf("SEC-64 | STATUS=NOT_REPRODUCED | MODE=%s | DETAIL=connect failed\n", opts->mode);
+		return SEC_NOT_REPRODUCED;
+	}
+
+	struct venus_rsp_video_enc_query_caps ecaps;
+	int qrc = venus_client_video_enc_query_caps(u1, &ecaps);
+	if (qrc != VENUS_OK || ecaps.codec_mask == 0) {
+		venus_client_disconnect(u2);
+		venus_client_disconnect(u1);
+		venus_client_disconnect(cap);
+		venus_client_disconnect(kms);
+		stop_guestd(&gp, false);
+		printf("SEC-64 | STATUS=NOT_REPRODUCED | MODE=%s | DETAIL=encode bridge inactive (codec_mask=0)\n",
+			opts->mode);
+		return SEC_NOT_REPRODUCED;
+	}
+
+	/* Verify out-of-process confinement + worker seccomp-bpf active */
+	char g_maps[64];
+	snprintf(g_maps, sizeof(g_maps), "/proc/%d/maps", (int)gp.pid);
+	bool vaapi_in_guestd = file_contains(g_maps, "libvenus_vaapi.so") ||
+		file_contains(g_maps, "libvenus_test_vaapi_shim.so");
+	pid_t worker_pid = find_vaapi_worker_child(gp.pid);
+	bool worker_seccomp2 = false;
+	if (worker_pid > 0) {
+		char w_st[64];
+		snprintf(w_st, sizeof(w_st), "/proc/%d/status", (int)worker_pid);
+		worker_seccomp2 = file_contains(w_st, "Seccomp:\t2");
+	}
+
+	/* 1. CLIENT_NORMAL requesting SOURCE_KMS -> VENUS_ERR_PERM */
+	struct venus_cmd_video_enc_session_create sc;
+	struct venus_rsp_video_enc_session_create sr;
+	memset(&sc, 0, sizeof(sc));
+	sc.codec = VENUS_VIDEO_CODEC_H264;
+	sc.src_width = 64;
+	sc.src_height = 64;
+	sc.in_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+	sc.flags = VENUS_VIDEO_ENC_FLAG_SOURCE_KMS;
+	int normal_kms_rc = venus_client_video_enc_session_create(u1, &sc, &sr);
+
+	/* 2. CAPTURE channel ch >= 1 flags & SEC-49 KMS/POWER rejection */
+	uint32_t cap_ch = venus_client_channel_id(cap);
+	uint32_t cap_flags = venus_client_channel_flags(cap);
+	bool cap_flags_ok = (cap_ch >= 1U) &&
+		((cap_flags & VENUS_CHAN_FLAG_CAPTURE) != 0) &&
+		((cap_flags & VENUS_CHAN_FLAG_KMS) == 0);
+
+	struct venus_cmd_kms_set_mode mcmd;
+	memset(&mcmd, 0, sizeof(mcmd));
+	mcmd.output_id = 0;
+	mcmd.width = 640;
+	mcmd.height = 480;
+	int cap_set_mode_rc = venus_client_kms_set_mode(cap, &mcmd);
+
+	struct venus_cmd_kms_present_frame pcmd;
+	struct venus_rsp_kms_present_frame prsp;
+	memset(&pcmd, 0, sizeof(pcmd));
+	pcmd.output_id = 0;
+	pcmd.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pcmd.desktop_width = 64;
+	pcmd.desktop_height = 64;
+	pcmd.desktop_stride = 64 * 4;
+	pcmd.dirty_w = 64;
+	pcmd.dirty_h = 64;
+	pcmd.frame_seq = 1;
+	int cap_present_rc = venus_client_kms_present_frame(cap, &pcmd, &prsp);
+
+	struct venus_rsp_power_state pwr_rsp;
+	int cap_power_rc = venus_client_power_state(cap, VENUS_POWER_CMD_SUSPEND, &pwr_rsp);
+
+	/* Present a KMS frame on ch0 so CAPTURE channel can capture-encode it */
+	uint32_t kms_ctx = 0, cap_ctx = 0, u1_ctx = 0, u2_ctx = 0;
+	(void)venus_client_ctx_create(kms, VENUS_CAPSET_ID_VENUS, "kms", &kms_ctx);
+	(void)venus_client_ctx_create(cap, VENUS_CAPSET_ID_VENUS, "cap", &cap_ctx);
+	(void)venus_client_ctx_create(u1, VENUS_CAPSET_ID_VENUS, "u1", &u1_ctx);
+	(void)venus_client_ctx_create(u2, VENUS_CAPSET_ID_VENUS, "u2", &u2_ctx);
+
+	struct venus_blob kms_fb, cap_out, u1_in, u1_out, u2_in, u2_out;
+	memset(&kms_fb, 0, sizeof(kms_fb));
+	memset(&cap_out, 0, sizeof(cap_out));
+	memset(&u1_in, 0, sizeof(u1_in));
+	memset(&u1_out, 0, sizeof(u1_out));
+	memset(&u2_in, 0, sizeof(u2_in));
+	memset(&u2_out, 0, sizeof(u2_out));
+
+	int cap_enc_rc = VENUS_ERR_IO;
+	if (venus_client_blob_create(kms, kms_ctx, VENUS_BLOB_MEM_GUEST,
+	        VENUS_BLOB_FLAG_MAPPABLE, 0, 65536, &kms_fb) == 0 &&
+	    venus_client_blob_create(cap, cap_ctx, VENUS_BLOB_MEM_GUEST,
+	        VENUS_BLOB_FLAG_MAPPABLE, 0, 65536, &cap_out) == 0) {
+		memset(kms_fb.host_ptr, 0x5A, 64 * 64 * 4);
+		pcmd.desktop_shm_offset = kms_fb.shm_offset;
+		if (venus_client_kms_present_frame(kms, &pcmd, &prsp) == 0) {
+			struct venus_rsp_video_enc_session_create cap_sr;
+			if (venus_client_video_enc_session_create(cap, &sc, &cap_sr) == 0 &&
+			    cap_sr.session_id != 0) {
+				struct venus_cmd_video_enc_encode ec;
+				struct venus_rsp_video_enc_encode er;
+				memset(&ec, 0, sizeof(ec));
+				ec.session_id = cap_sr.session_id;
+				ec.flags = VENUS_VIDEO_ENC_FLAG_SOURCE_KMS;
+				ec.pts = 1000;
+				ec.out_shm_offset = cap_out.shm_offset;
+				ec.out_shm_size = cap_out.size;
+				cap_enc_rc = venus_client_video_enc_encode(cap, &ec, &er);
+				if (cap_enc_rc == VENUS_OK &&
+				    (er.encode_status != VENUS_VIDEO_ENC_STATUS_PACKET_READY ||
+				     er.packet_bytes == 0 || er.kms_frame_seq != 1U))
+					cap_enc_rc = VENUS_ERR_PROTO;
+				(void)venus_client_video_enc_session_destroy(cap, cap_sr.session_id);
+			}
+		}
+	}
+
+	/* 3. Cross-channel session_id isolation (ENCODE, RECONFIG, DESTROY) */
+	int xch_enc_rc = 0, xch_rec_rc = 0, xch_dst_rc = 0;
+	int oob_in_rc = 0, oob_out_rc = 0, bad_stride_rc = 0, big_dim_rc = 0;
+	int bad_fps_rc = 0, odd_nv12_stride_rc = 0;
+	int quota_5th_rc = 0;
+	int crash_enc_rc = 0, post_crash_ping_rc = -1, post_crash_enc_rc = 0;
+
+	if (venus_client_blob_create(u1, u1_ctx, VENUS_BLOB_MEM_GUEST,
+	        VENUS_BLOB_FLAG_MAPPABLE, 0, 65536, &u1_in) == 0 &&
+	    venus_client_blob_create(u1, u1_ctx, VENUS_BLOB_MEM_GUEST,
+	        VENUS_BLOB_FLAG_MAPPABLE, 0, 65536, &u1_out) == 0 &&
+	    venus_client_blob_create(u2, u2_ctx, VENUS_BLOB_MEM_GUEST,
+	        VENUS_BLOB_FLAG_MAPPABLE, 0, 65536, &u2_in) == 0 &&
+	    venus_client_blob_create(u2, u2_ctx, VENUS_BLOB_MEM_GUEST,
+	        VENUS_BLOB_FLAG_MAPPABLE, 0, 65536, &u2_out) == 0) {
+		struct venus_cmd_video_enc_session_create shm_sc;
+		struct venus_rsp_video_enc_session_create shm_sr;
+		memset(&shm_sc, 0, sizeof(shm_sc));
+		shm_sc.codec = VENUS_VIDEO_CODEC_H264;
+		shm_sc.src_width = 64;
+		shm_sc.src_height = 64;
+		shm_sc.in_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+		shm_sc.bitrate_kbps = 2000;
+		shm_sc.fps_num = 60;
+		shm_sc.fps_den = 1;
+		shm_sc.gop_size = 30;
+
+		if (venus_client_video_enc_session_create(u1, &shm_sc, &shm_sr) == 0 &&
+		    shm_sr.session_id != 0) {
+			uint32_t sid = shm_sr.session_id;
+
+			struct venus_cmd_video_enc_encode ec;
+			struct venus_rsp_video_enc_encode er;
+			memset(&ec, 0, sizeof(ec));
+			ec.session_id = sid;
+			ec.in_shm_offset = u2_in.shm_offset;
+			ec.in_stride = 64 * 4;
+			ec.in_shm_size = 64 * 64 * 4;
+			ec.out_shm_offset = u2_out.shm_offset;
+			ec.out_shm_size = u2_out.size;
+			xch_enc_rc = venus_client_video_enc_encode(u2, &ec, &er);
+
+			struct venus_cmd_video_enc_reconfig rec;
+			memset(&rec, 0, sizeof(rec));
+			rec.session_id = sid;
+			rec.bitrate_kbps = 1000;
+			xch_rec_rc = venus_client_video_enc_reconfig(u2, &rec);
+
+			xch_dst_rc = venus_client_video_enc_session_destroy(u2, sid);
+
+			/* 4. Bounds & invalid input checks */
+			struct venus_cmd_video_enc_session_create big_sc = shm_sc;
+			struct venus_rsp_video_enc_session_create big_sr;
+			big_sc.src_width = 16384;
+			big_sc.src_height = 16384;
+			big_dim_rc = venus_client_video_enc_session_create(u1, &big_sc, &big_sr);
+
+			memset(&ec, 0, sizeof(ec));
+			ec.session_id = sid;
+			ec.in_shm_offset = 0xFFFFFFFFULL;
+			ec.in_stride = 64 * 4;
+			ec.in_shm_size = 64 * 64 * 4;
+			ec.out_shm_offset = u1_out.shm_offset;
+			ec.out_shm_size = u1_out.size;
+			oob_in_rc = venus_client_video_enc_encode(u1, &ec, &er);
+
+			ec.in_shm_offset = u1_in.shm_offset;
+			ec.out_shm_offset = 0xFFFFFFFFULL;
+			oob_out_rc = venus_client_video_enc_encode(u1, &ec, &er);
+
+			ec.out_shm_offset = u1_out.shm_offset;
+			ec.in_stride = 64 * 4 - 4;
+			bad_stride_rc = venus_client_video_enc_encode(u1, &ec, &er);
+
+			/* H2 regression: unbounded/mismatched fps_num/fps_den rejected */
+			struct venus_cmd_video_enc_session_create fps_sc = shm_sc;
+			struct venus_rsp_video_enc_session_create fps_sr;
+			fps_sc.fps_num = 0x80000000U;
+			fps_sc.fps_den = 1U;
+			int fps_hi_rc = venus_client_video_enc_session_create(u1, &fps_sc, &fps_sr);
+			fps_sc.fps_num = 0U;
+			fps_sc.fps_den = 7U;
+			int fps_mm_rc = venus_client_video_enc_session_create(u1, &fps_sc, &fps_sr);
+			bad_fps_rc = (fps_hi_rc == VENUS_ERR_INVALID && fps_mm_rc == VENUS_ERR_INVALID)
+				? VENUS_ERR_INVALID : VENUS_OK;
+
+			/* H1 regression: odd-width NV12 with odd in_stride rejected */
+			struct venus_cmd_video_enc_session_create nv12_sc = shm_sc;
+			struct venus_rsp_video_enc_session_create nv12_sr;
+			nv12_sc.src_width = 17U;
+			nv12_sc.src_height = 16U;
+			nv12_sc.enc_width = 16U;
+			nv12_sc.enc_height = 16U;
+			nv12_sc.in_pixfmt = VENUS_VIDEO_PIXFMT_NV12;
+			if (venus_client_video_enc_session_create(u1, &nv12_sc, &nv12_sr) == 0 &&
+			    nv12_sr.session_id != 0) {
+				struct venus_cmd_video_enc_encode nec;
+				struct venus_rsp_video_enc_encode ner;
+				memset(&nec, 0, sizeof(nec));
+				nec.session_id = nv12_sr.session_id;
+				nec.in_shm_offset = u1_in.shm_offset;
+				nec.in_stride = 17U;
+				nec.in_shm_size = 17U * 24U;
+				nec.out_shm_offset = u1_out.shm_offset;
+				nec.out_shm_size = u1_out.size;
+				odd_nv12_stride_rc = venus_client_video_enc_encode(u1, &nec, &ner);
+				(void)venus_client_video_enc_session_destroy(u1, nv12_sr.session_id);
+			}
+
+			/* Per-channel quota: 3 more succeed (total 4), 5th -> VENUS_ERR_NOBUFS */
+			uint32_t extra_sids[3] = { 0, 0, 0 };
+			for (int k = 0; k < 3; k++) {
+				struct venus_rsp_video_enc_session_create esr;
+				if (venus_client_video_enc_session_create(u1, &shm_sc, &esr) == 0)
+					extra_sids[k] = esr.session_id;
+			}
+			struct venus_rsp_video_enc_session_create q5_sr;
+			quota_5th_rc = venus_client_video_enc_session_create(u1, &shm_sc, &q5_sr);
+			for (int k = 0; k < 3; k++) {
+				if (extra_sids[k] != 0)
+					(void)venus_client_video_enc_session_destroy(u1, extra_sids[k]);
+			}
+
+			/* 5. Worker crash during encode -> clean teardown, guestd stays alive */
+			memset(&ec, 0, sizeof(ec));
+			ec.session_id = sid;
+			ec.in_shm_offset = u1_in.shm_offset;
+			ec.in_stride = 64 * 4;
+			ec.in_shm_size = 64 * 64 * 4;
+			ec.pts = -0x51A50001LL; /* Deterministic shim crash trigger */
+			ec.out_shm_offset = u1_out.shm_offset;
+			ec.out_shm_size = u1_out.size;
+			crash_enc_rc = venus_client_video_enc_encode(u1, &ec, &er);
+			post_crash_ping_rc = venus_client_ping(u1, 2000);
+			ec.pts = 2000;
+			post_crash_enc_rc = venus_client_video_enc_encode(u1, &ec, &er);
+		}
+	}
+
+	venus_client_disconnect(u2);
+	venus_client_disconnect(u1);
+	venus_client_disconnect(cap);
+	venus_client_disconnect(kms);
+	stop_guestd(&gp, true);
+
+	char san_kind[64] = "none";
+	bool hit = guestd_log_has_sanitizer_hit(&gp, san_kind, sizeof(san_kind));
+	if (!hit)
+		unlink(gp.log_path);
+
+	bool repro = vaapi_in_guestd || !worker_seccomp2 ||
+		(normal_kms_rc != VENUS_ERR_PERM) || !cap_flags_ok ||
+		(cap_set_mode_rc != VENUS_ERR_PERM) ||
+		(cap_present_rc != VENUS_ERR_PERM) ||
+		(cap_power_rc != VENUS_ERR_PERM) ||
+		(cap_enc_rc != VENUS_OK) ||
+		(xch_enc_rc != VENUS_ERR_PERM) ||
+		(xch_rec_rc != VENUS_ERR_PERM) ||
+		(xch_dst_rc != VENUS_ERR_PERM) ||
+		(big_dim_rc != VENUS_ERR_INVALID) ||
+		(oob_in_rc != VENUS_ERR_INVALID) ||
+		(oob_out_rc != VENUS_ERR_INVALID) ||
+		(bad_stride_rc != VENUS_ERR_INVALID) ||
+		(bad_fps_rc != VENUS_ERR_INVALID) ||
+		(odd_nv12_stride_rc != VENUS_ERR_INVALID) ||
+		(quota_5th_rc != VENUS_ERR_NOBUFS) ||
+		(crash_enc_rc != VENUS_ERR_IO) ||
+		(post_crash_ping_rc != VENUS_OK) ||
+		(post_crash_enc_rc == VENUS_OK) || hit;
+
+	enum sec_status st = repro ? SEC_REPRODUCED : SEC_HARDENED;
+	printf("SEC-64 | STATUS=%s | MODE=%s | DETAIL=in_guestd=%d worker_seccomp=%d "
+		"normal_kms_rc=%d cap_flags=0x%x(ch=%u) cap_kms_mode=%d cap_kms_pres=%d cap_pwr=%d "
+		"cap_enc=%d xch=(%d,%d,%d) bounds=(%d,%d,%d,%d) quota5=%d crash=(%d,ping=%d,after=%d) san=%s\n",
+		status_str(st), opts->mode, vaapi_in_guestd ? 1 : 0, worker_seccomp2 ? 1 : 0,
+		normal_kms_rc, cap_flags, cap_ch, cap_set_mode_rc, cap_present_rc, cap_power_rc,
+		cap_enc_rc, xch_enc_rc, xch_rec_rc, xch_dst_rc,
+		big_dim_rc, oob_in_rc, oob_out_rc, bad_stride_rc, quota_5th_rc,
+		crash_enc_rc, post_crash_ping_rc, post_crash_enc_rc, san_kind);
+	return st;
+}
+
+/* -------------------------------------------------------------------------- */
+/* SEC-65: Concurrent KMS Flips + Modesets + KMS Capture Encode (TSan Stress) */
+/* -------------------------------------------------------------------------- */
+
+struct sec65_kms_args {
+	struct venus_client *kms;
+	uint64_t fb_offset;
+	uint8_t *fb_ptr;
+	volatile int *stop_flag;
+	int flips_ok;
+	int modesets_ok;
+};
+
+static void *
+sec65_kms_thread(void *arg)
+{
+	struct sec65_kms_args *a = (struct sec65_kms_args *)arg;
+	for (uint32_t i = 1; i <= 40U && !(*a->stop_flag); i++) {
+		uint32_t w = ((i / 10U) & 1U) ? 256U : 128U;
+		uint32_t h = 128U;
+		if ((i % 10U) == 0U) {
+			struct venus_cmd_kms_set_mode mc;
+			memset(&mc, 0, sizeof(mc));
+			mc.output_id = 0;
+			mc.width = w;
+			mc.height = h;
+			if (venus_client_kms_set_mode(a->kms, &mc) == VENUS_OK)
+				a->modesets_ok++;
+		}
+		memset(a->fb_ptr, (int)(0x20U + (i & 0x3FU)), (size_t)w * (size_t)h * 4U);
+		struct venus_cmd_kms_present_frame pc;
+		struct venus_rsp_kms_present_frame pr;
+		memset(&pc, 0, sizeof(pc));
+		pc.output_id = 0;
+		pc.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+		pc.desktop_shm_offset = a->fb_offset;
+		pc.desktop_width = w;
+		pc.desktop_height = h;
+		pc.desktop_stride = w * 4U;
+		pc.dirty_w = w;
+		pc.dirty_h = h;
+		pc.frame_seq = i;
+		if (venus_client_kms_present_frame(a->kms, &pc, &pr) == VENUS_OK)
+			a->flips_ok++;
+		usleep(2000);
+	}
+	return NULL;
+}
+
+static enum sec_status
+test_sec_65(const struct run_opts *opts)
+{
+	struct guestd_proc gp;
+	if (!spawn_guestd(opts, "sec65", "16", "2", true, &gp)) {
+		printf("SEC-65 | STATUS=NOT_REPRODUCED | MODE=%s | DETAIL=failed to spawn venus_guestd\n",
+			opts->mode);
+		return SEC_NOT_REPRODUCED;
+	}
+
+	struct venus_client *kms = NULL, *cap = NULL;
+	if (venus_client_connect_ex(gp.sock, "s65_kms", VENUS_CHAN_CLASS_KMS_REALTIME, &kms) != 0 ||
+	    venus_client_connect_ex(gp.sock, "s65_cap", VENUS_CHAN_CLASS_CAPTURE, &cap) != 0) {
+		if (cap) venus_client_disconnect(cap);
+		if (kms) venus_client_disconnect(kms);
+		stop_guestd(&gp, false);
+		printf("SEC-65 | STATUS=NOT_REPRODUCED | MODE=%s | DETAIL=connect failed\n", opts->mode);
+		return SEC_NOT_REPRODUCED;
+	}
+
+	struct venus_rsp_video_enc_query_caps ecaps;
+	if (venus_client_video_enc_query_caps(cap, &ecaps) != VENUS_OK || ecaps.codec_mask == 0) {
+		venus_client_disconnect(cap);
+		venus_client_disconnect(kms);
+		stop_guestd(&gp, false);
+		printf("SEC-65 | STATUS=NOT_REPRODUCED | MODE=%s | DETAIL=encode bridge inactive\n",
+			opts->mode);
+		return SEC_NOT_REPRODUCED;
+	}
+
+	uint32_t kms_ctx = 0, cap_ctx = 0;
+	struct venus_blob kms_fb, cap_out;
+	memset(&kms_fb, 0, sizeof(kms_fb));
+	memset(&cap_out, 0, sizeof(cap_out));
+	if (venus_client_ctx_create(kms, VENUS_CAPSET_ID_VENUS, "kms", &kms_ctx) != 0 ||
+	    venus_client_ctx_create(cap, VENUS_CAPSET_ID_VENUS, "cap", &cap_ctx) != 0 ||
+	    venus_client_blob_create(kms, kms_ctx, VENUS_BLOB_MEM_GUEST,
+	        VENUS_BLOB_FLAG_MAPPABLE, 0, 256U * 128U * 4U, &kms_fb) != 0 ||
+	    venus_client_blob_create(cap, cap_ctx, VENUS_BLOB_MEM_GUEST,
+	        VENUS_BLOB_FLAG_MAPPABLE, 0, 65536U, &cap_out) != 0) {
+		venus_client_disconnect(cap);
+		venus_client_disconnect(kms);
+		stop_guestd(&gp, false);
+		printf("SEC-65 | STATUS=NOT_REPRODUCED | MODE=%s | DETAIL=blob setup failed\n", opts->mode);
+		return SEC_NOT_REPRODUCED;
+	}
+
+	struct venus_cmd_video_enc_session_create sc;
+	struct venus_rsp_video_enc_session_create sr;
+	memset(&sc, 0, sizeof(sc));
+	sc.codec = VENUS_VIDEO_CODEC_H264;
+	sc.src_width = 128;
+	sc.src_height = 128;
+	sc.enc_width = 128;
+	sc.enc_height = 128;
+	sc.in_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+	sc.flags = VENUS_VIDEO_ENC_FLAG_SOURCE_KMS | VENUS_VIDEO_ENC_FLAG_SKIP_UNCHANGED;
+	int create_rc = venus_client_video_enc_session_create(cap, &sc, &sr);
+
+	volatile int stop_flag = 0;
+	struct sec65_kms_args ka;
+	memset(&ka, 0, sizeof(ka));
+	ka.kms = kms;
+	ka.fb_offset = kms_fb.shm_offset;
+	ka.fb_ptr = (uint8_t *)kms_fb.host_ptr;
+	ka.stop_flag = &stop_flag;
+
+	int encodes_ok = 0, unchanged_ok = 0, enc_errors = 0;
+	if (create_rc == VENUS_OK && sr.session_id != 0) {
+		pthread_t th;
+		if (pthread_create(&th, NULL, sec65_kms_thread, &ka) == 0) {
+			uint64_t last_seq = 0;
+			for (int iter = 0; iter < 50; iter++) {
+				struct venus_cmd_video_enc_encode ec;
+				struct venus_rsp_video_enc_encode er;
+				memset(&ec, 0, sizeof(ec));
+				ec.session_id = sr.session_id;
+				ec.flags = VENUS_VIDEO_ENC_FLAG_SOURCE_KMS |
+					VENUS_VIDEO_ENC_FLAG_SKIP_UNCHANGED;
+				ec.pts = (int64_t)iter * 16666LL;
+				ec.last_kms_frame_seq = last_seq;
+				ec.out_shm_offset = cap_out.shm_offset;
+				ec.out_shm_size = cap_out.size;
+				int rc = venus_client_video_enc_encode(cap, &ec, &er);
+				if (rc == VENUS_OK) {
+					if (er.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY) {
+						encodes_ok++;
+						last_seq = er.kms_frame_seq;
+					} else if (er.encode_status == VENUS_VIDEO_ENC_STATUS_UNCHANGED) {
+						unchanged_ok++;
+					}
+				} else if (rc != VENUS_ERR_AGAIN) {
+					enc_errors++;
+				}
+				usleep(1500);
+			}
+			stop_flag = 1;
+			pthread_join(th, NULL);
+		}
+		(void)venus_client_video_enc_session_destroy(cap, sr.session_id);
+	}
+
+	venus_client_disconnect(cap);
+	venus_client_disconnect(kms);
+	stop_guestd(&gp, true);
+
+	char san_kind[64] = "none";
+	bool hit = guestd_log_has_sanitizer_hit(&gp, san_kind, sizeof(san_kind));
+	if (!hit)
+		unlink(gp.log_path);
+
+	bool repro = hit || (create_rc != VENUS_OK) || (ka.flips_ok < 10) ||
+		(encodes_ok < 1) || (enc_errors > 0);
+	enum sec_status st = repro ? SEC_REPRODUCED : SEC_HARDENED;
+	printf("SEC-65 | STATUS=%s | MODE=%s | DETAIL=flips=%d modesets=%d encodes=%d "
+		"unchanged=%d enc_errors=%d sanitizer=%s\n",
+		status_str(st), opts->mode, ka.flips_ok, ka.modesets_ok,
+		encodes_ok, unchanged_ok, enc_errors, san_kind);
+	return st;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Entry Point                                                                */
 /* -------------------------------------------------------------------------- */
 
@@ -2970,6 +3505,8 @@ main(int argc, char **argv)
 		{ "SEC-51", test_sec_51 },
 		{ "SEC-52", test_sec_52 },
 		{ "SEC-59", test_sec_59 },
+		{ "SEC-64", test_sec_64 },
+		{ "SEC-65", test_sec_65 },
 	};
 
 	int ran = 0;

@@ -47,6 +47,11 @@ enum vaapi_ipc_op {
 	VAAPI_IPC_SESS_DECODE	= 3,
 	VAAPI_IPC_SESS_DESTROY	= 4,
 	VAAPI_IPC_SHUTDOWN	= 5,
+	VAAPI_IPC_ENC_QUERY_CAPS	= 6,
+	VAAPI_IPC_ENC_CREATE		= 7,
+	VAAPI_IPC_ENC_RECONFIG		= 8,
+	VAAPI_IPC_ENC_ENCODE		= 9,
+	VAAPI_IPC_ENC_DESTROY		= 10,
 };
 
 struct vaapi_ipc_req {
@@ -63,6 +68,10 @@ struct vaapi_ipc_req {
 	uint32_t has_in_fd;
 	uint32_t has_out_fd;
 	int64_t pts;
+	uint32_t enc_is_dmabuf;
+	uint32_t enc_stride;
+	struct venus_vaapi_enc_config enc_cfg;
+	struct venus_vaapi_enc_dmabuf_desc enc_dmabuf;
 };
 
 struct vaapi_ipc_rsp {
@@ -71,9 +80,11 @@ struct vaapi_ipc_rsp {
 	uint32_t sess_id;
 	uint32_t hw_active;
 	uint32_t has_dmabuf_fd;
-	uint32_t reserved;
+	uint32_t enc_supported;
 	struct venus_vaapi_caps caps;
 	struct venus_vaapi_frame_info info;
+	struct venus_vaapi_enc_caps enc_caps;
+	struct venus_vaapi_enc_result enc_res;
 };
 
 static int
@@ -305,11 +316,29 @@ venus_vaapi_worker_main(int ipc_fd, bool allow_sw, const char *override_lib)
 	venus_vaapi_session_decode_fn fn_decode = NULL;
 	venus_vaapi_session_destroy_fn fn_destroy = NULL;
 
+	venus_vaapi_enc_query_caps_fn fn_enc_query_caps = NULL;
+	venus_vaapi_enc_session_create_fn fn_enc_create = NULL;
+	venus_vaapi_enc_session_reconfig_fn fn_enc_reconfig = NULL;
+	venus_vaapi_enc_session_encode_shm_fn fn_enc_encode_shm = NULL;
+	venus_vaapi_enc_session_encode_dmabuf_fn fn_enc_encode_dmabuf = NULL;
+	venus_vaapi_enc_session_destroy_fn fn_enc_destroy = NULL;
+
 	*(void **)(&fn_init) = dlsym(dl, "venus_vaapi_init");
 	*(void **)(&fn_shutdown) = dlsym(dl, "venus_vaapi_shutdown");
 	*(void **)(&fn_create) = dlsym(dl, "venus_vaapi_session_create");
 	*(void **)(&fn_decode) = dlsym(dl, "venus_vaapi_session_decode");
 	*(void **)(&fn_destroy) = dlsym(dl, "venus_vaapi_session_destroy");
+
+	*(void **)(&fn_enc_query_caps) = dlsym(dl, "venus_vaapi_enc_query_caps");
+	*(void **)(&fn_enc_create) = dlsym(dl, "venus_vaapi_enc_session_create");
+	*(void **)(&fn_enc_reconfig) = dlsym(dl, "venus_vaapi_enc_session_reconfig");
+	*(void **)(&fn_enc_encode_shm) = dlsym(dl, "venus_vaapi_enc_session_encode_shm");
+	*(void **)(&fn_enc_encode_dmabuf) = dlsym(dl, "venus_vaapi_enc_session_encode_dmabuf");
+	*(void **)(&fn_enc_destroy) = dlsym(dl, "venus_vaapi_enc_session_destroy");
+
+	bool enc_avail = (fn_enc_query_caps != NULL && fn_enc_create != NULL &&
+		fn_enc_reconfig != NULL && fn_enc_encode_shm != NULL &&
+		fn_enc_encode_dmabuf != NULL && fn_enc_destroy != NULL);
 
 	if (fn_init == NULL || fn_shutdown == NULL || fn_create == NULL ||
 	    fn_decode == NULL || fn_destroy == NULL) {
@@ -333,11 +362,24 @@ venus_vaapi_worker_main(int ipc_fd, bool allow_sw, const char *override_lib)
 		return 0;
 	}
 
+	struct venus_vaapi_enc_caps enc_caps;
+	memset(&enc_caps, 0, sizeof(enc_caps));
+	bool enc_ready = false;
+	if (enc_avail) {
+		if (fn_enc_query_caps(ctx, &enc_caps) == VENUS_OK &&
+		    enc_caps.codec_mask != 0) {
+			enc_caps.driver_name[sizeof(enc_caps.driver_name) - 1] = '\0';
+			enc_ready = true;
+		}
+	}
+
 	/* Confine worker BEFORE processing any untrusted client bitstreams */
 	vaapi_worker_apply_sandbox();
 
 	init_rsp.status = VENUS_OK;
 	init_rsp.caps = caps;
+	init_rsp.enc_supported = enc_ready ? 1U : 0U;
+	init_rsp.enc_caps = enc_caps;
 	if (vaapi_ipc_send_msg(ipc_fd, &init_rsp, sizeof(init_rsp), NULL, 0) != 0)
 		goto done;
 
@@ -348,6 +390,14 @@ venus_vaapi_worker_main(int ipc_fd, bool allow_sw, const char *override_lib)
 	} sessions[VAAPI_WORKER_MAX_SESSIONS];
 	memset(sessions, 0, sizeof(sessions));
 	uint32_t next_id = 0;
+
+	struct {
+		bool in_use;
+		uint32_t id;
+		void *impl;
+	} enc_sessions[VAAPI_WORKER_MAX_SESSIONS];
+	memset(enc_sessions, 0, sizeof(enc_sessions));
+	uint32_t next_enc_id = 0;
 
 	for (;;) {
 		struct vaapi_ipc_req req;
@@ -499,6 +549,159 @@ venus_vaapi_worker_main(int ipc_fd, bool allow_sw, const char *override_lib)
 				}
 			}
 			rsp.status = VENUS_OK;
+		} else if (req.op == VAAPI_IPC_ENC_QUERY_CAPS) {
+			if (!enc_ready) {
+				rsp.status = VENUS_ERR_NOTSUP;
+			} else {
+				rsp.status = VENUS_OK;
+				rsp.enc_supported = 1U;
+				rsp.enc_caps = enc_caps;
+			}
+		} else if (req.op == VAAPI_IPC_ENC_CREATE) {
+			if (!enc_ready) {
+				rsp.status = VENUS_ERR_NOTSUP;
+			} else {
+				int slot = -1;
+				for (uint32_t i = 0; i < VAAPI_WORKER_MAX_SESSIONS; i++) {
+					if (!enc_sessions[i].in_use) {
+						slot = (int)i;
+						break;
+					}
+				}
+				if (slot < 0) {
+					rsp.status = VENUS_ERR_NOBUFS;
+				} else {
+					uint32_t hw_active = 0;
+					void *impl = fn_enc_create(ctx, &req.enc_cfg, &hw_active);
+					if (impl == NULL) {
+						rsp.status = VENUS_ERR_NOTSUP;
+					} else {
+						if (++next_enc_id == 0)
+							next_enc_id = 1U;
+						enc_sessions[slot].in_use = true;
+						enc_sessions[slot].id = next_enc_id;
+						enc_sessions[slot].impl = impl;
+						rsp.status = VENUS_OK;
+						rsp.sess_id = next_enc_id;
+						rsp.hw_active = hw_active;
+					}
+				}
+			}
+		} else if (req.op == VAAPI_IPC_ENC_RECONFIG) {
+			if (!enc_ready) {
+				rsp.status = VENUS_ERR_NOTSUP;
+			} else {
+				void *impl = NULL;
+				for (uint32_t i = 0; i < VAAPI_WORKER_MAX_SESSIONS; i++) {
+					if (enc_sessions[i].in_use && enc_sessions[i].id == req.sess_id) {
+						impl = enc_sessions[i].impl;
+						break;
+					}
+				}
+				if (impl == NULL) {
+					rsp.status = VENUS_ERR_NOENT;
+				} else {
+					rsp.status = fn_enc_reconfig(ctx, impl, &req.enc_cfg);
+				}
+			}
+		} else if (req.op == VAAPI_IPC_ENC_ENCODE) {
+			if (!enc_ready) {
+				rsp.status = VENUS_ERR_NOTSUP;
+			} else {
+				void *impl = NULL;
+				for (uint32_t i = 0; i < VAAPI_WORKER_MAX_SESSIONS; i++) {
+					if (enc_sessions[i].in_use && enc_sessions[i].id == req.sess_id) {
+						impl = enc_sessions[i].impl;
+						break;
+					}
+				}
+				size_t fd_idx = 0;
+				int in_fd = (req.has_in_fd && fd_idx < fd_count) ? fds[fd_idx++] : -1;
+				int out_fd = (req.has_out_fd && fd_idx < fd_count) ? fds[fd_idx++] : -1;
+				uint8_t *in_map = NULL;
+				uint8_t *out_map = NULL;
+
+				if (impl == NULL || req.out_size == 0 ||
+				    req.out_size > VENUS_VIDEO_MAX_PACKET_SIZE ||
+				    out_fd < 0) {
+					rsp.status = VENUS_ERR_INVALID;
+				} else {
+					struct stat out_st;
+					if (fstat(out_fd, &out_st) != 0 ||
+					    out_st.st_size < (off_t)req.out_size) {
+						rsp.status = VENUS_ERR_INVALID;
+					} else {
+						out_map = mmap(NULL, req.out_size,
+							PROT_READ | PROT_WRITE, MAP_SHARED,
+							out_fd, 0);
+						if (out_map == MAP_FAILED) {
+							out_map = NULL;
+							rsp.status = VENUS_ERR_NOMEM;
+						}
+					}
+				}
+
+				if (rsp.status == 0) {
+					if (req.enc_is_dmabuf != 0) {
+						struct venus_vaapi_enc_dmabuf_desc desc = req.enc_dmabuf;
+						desc.dmabuf_fd = in_fd;
+						rsp.status = fn_enc_encode_dmabuf(ctx, impl,
+							&desc, req.pts, req.flags,
+							out_map, req.out_size, &rsp.enc_res);
+					} else {
+						if (in_fd < 0 || req.pkt_size == 0 ||
+						    req.pkt_size > (256U << 20)) {
+							rsp.status = VENUS_ERR_INVALID;
+						} else {
+							struct stat in_st;
+							if (fstat(in_fd, &in_st) != 0 ||
+							    in_st.st_size < (off_t)req.pkt_size) {
+								rsp.status = VENUS_ERR_INVALID;
+							} else {
+								in_map = mmap(NULL, req.pkt_size,
+									PROT_READ, MAP_SHARED,
+									in_fd, 0);
+								if (in_map == MAP_FAILED) {
+									in_map = NULL;
+									rsp.status = VENUS_ERR_NOMEM;
+								}
+							}
+						}
+						if (rsp.status == 0) {
+							rsp.status = fn_enc_encode_shm(ctx, impl,
+								in_map, req.pkt_size,
+								req.width, req.height,
+								req.enc_stride, req.out_pixfmt,
+								req.pts, req.flags,
+								out_map, req.out_size,
+								&rsp.enc_res);
+						}
+					}
+					if (rsp.status == 0 &&
+					    rsp.enc_res.packet_bytes > req.out_size) {
+						rsp.enc_res.packet_bytes = req.out_size;
+					}
+				}
+
+				if (in_map != NULL)
+					munmap(in_map, req.pkt_size);
+				if (out_map != NULL)
+					munmap(out_map, req.out_size);
+			}
+		} else if (req.op == VAAPI_IPC_ENC_DESTROY) {
+			if (enc_ready) {
+				for (uint32_t i = 0; i < VAAPI_WORKER_MAX_SESSIONS; i++) {
+					if (enc_sessions[i].in_use &&
+					    enc_sessions[i].id == req.sess_id) {
+						fn_enc_destroy(ctx, enc_sessions[i].impl);
+						enc_sessions[i].in_use = false;
+						enc_sessions[i].id = 0;
+						enc_sessions[i].impl = NULL;
+						break;
+					}
+				}
+			}
+			rsp.status = VENUS_OK;
 		} else {
 			rsp.status = VENUS_ERR_INVALID;
 		}
@@ -521,6 +724,10 @@ venus_vaapi_worker_main(int ipc_fd, bool allow_sw, const char *override_lib)
 		if (sessions[i].in_use && sessions[i].impl != NULL) {
 			fn_destroy(ctx, sessions[i].impl);
 			sessions[i].in_use = false;
+		}
+		if (enc_ready && enc_sessions[i].in_use && enc_sessions[i].impl != NULL) {
+			fn_enc_destroy(ctx, enc_sessions[i].impl);
+			enc_sessions[i].in_use = false;
 		}
 	}
 

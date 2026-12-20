@@ -2294,6 +2294,182 @@ venus_client_video_session_destroy(struct venus_client *c, uint32_t session_id)
 
 
 int
+venus_client_video_enc_query_caps(struct venus_client *c,
+	struct venus_rsp_video_enc_query_caps *out_caps)
+{
+	struct venus_msg_header hdr;
+	uint32_t rsp_len = 0;
+	int rc;
+
+	if (c == NULL || out_caps == NULL)
+		return VENUS_ERR_INVALID;
+
+	memset(out_caps, 0, sizeof(*out_caps));
+	venus_client_lock(c);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_VIDEO_ENC_QUERY_CAPS;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = venus_alloc_request_id(c);
+
+	rc = venus_push_h2g_blocking(c, &hdr, NULL, 0, NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_VIDEO_ENC_QUERY_CAPS, out_caps, sizeof(*out_caps),
+			&rsp_len, VENUS_DEFAULT_TIMEOUT_MS);
+		if (rc == 0 && rsp_len < sizeof(*out_caps))
+			rc = VENUS_ERR_PROTO;
+		if (rc == 0)
+			out_caps->driver_name[sizeof(out_caps->driver_name) - 1] = '\0';
+		else
+			memset(out_caps, 0, sizeof(*out_caps));
+	}
+	venus_client_unlock(c);
+	return rc;
+}
+
+
+int
+venus_client_video_enc_session_create(struct venus_client *c,
+	const struct venus_cmd_video_enc_session_create *cmd,
+	struct venus_rsp_video_enc_session_create *out_rsp)
+{
+	struct venus_msg_header hdr;
+	uint32_t rsp_len = 0;
+	int rc;
+
+	if (c == NULL || cmd == NULL || out_rsp == NULL)
+		return VENUS_ERR_INVALID;
+
+	memset(out_rsp, 0, sizeof(*out_rsp));
+	venus_client_lock(c);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_VIDEO_ENC_SESSION_CREATE;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = venus_alloc_request_id(c);
+
+	rc = venus_push_h2g_blocking(c, &hdr, cmd, sizeof(*cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_VIDEO_ENC_SESSION_CREATE, out_rsp, sizeof(*out_rsp),
+			&rsp_len, VENUS_DEFAULT_TIMEOUT_MS);
+		if (rc == 0 && (rsp_len < sizeof(*out_rsp) || out_rsp->session_id == 0))
+			rc = VENUS_ERR_PROTO;
+		if (rc != 0)
+			memset(out_rsp, 0, sizeof(*out_rsp));
+	}
+	venus_client_unlock(c);
+	return rc;
+}
+
+
+int
+venus_client_video_enc_reconfig(struct venus_client *c,
+	const struct venus_cmd_video_enc_reconfig *cmd)
+{
+	struct venus_msg_header hdr;
+	int rc;
+
+	if (c == NULL || cmd == NULL || cmd->session_id == 0)
+		return VENUS_ERR_INVALID;
+
+	venus_client_lock(c);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_VIDEO_ENC_RECONFIG;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = venus_alloc_request_id(c);
+
+	rc = venus_push_h2g_blocking(c, &hdr, cmd, sizeof(*cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+	venus_client_unlock(c);
+	return rc;
+}
+
+
+int
+venus_client_video_enc_encode(struct venus_client *c,
+	const struct venus_cmd_video_enc_encode *cmd,
+	struct venus_rsp_video_enc_encode *out_rsp)
+{
+	struct venus_msg_header hdr;
+	uint32_t rsp_len = 0;
+	int rc;
+
+	if (c == NULL || cmd == NULL || cmd->session_id == 0 || out_rsp == NULL)
+		return VENUS_ERR_INVALID;
+
+	memset(out_rsp, 0, sizeof(*out_rsp));
+	venus_client_lock(c);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_VIDEO_ENC_ENCODE;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = venus_alloc_request_id(c);
+
+	rc = venus_push_h2g_blocking(c, &hdr, cmd, sizeof(*cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_VIDEO_ENC_ENCODE, out_rsp, sizeof(*out_rsp),
+			&rsp_len, VENUS_DEFAULT_TIMEOUT_MS);
+		if (rc == 0 && rsp_len < sizeof(*out_rsp))
+			rc = VENUS_ERR_PROTO;
+		if (rc == 0) {
+			if (out_rsp->encode_status > VENUS_VIDEO_ENC_STATUS_NEED_MORE_DATA) {
+				rc = VENUS_ERR_PROTO;
+			} else if (out_rsp->encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY) {
+				if ((uint64_t)out_rsp->packet_bytes > cmd->out_shm_size ||
+				    out_rsp->packet_bytes > VENUS_VIDEO_MAX_PACKET_SIZE) {
+					rc = VENUS_ERR_PROTO;
+				}
+			} else if (out_rsp->packet_bytes != 0) {
+				rc = VENUS_ERR_PROTO;
+			}
+		}
+		if (rc != 0)
+			memset(out_rsp, 0, sizeof(*out_rsp));
+	}
+	venus_client_unlock(c);
+	return rc;
+}
+
+
+int
+venus_client_video_enc_session_destroy(struct venus_client *c, uint32_t session_id)
+{
+	struct venus_msg_header hdr;
+	struct venus_cmd_video_enc_session_destroy cmd;
+	int rc;
+
+	if (c == NULL || session_id == 0)
+		return VENUS_ERR_INVALID;
+
+	venus_client_lock(c);
+	memset(&hdr, 0, sizeof(hdr));
+	memset(&cmd, 0, sizeof(cmd));
+	hdr.opcode = VENUS_CMD_VIDEO_ENC_SESSION_DESTROY;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = venus_alloc_request_id(c);
+	cmd.session_id = session_id;
+
+	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+	venus_client_unlock(c);
+	return rc;
+}
+
+
+int
 venus_client_audio_query(struct venus_client *c,
 	struct venus_rsp_audio_query *out_rsp)
 {

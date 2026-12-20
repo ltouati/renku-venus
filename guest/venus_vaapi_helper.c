@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__x86_64__)
@@ -38,23 +39,29 @@
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixfmt.h>
 #include <libswscale/swscale.h>
 
 #include <graphics/venus/venus_protocol.h>
 #include "venus_vaapi_abi.h"
 
-#define VAAPI_VPP_SLOTS	2U
+#define VAAPI_VPP_SLOTS		2U
+#define VAAPI_ENC_IMPORT_SLOTS	4U
 
 struct vaapi_ctx {
 	int drm_fd;
 	VADisplay va_dpy;
 	AVBufferRef *hw_device_ctx;
 	struct venus_vaapi_caps caps;
+	struct venus_vaapi_enc_caps enc_caps;
+	uint32_t enc_lp_mask;
 	bool allow_sw_fallback;
 	bool has_vpp;
 	bool has_bgra_img_fmt;
 	VAImageFormat bgra_img_fmt;
+	bool has_nv12_img_fmt;
+	VAImageFormat nv12_img_fmt;
 	bool has_sse41;
 };
 
@@ -173,10 +180,17 @@ copy_from_wc_rows(const struct vaapi_ctx *c, uint8_t *dst, size_t dst_stride,
 }
 
 static uint32_t
-probe_vaapi_profiles(VADisplay dpy, bool *out_has_vpp)
+probe_vaapi_profiles(VADisplay dpy, bool *out_has_vpp,
+	uint32_t *out_enc_mask, uint32_t *out_enc_lp_mask)
 {
 	uint32_t mask = 0;
+	uint32_t enc_mask = 0;
+	uint32_t enc_lp_mask = 0;
 	*out_has_vpp = false;
+	if (out_enc_mask != NULL)
+		*out_enc_mask = 0;
+	if (out_enc_lp_mask != NULL)
+		*out_enc_lp_mask = 0;
 	int max_profiles = vaMaxNumProfiles(dpy);
 	if (max_profiles <= 0 || max_profiles > 256)
 		return 0;
@@ -202,73 +216,100 @@ probe_vaapi_profiles(VADisplay dpy, bool *out_has_vpp)
 				continue;
 			}
 			bool has_vld = false;
+			bool has_enc = false;
+			bool has_enc_lp = false;
 			for (int j = 0; j < num_eps && j < 16; j++) {
-				if (eps[j] == VAEntrypointVLD) {
+				if (eps[j] == VAEntrypointVLD)
 					has_vld = true;
-					break;
+				else if (eps[j] == VAEntrypointEncSlice)
+					has_enc = true;
+				else if (eps[j] == VAEntrypointEncSliceLP) {
+					has_enc = true;
+					has_enc_lp = true;
 				}
 			}
-			if (!has_vld)
-				continue;
+			uint32_t cbit = 0;
+			bool enc_candidate = false;
 			switch (profiles[i]) {
 				case VAProfileH264Main:
 				case VAProfileH264High:
 				case VAProfileH264ConstrainedBaseline:
-					mask |= VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_H264);
+					cbit = VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_H264);
+					enc_candidate = true;
 					break;
 				case VAProfileHEVCMain:
 				case VAProfileHEVCMain10:
-					mask |= VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_HEVC);
+					cbit = VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_HEVC);
+					enc_candidate = true;
 					break;
 				case VAProfileVP9Profile0:
 				case VAProfileVP9Profile2:
-					mask |= VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_VP9);
+					cbit = VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_VP9);
+					enc_candidate = (profiles[i] == VAProfileVP9Profile0);
 					break;
-#ifdef VAProfileAV1Profile0
+#if VA_CHECK_VERSION(1, 8, 0)
 				case VAProfileAV1Profile0:
-					mask |= VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_AV1);
+					cbit = VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_AV1);
+					enc_candidate = true;
 					break;
 #endif
 				case VAProfileMPEG2Simple:
 				case VAProfileMPEG2Main:
-					mask |= VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_MPEG2);
+					cbit = VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_MPEG2);
 					break;
 				case VAProfileVC1Simple:
 				case VAProfileVC1Main:
 				case VAProfileVC1Advanced:
-					mask |= VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_VC1);
+					cbit = VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_VC1);
 					break;
 				default:
 					break;
 			}
+			if (cbit != 0) {
+				if (has_vld)
+					mask |= cbit;
+				if (enc_candidate && has_enc) {
+					enc_mask |= cbit;
+					if (has_enc_lp)
+						enc_lp_mask |= cbit;
+				}
+			}
 		}
 	}
 	free(profiles);
+	if (out_enc_mask != NULL)
+		*out_enc_mask = enc_mask;
+	if (out_enc_lp_mask != NULL)
+		*out_enc_lp_mask = enc_lp_mask;
 	return mask;
 }
 
-static bool
-probe_vaapi_bgra_image_format(VADisplay dpy, VAImageFormat *out_fmt)
+static void
+probe_vaapi_image_formats(VADisplay dpy,
+	bool *out_has_bgra, VAImageFormat *out_bgra,
+	bool *out_has_nv12, VAImageFormat *out_nv12)
 {
+	*out_has_bgra = false;
+	*out_has_nv12 = false;
 	int max_fmts = vaMaxNumImageFormats(dpy);
 	if (max_fmts <= 0 || max_fmts > 128)
-		return false;
+		return;
 	VAImageFormat *fmts = calloc((size_t)max_fmts, sizeof(*fmts));
 	if (fmts == NULL)
-		return false;
+		return;
 	int num_fmts = 0;
-	bool found = false;
 	if (vaQueryImageFormats(dpy, fmts, &num_fmts) == VA_STATUS_SUCCESS) {
 		for (int i = 0; i < num_fmts && i < max_fmts; i++) {
-			if (fmts[i].fourcc == VA_FOURCC_BGRA) {
-				*out_fmt = fmts[i];
-				found = true;
-				break;
+			if (!*out_has_bgra && fmts[i].fourcc == VA_FOURCC_BGRA) {
+				*out_bgra = fmts[i];
+				*out_has_bgra = true;
+			} else if (!*out_has_nv12 && fmts[i].fourcc == VA_FOURCC_NV12) {
+				*out_nv12 = fmts[i];
+				*out_has_nv12 = true;
 			}
 		}
 	}
 	free(fmts);
-	return found;
 }
 
 __attribute__((visibility("default")))
@@ -303,10 +344,13 @@ venus_vaapi_init(const char *drm_render_node, bool allow_sw_fallback,
 		int major = 0, minor = 0;
 		if (dpy != NULL && vaInitialize(dpy, &major, &minor) == VA_STATUS_SUCCESS) {
 			bool has_vpp = false;
-			uint32_t mask = probe_vaapi_profiles(dpy, &has_vpp);
+			uint32_t enc_mask = 0;
+			uint32_t enc_lp_mask = 0;
+			uint32_t mask = probe_vaapi_profiles(dpy, &has_vpp,
+				&enc_mask, &enc_lp_mask);
 			AVBufferRef *hw_ctx = NULL;
-			if (mask != 0) {
-				/* Share the exact same VADisplay between FFmpeg decode and VA-API VPP. */
+			if (mask != 0 || enc_mask != 0) {
+				/* Share the exact same VADisplay between FFmpeg decode/encode and VA-API VPP. */
 				hw_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VAAPI);
 				if (hw_ctx != NULL) {
 					AVHWDeviceContext *dev_ctx = (AVHWDeviceContext *)hw_ctx->data;
@@ -316,22 +360,38 @@ venus_vaapi_init(const char *drm_render_node, bool allow_sw_fallback,
 						av_buffer_unref(&hw_ctx);
 				}
 			}
-			if (mask != 0 && hw_ctx != NULL) {
+			if ((mask != 0 || enc_mask != 0) && hw_ctx != NULL) {
 				c->drm_fd = fd;
 				c->va_dpy = dpy;
 				c->hw_device_ctx = hw_ctx;
 				c->has_vpp = has_vpp;
-				c->has_bgra_img_fmt = probe_vaapi_bgra_image_format(dpy,
-					&c->bgra_img_fmt);
+				probe_vaapi_image_formats(dpy,
+					&c->has_bgra_img_fmt, &c->bgra_img_fmt,
+					&c->has_nv12_img_fmt, &c->nv12_img_fmt);
 				c->caps.hw_backend = 1U;
 				c->caps.codec_mask = mask;
 				const char *vendor = vaQueryVendorString(dpy);
 				snprintf(c->caps.driver_name, sizeof(c->caps.driver_name),
 					"%s", vendor != NULL ? vendor : "vaapi");
-				fprintf(stderr, "venus_vaapi: VA-API %d.%d ready '%s' (codecs=0x%x vpp=%d bgra_img=%d sse41=%d)\n",
+
+				c->enc_lp_mask = enc_lp_mask;
+				c->enc_caps.hw_backend = 1U;
+				c->enc_caps.codec_mask = enc_mask;
+				c->enc_caps.max_width = 4096U;
+				c->enc_caps.max_height = 4096U;
+				c->enc_caps.in_pixfmt_mask = (1U << VENUS_VIDEO_PIXFMT_NV12) |
+					(1U << VENUS_VIDEO_PIXFMT_BGRA32);
+				c->enc_caps.flags = (c->has_vpp
+					? (VENUS_VIDEO_ENC_CAP_VPP | VENUS_VIDEO_ENC_CAP_KMS_CAPTURE)
+					: 0U);
+				snprintf(c->enc_caps.driver_name, sizeof(c->enc_caps.driver_name),
+					"%s", c->caps.driver_name);
+
+				fprintf(stderr, "venus_vaapi: VA-API %d.%d ready '%s' (dec=0x%x enc=0x%x lp=0x%x vpp=%d bgra_img=%d nv12_img=%d sse41=%d)\n",
 					major, minor, c->caps.driver_name, c->caps.codec_mask,
+					c->enc_caps.codec_mask, c->enc_lp_mask,
 					c->has_vpp ? 1 : 0, c->has_bgra_img_fmt ? 1 : 0,
-					c->has_sse41 ? 1 : 0);
+					c->has_nv12_img_fmt ? 1 : 0, c->has_sse41 ? 1 : 0);
 			} else {
 				vaTerminate(dpy);
 				close(fd);
@@ -358,6 +418,21 @@ venus_vaapi_init(const char *drm_render_node, bool allow_sw_fallback,
 		}
 		c->caps.codec_mask = sw_mask;
 		snprintf(c->caps.driver_name, sizeof(c->caps.driver_name),
+			"sw-test-loopback");
+
+		uint32_t sw_enc_mask = 0;
+		for (uint32_t cid = VENUS_VIDEO_CODEC_H264; cid <= VENUS_VIDEO_CODEC_AV1; cid++) {
+			if (avcodec_find_encoder(venus_codec_to_av(cid)) != NULL)
+				sw_enc_mask |= VENUS_VIDEO_CODEC_BIT(cid);
+		}
+		c->enc_caps.hw_backend = 0U;
+		c->enc_caps.codec_mask = sw_enc_mask;
+		c->enc_caps.max_width = 4096U;
+		c->enc_caps.max_height = 4096U;
+		c->enc_caps.in_pixfmt_mask = (1U << VENUS_VIDEO_PIXFMT_NV12) |
+			(1U << VENUS_VIDEO_PIXFMT_BGRA32);
+		c->enc_caps.flags = 0U;
+		snprintf(c->enc_caps.driver_name, sizeof(c->enc_caps.driver_name),
 			"sw-test-loopback");
 	}
 
@@ -1012,6 +1087,1021 @@ venus_vaapi_session_destroy(void *ctx, void *sess)
 		sws_freeContext(s->sws);
 	if (s->avctx != NULL)
 		avcodec_free_context(&s->avctx);
+	if (s->pkt != NULL)
+		av_packet_free(&s->pkt);
+	if (s->hw_frame != NULL)
+		av_frame_free(&s->hw_frame);
+	if (s->sw_frame != NULL)
+		av_frame_free(&s->sw_frame);
+	free(s);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Hardware VA-API Video Encoder & Zero-Copy KMS DMA-BUF Capture              */
+/* -------------------------------------------------------------------------- */
+
+struct vaapi_enc_import_slot {
+	VASurfaceID surf;
+	uint32_t generation;
+	uint32_t width;
+	uint32_t height;
+	uint32_t drm_fourcc;
+	uint64_t drm_modifier;
+	bool valid;
+};
+
+struct vaapi_enc_session {
+	struct vaapi_ctx *owner;
+	AVCodecContext *avctx;
+	AVBufferRef *hw_frames_ctx;
+	AVPacket *pkt;
+	AVFrame *hw_frame;
+	AVFrame *sw_frame;
+	struct SwsContext *sws;
+	int sws_src_w;
+	int sws_src_h;
+	enum AVPixelFormat sws_src_fmt;
+	enum AVPixelFormat sws_dst_fmt;
+
+	uint32_t codec;
+	uint32_t src_w;
+	uint32_t src_h;
+	uint32_t enc_w;
+	uint32_t enc_h;
+	uint32_t in_pixfmt;
+	uint32_t bitrate_kbps;
+	uint32_t fps_num;
+	uint32_t fps_den;
+	uint32_t gop_size;
+	uint32_t flags;
+	bool use_vaapi;
+	bool force_next_idr;
+
+	/* Hardware VA-API VPP (BGRA32/NV12 -> encoder NV12 + GPU scaling) */
+	VAConfigID vpp_cfg;
+	VAContextID vpp_ctx;
+	bool vpp_ready;
+	bool vpp_failed;
+
+	/* Cached ping-pong KMS DMA-BUF imported VASurfaceIDs */
+	struct vaapi_enc_import_slot imports[VAAPI_ENC_IMPORT_SLOTS];
+
+	/* Cached SHM upload staging surface + image */
+	VASurfaceID shm_surf;
+	uint32_t shm_surf_w;
+	uint32_t shm_surf_h;
+	uint32_t shm_surf_pixfmt;
+	VAImage shm_img;
+	bool shm_img_valid;
+};
+
+static uint64_t
+vaapi_monotonic_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static const char *
+venus_codec_to_vaapi_enc_name(uint32_t codec)
+{
+	switch (codec) {
+		case VENUS_VIDEO_CODEC_H264: return "h264_vaapi";
+		case VENUS_VIDEO_CODEC_HEVC: return "hevc_vaapi";
+		case VENUS_VIDEO_CODEC_VP9:  return "vp9_vaapi";
+		case VENUS_VIDEO_CODEC_AV1:  return "av1_vaapi";
+		default:                     return NULL;
+	}
+}
+
+static void
+enc_vpp_destroy(struct vaapi_enc_session *s)
+{
+	if (s == NULL || s->owner == NULL || s->owner->va_dpy == NULL)
+		return;
+	VADisplay dpy = s->owner->va_dpy;
+	if (s->vpp_ctx != VA_INVALID_ID) {
+		vaDestroyContext(dpy, s->vpp_ctx);
+		s->vpp_ctx = VA_INVALID_ID;
+	}
+	if (s->vpp_cfg != VA_INVALID_ID) {
+		vaDestroyConfig(dpy, s->vpp_cfg);
+		s->vpp_cfg = VA_INVALID_ID;
+	}
+	s->vpp_ready = false;
+}
+
+static bool
+enc_vpp_ensure(struct vaapi_enc_session *s)
+{
+	if (s == NULL || s->vpp_failed || s->owner == NULL ||
+	    !s->owner->has_vpp || s->owner->va_dpy == NULL)
+		return false;
+	if (s->vpp_ready)
+		return true;
+
+	VADisplay dpy = s->owner->va_dpy;
+	if (vaCreateConfig(dpy, VAProfileNone, VAEntrypointVideoProc,
+	    NULL, 0, &s->vpp_cfg) != VA_STATUS_SUCCESS) {
+		s->vpp_cfg = VA_INVALID_ID;
+		s->vpp_failed = true;
+		return false;
+	}
+	if (vaCreateContext(dpy, s->vpp_cfg, (int)s->enc_w, (int)s->enc_h,
+	    VA_PROGRESSIVE, NULL, 0, &s->vpp_ctx) != VA_STATUS_SUCCESS) {
+		s->vpp_ctx = VA_INVALID_ID;
+		enc_vpp_destroy(s);
+		s->vpp_failed = true;
+		return false;
+	}
+	s->vpp_ready = true;
+	return true;
+}
+
+static bool
+enc_vpp_convert(struct vaapi_enc_session *s, VASurfaceID src_surf,
+	uint32_t src_w, uint32_t src_h, bool src_is_nv12,
+	VASurfaceID dst_nv12_surf)
+{
+	if (!enc_vpp_ensure(s) || src_surf == VA_INVALID_SURFACE ||
+	    dst_nv12_surf == VA_INVALID_SURFACE)
+		return false;
+
+	VADisplay dpy = s->owner->va_dpy;
+	VARectangle src_rect;
+	src_rect.x = 0;
+	src_rect.y = 0;
+	src_rect.width = (uint16_t)src_w;
+	src_rect.height = (uint16_t)src_h;
+
+	VARectangle dst_rect;
+	dst_rect.x = 0;
+	dst_rect.y = 0;
+	dst_rect.width = (uint16_t)s->enc_w;
+	dst_rect.height = (uint16_t)s->enc_h;
+
+	VAProcPipelineParameterBuffer param;
+	memset(&param, 0, sizeof(param));
+	param.surface = src_surf;
+	param.surface_region = &src_rect;
+	param.output_region = &dst_rect;
+	param.output_background_color = 0xFF000000U;
+	param.surface_color_standard = src_is_nv12
+		? ((src_w >= 1280U || src_h >= 720U)
+			? VAProcColorStandardBT709 : VAProcColorStandardBT601)
+		: VAProcColorStandardNone;
+	param.output_color_standard = (s->enc_w >= 1280U || s->enc_h >= 720U)
+		? VAProcColorStandardBT709 : VAProcColorStandardBT601;
+	param.filter_flags = (src_w == s->enc_w && src_h == s->enc_h)
+		? VA_FILTER_SCALING_FAST : VA_FILTER_SCALING_HQ;
+
+	VABufferID param_buf = VA_INVALID_ID;
+	if (vaCreateBuffer(dpy, s->vpp_ctx, VAProcPipelineParameterBufferType,
+	    sizeof(param), 1, &param, &param_buf) != VA_STATUS_SUCCESS)
+		return false;
+
+	VAStatus st = vaBeginPicture(dpy, s->vpp_ctx, dst_nv12_surf);
+	if (st == VA_STATUS_SUCCESS) {
+		st = vaRenderPicture(dpy, s->vpp_ctx, &param_buf, 1);
+		VAStatus end_st = vaEndPicture(dpy, s->vpp_ctx);
+		if (st == VA_STATUS_SUCCESS)
+			st = end_st;
+	}
+	vaDestroyBuffer(dpy, param_buf);
+	if (st != VA_STATUS_SUCCESS)
+		return false;
+	return vaSyncSurface(dpy, dst_nv12_surf) == VA_STATUS_SUCCESS;
+}
+
+static void
+enc_imports_destroy_all(struct vaapi_enc_session *s)
+{
+	if (s == NULL || s->owner == NULL || s->owner->va_dpy == NULL)
+		return;
+	VADisplay dpy = s->owner->va_dpy;
+	for (uint32_t i = 0; i < VAAPI_ENC_IMPORT_SLOTS; i++) {
+		if (s->imports[i].valid && s->imports[i].surf != VA_INVALID_SURFACE) {
+			vaDestroySurfaces(dpy, &s->imports[i].surf, 1);
+		}
+		memset(&s->imports[i], 0, sizeof(s->imports[i]));
+		s->imports[i].surf = VA_INVALID_SURFACE;
+	}
+}
+
+static void
+enc_shm_staging_destroy(struct vaapi_enc_session *s)
+{
+	if (s == NULL || s->owner == NULL || s->owner->va_dpy == NULL)
+		return;
+	VADisplay dpy = s->owner->va_dpy;
+	if (s->shm_img_valid) {
+		vaDestroyImage(dpy, s->shm_img.image_id);
+		memset(&s->shm_img, 0, sizeof(s->shm_img));
+		s->shm_img_valid = false;
+	}
+	if (s->shm_surf != VA_INVALID_SURFACE) {
+		vaDestroySurfaces(dpy, &s->shm_surf, 1);
+		s->shm_surf = VA_INVALID_SURFACE;
+	}
+	s->shm_surf_w = 0;
+	s->shm_surf_h = 0;
+	s->shm_surf_pixfmt = 0;
+}
+
+static bool
+enc_shm_upload_to_surface(struct vaapi_enc_session *s,
+	const uint8_t *in_buf, size_t in_buf_size,
+	uint32_t in_w, uint32_t in_h, uint32_t in_stride, uint32_t in_pixfmt,
+	VASurfaceID *out_surf)
+{
+	if (s == NULL || s->owner == NULL || s->owner->va_dpy == NULL ||
+	    in_buf == NULL || out_surf == NULL)
+		return false;
+
+	bool want_bgra = (in_pixfmt == VENUS_VIDEO_PIXFMT_BGRA32);
+	bool want_nv12 = (in_pixfmt == VENUS_VIDEO_PIXFMT_NV12);
+	if ((want_bgra && !s->owner->has_bgra_img_fmt) ||
+	    (want_nv12 && !s->owner->has_nv12_img_fmt) ||
+	    (!want_bgra && !want_nv12))
+		return false;
+
+	VADisplay dpy = s->owner->va_dpy;
+	if (s->shm_surf == VA_INVALID_SURFACE || !s->shm_img_valid ||
+	    s->shm_surf_w != in_w || s->shm_surf_h != in_h ||
+	    s->shm_surf_pixfmt != in_pixfmt) {
+		enc_shm_staging_destroy(s);
+
+		VASurfaceAttrib attr;
+		memset(&attr, 0, sizeof(attr));
+		attr.type = VASurfaceAttribPixelFormat;
+		attr.flags = VA_SURFACE_ATTRIB_SETTABLE;
+		attr.value.type = VAGenericValueTypeInteger;
+		attr.value.value.i = want_bgra ? VA_FOURCC_BGRA : VA_FOURCC_NV12;
+		uint32_t rt_fmt = want_bgra ? VA_RT_FORMAT_RGB32 : VA_RT_FORMAT_YUV420;
+
+		if (vaCreateSurfaces(dpy, rt_fmt, in_w, in_h,
+		    &s->shm_surf, 1, &attr, 1) != VA_STATUS_SUCCESS) {
+			s->shm_surf = VA_INVALID_SURFACE;
+			return false;
+		}
+		VAImageFormat fmt = want_bgra ? s->owner->bgra_img_fmt
+			: s->owner->nv12_img_fmt;
+		if (vaCreateImage(dpy, &fmt, (int)in_w, (int)in_h,
+		    &s->shm_img) != VA_STATUS_SUCCESS) {
+			enc_shm_staging_destroy(s);
+			return false;
+		}
+		s->shm_img_valid = true;
+		s->shm_surf_w = in_w;
+		s->shm_surf_h = in_h;
+		s->shm_surf_pixfmt = in_pixfmt;
+	}
+
+	void *mapped = NULL;
+	if (vaMapBuffer(dpy, s->shm_img.buf, &mapped) != VA_STATUS_SUCCESS ||
+	    mapped == NULL)
+		return false;
+
+	if (want_bgra) {
+		uint32_t row_bytes = in_w * 4U;
+		if (in_stride < row_bytes ||
+		    (uint64_t)in_stride * (uint64_t)in_h > in_buf_size ||
+		    s->shm_img.pitches[0] < row_bytes) {
+			vaUnmapBuffer(dpy, s->shm_img.buf);
+			return false;
+		}
+		uint8_t *dst = (uint8_t *)mapped + s->shm_img.offsets[0];
+		for (uint32_t y = 0; y < in_h; y++) {
+			memcpy(dst + (size_t)y * s->shm_img.pitches[0],
+				in_buf + (size_t)y * in_stride, row_bytes);
+		}
+	} else {
+		uint32_t uv_h = (in_h + 1U) / 2U;
+		uint32_t uv_w = (in_w + 1U) & ~1U;
+		uint64_t y_bytes = (uint64_t)in_stride * (uint64_t)in_h;
+		uint64_t uv_bytes = (uint64_t)in_stride * (uint64_t)uv_h;
+		if (in_stride < uv_w || (in_stride & 1U) != 0 ||
+		    y_bytes + uv_bytes > in_buf_size ||
+		    s->shm_img.num_planes < 2 ||
+		    s->shm_img.pitches[0] < in_w || s->shm_img.pitches[1] < uv_w) {
+			vaUnmapBuffer(dpy, s->shm_img.buf);
+			return false;
+		}
+		uint8_t *dst_y = (uint8_t *)mapped + s->shm_img.offsets[0];
+		uint8_t *dst_uv = (uint8_t *)mapped + s->shm_img.offsets[1];
+		const uint8_t *src_uv = in_buf + y_bytes;
+		for (uint32_t y = 0; y < in_h; y++) {
+			memcpy(dst_y + (size_t)y * s->shm_img.pitches[0],
+				in_buf + (size_t)y * in_stride, in_w);
+		}
+		for (uint32_t y = 0; y < uv_h; y++) {
+			memcpy(dst_uv + (size_t)y * s->shm_img.pitches[1],
+				src_uv + (size_t)y * in_stride, uv_w);
+		}
+	}
+	vaUnmapBuffer(dpy, s->shm_img.buf);
+
+	if (vaPutImage(dpy, s->shm_surf, s->shm_img.image_id,
+	    0, 0, in_w, in_h, 0, 0, in_w, in_h) != VA_STATUS_SUCCESS)
+		return false;
+
+	*out_surf = s->shm_surf;
+	return true;
+}
+
+static bool
+enc_import_dmabuf(struct vaapi_enc_session *s,
+	const struct venus_vaapi_enc_dmabuf_desc *dmabuf,
+	VASurfaceID *out_surf)
+{
+	if (s == NULL || s->owner == NULL || s->owner->va_dpy == NULL ||
+	    dmabuf == NULL || out_surf == NULL ||
+	    dmabuf->slot >= VAAPI_ENC_IMPORT_SLOTS)
+		return false;
+
+	uint32_t max_w = s->owner->enc_caps.max_width ? s->owner->enc_caps.max_width : 4096U;
+	uint32_t max_h = s->owner->enc_caps.max_height ? s->owner->enc_caps.max_height : 4096U;
+	if (dmabuf->width < 16U || dmabuf->height < 16U ||
+	    dmabuf->width > max_w || dmabuf->height > max_h ||
+	    dmabuf->pitch < dmabuf->width * 4U)
+		return false;
+
+	uint64_t plane_bytes = (uint64_t)dmabuf->pitch * (uint64_t)dmabuf->height;
+	if (plane_bytes > 256ULL * 1024ULL * 1024ULL ||
+	    (uint64_t)dmabuf->offset > UINT32_MAX - plane_bytes)
+		return false;
+	if (dmabuf->size != 0 &&
+	    (dmabuf->offset > dmabuf->size ||
+	     plane_bytes > (uint64_t)(dmabuf->size - dmabuf->offset)))
+		return false;
+
+	/* Invalidate all stale import slots if scanout dimensions changed (e.g. modeset) */
+	for (uint32_t i = 0; i < VAAPI_ENC_IMPORT_SLOTS; i++) {
+		if (s->imports[i].valid &&
+		    (s->imports[i].width != dmabuf->width ||
+		     s->imports[i].height != dmabuf->height)) {
+			enc_imports_destroy_all(s);
+			break;
+		}
+	}
+
+	struct vaapi_enc_import_slot *imp = &s->imports[dmabuf->slot];
+	if (dmabuf->dmabuf_fd < 0) {
+		if (imp->valid && imp->surf != VA_INVALID_SURFACE &&
+		    imp->generation == dmabuf->generation &&
+		    imp->width == dmabuf->width &&
+		    imp->height == dmabuf->height) {
+			*out_surf = imp->surf;
+			return true;
+		}
+		return false;
+	}
+
+	VADisplay dpy = s->owner->va_dpy;
+	if (imp->valid && imp->surf != VA_INVALID_SURFACE) {
+		vaDestroySurfaces(dpy, &imp->surf, 1);
+		imp->surf = VA_INVALID_SURFACE;
+		imp->valid = false;
+	}
+
+	uint32_t va_fourcc = VA_FOURCC_BGRX;
+	uint32_t rt_format = VA_RT_FORMAT_RGB32;
+	if (dmabuf->drm_fourcc == 0x34325241U /* DRM_FORMAT_ARGB8888 */) {
+		va_fourcc = VA_FOURCC_BGRA;
+	} else if (dmabuf->drm_fourcc == 0x34325258U /* DRM_FORMAT_XRGB8888 */) {
+		va_fourcc = VA_FOURCC_BGRX;
+#ifdef VA_FOURCC_X2R10G10B10
+	} else if (dmabuf->drm_fourcc == 0x30335258U /* DRM_FORMAT_XRGB2101010 */) {
+		va_fourcc = VA_FOURCC_X2R10G10B10;
+#ifdef VA_RT_FORMAT_RGB32_10
+		rt_format = VA_RT_FORMAT_RGB32_10;
+#endif
+#endif
+	} else {
+		return false;
+	}
+
+	VADRMPRIMESurfaceDescriptor prime;
+	memset(&prime, 0, sizeof(prime));
+	prime.fourcc = va_fourcc;
+	prime.width = dmabuf->width;
+	prime.height = dmabuf->height;
+	prime.num_objects = 1U;
+	prime.objects[0].fd = dmabuf->dmabuf_fd;
+	prime.objects[0].size = (dmabuf->size != 0)
+		? dmabuf->size
+		: (uint32_t)((uint64_t)dmabuf->offset + plane_bytes);
+	prime.objects[0].drm_format_modifier = dmabuf->drm_modifier;
+	prime.num_layers = 1U;
+	prime.layers[0].drm_format = dmabuf->drm_fourcc;
+	prime.layers[0].num_planes = 1U;
+	prime.layers[0].object_index[0] = 0U;
+	prime.layers[0].offset[0] = dmabuf->offset;
+	prime.layers[0].pitch[0] = dmabuf->pitch;
+
+	VASurfaceAttrib attribs[2];
+	memset(attribs, 0, sizeof(attribs));
+	attribs[0].type = VASurfaceAttribMemoryType;
+	attribs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
+	attribs[0].value.type = VAGenericValueTypeInteger;
+	attribs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
+
+	attribs[1].type = VASurfaceAttribExternalBufferDescriptor;
+	attribs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
+	attribs[1].value.type = VAGenericValueTypePointer;
+	attribs[1].value.value.p = &prime;
+
+	VASurfaceID surf = VA_INVALID_SURFACE;
+	if (vaCreateSurfaces(dpy, rt_format, dmabuf->width, dmabuf->height,
+	    &surf, 1, attribs, 2) != VA_STATUS_SUCCESS || surf == VA_INVALID_SURFACE)
+		return false;
+
+	imp->surf = surf;
+	imp->generation = dmabuf->generation;
+	imp->width = dmabuf->width;
+	imp->height = dmabuf->height;
+	imp->drm_fourcc = dmabuf->drm_fourcc;
+	imp->drm_modifier = dmabuf->drm_modifier;
+	imp->valid = true;
+	*out_surf = surf;
+	return true;
+}
+
+static bool
+enc_open_avctx_params(struct vaapi_enc_session *s, uint32_t bitrate_kbps,
+	uint32_t fps_num, uint32_t fps_den, uint32_t gop_size, uint32_t flags,
+	AVCodecContext **out_avctx, bool *out_use_vaapi)
+{
+	struct vaapi_ctx *c = s->owner;
+	if (bitrate_kbps == 0)
+		bitrate_kbps = 4000U;
+	if (bitrate_kbps > 500000U)
+		return false;
+	if (fps_num == 0 && fps_den == 0) {
+		fps_num = 60U;
+		fps_den = 1U;
+	} else if (fps_num == 0 || fps_den == 0 ||
+	    fps_num > 240000U || fps_den > 10000U) {
+		return false;
+	}
+	if (gop_size > 10000U)
+		return false;
+	uint64_t default_gop = ((uint64_t)fps_num * 2ULL) / (uint64_t)fps_den;
+	if (default_gop == 0)
+		default_gop = 60ULL;
+	if (default_gop > 10000ULL)
+		default_gop = 10000ULL;
+	uint32_t gop = (gop_size > 0) ? gop_size : (uint32_t)default_gop;
+
+	int64_t bit_rate = (int64_t)bitrate_kbps * 1000LL;
+	int64_t vbv_buf = bit_rate / 2LL;
+	if (vbv_buf < 16384LL)
+		vbv_buf = 16384LL;
+	if (vbv_buf > INT32_MAX)
+		vbv_buf = INT32_MAX;
+
+	if (c->hw_device_ctx != NULL &&
+	    (c->enc_caps.codec_mask & VENUS_VIDEO_CODEC_BIT(s->codec)) != 0) {
+		const char *enc_name = venus_codec_to_vaapi_enc_name(s->codec);
+		const AVCodec *enc = (enc_name != NULL)
+			? avcodec_find_encoder_by_name(enc_name) : NULL;
+		if (enc == NULL)
+			return false;
+
+		if (s->hw_frames_ctx == NULL) {
+			s->hw_frames_ctx = av_hwframe_ctx_alloc(c->hw_device_ctx);
+			if (s->hw_frames_ctx == NULL)
+				return false;
+			AVHWFramesContext *fctx = (AVHWFramesContext *)s->hw_frames_ctx->data;
+			fctx->format = AV_PIX_FMT_VAAPI;
+			fctx->sw_format = AV_PIX_FMT_NV12;
+			fctx->width = (int)s->enc_w;
+			fctx->height = (int)s->enc_h;
+			fctx->initial_pool_size = 8;
+			if (av_hwframe_ctx_init(s->hw_frames_ctx) < 0) {
+				av_buffer_unref(&s->hw_frames_ctx);
+				return false;
+			}
+		}
+
+		bool prefer_lp = (c->enc_lp_mask & VENUS_VIDEO_CODEC_BIT(s->codec)) != 0;
+		for (int attempt = 0; attempt < (prefer_lp ? 2 : 1); attempt++) {
+			bool try_lp = (prefer_lp && attempt == 0);
+			AVCodecContext *avctx = avcodec_alloc_context3(enc);
+			if (avctx == NULL)
+				return false;
+
+			avctx->width = (int)s->enc_w;
+			avctx->height = (int)s->enc_h;
+			avctx->time_base = (AVRational){ 1, 1000000 };
+			avctx->framerate = (AVRational){ (int)fps_num, (int)fps_den };
+			avctx->sample_aspect_ratio = (AVRational){ 1, 1 };
+			avctx->pix_fmt = AV_PIX_FMT_VAAPI;
+			avctx->max_b_frames = 0;
+			avctx->gop_size = (int)gop;
+			avctx->bit_rate = bit_rate;
+			avctx->rc_max_rate = bit_rate;
+			avctx->rc_buffer_size = (int)vbv_buf;
+			/* Keep AV_CODEC_FLAG_GLOBAL_HEADER unset so SPS/PPS emit in-band on every IDR */
+			avctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
+			avctx->hw_frames_ctx = av_buffer_ref(s->hw_frames_ctx);
+			if (avctx->hw_frames_ctx == NULL) {
+				avcodec_free_context(&avctx);
+				return false;
+			}
+
+			(void)av_opt_set(avctx->priv_data, "async_depth", "1", 0);
+			(void)av_opt_set(avctx->priv_data, "rc_mode",
+				(flags & VENUS_VIDEO_ENC_FLAG_LOW_LATENCY) ? "CBR" : "VBR", 0);
+			(void)av_opt_set(avctx->priv_data, "aud", "0", 0);
+			if (try_lp)
+				(void)av_opt_set(avctx->priv_data, "low_power", "1", 0);
+
+			if (avcodec_open2(avctx, enc, NULL) == 0) {
+				*out_avctx = avctx;
+				*out_use_vaapi = true;
+				return true;
+			}
+			avcodec_free_context(&avctx);
+		}
+		return false;
+	}
+
+	/* Software encoder fallback: strictly gated to --loopback test mode */
+	if (!c->allow_sw_fallback)
+		return false;
+
+	const AVCodec *sw_enc = avcodec_find_encoder(venus_codec_to_av(s->codec));
+	if (sw_enc == NULL)
+		return false;
+
+	AVCodecContext *avctx = avcodec_alloc_context3(sw_enc);
+	if (avctx == NULL)
+		return false;
+	avctx->width = (int)s->enc_w;
+	avctx->height = (int)s->enc_h;
+	avctx->time_base = (AVRational){ 1, 1000000 };
+	avctx->framerate = (AVRational){ (int)fps_num, (int)fps_den };
+	avctx->pix_fmt = AV_PIX_FMT_YUV420P;
+	avctx->max_b_frames = 0;
+	avctx->gop_size = (int)gop;
+	avctx->bit_rate = bit_rate;
+	avctx->rc_max_rate = bit_rate;
+	avctx->rc_buffer_size = (int)vbv_buf;
+	avctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
+	(void)av_opt_set(avctx->priv_data, "preset", "ultrafast", 0);
+	(void)av_opt_set(avctx->priv_data, "tune", "zerolatency", 0);
+
+	if (avcodec_open2(avctx, sw_enc, NULL) < 0) {
+		avcodec_free_context(&avctx);
+		return false;
+	}
+	*out_avctx = avctx;
+	*out_use_vaapi = false;
+	return true;
+}
+
+static bool
+enc_open_avctx(struct vaapi_enc_session *s)
+{
+	AVCodecContext *new_avctx = NULL;
+	bool new_use_vaapi = false;
+	if (!enc_open_avctx_params(s, s->bitrate_kbps, s->fps_num, s->fps_den,
+	    s->gop_size, s->flags, &new_avctx, &new_use_vaapi))
+		return false;
+	if (s->avctx != NULL)
+		avcodec_free_context(&s->avctx);
+	s->avctx = new_avctx;
+	s->use_vaapi = new_use_vaapi;
+	return true;
+}
+
+static int
+enc_submit_and_receive(struct vaapi_enc_session *s, AVFrame *frame,
+	int64_t pts, uint32_t flags, uint32_t src_w, uint32_t src_h,
+	uint64_t t0_ns, uint8_t *out_buf, size_t out_buf_size,
+	struct venus_vaapi_enc_result *out_res)
+{
+	frame->pts = pts;
+	if ((flags & VENUS_VIDEO_ENC_FLAG_FORCE_IDR) != 0 || s->force_next_idr) {
+		frame->pict_type = AV_PICTURE_TYPE_I;
+		s->force_next_idr = false;
+	} else {
+		frame->pict_type = AV_PICTURE_TYPE_NONE;
+	}
+
+	av_packet_unref(s->pkt);
+	int send_rc = avcodec_send_frame(s->avctx, frame);
+	int rcv_rc;
+	if (send_rc == AVERROR(EAGAIN)) {
+		rcv_rc = avcodec_receive_packet(s->avctx, s->pkt);
+		if (rcv_rc == 0)
+			(void)avcodec_send_frame(s->avctx, frame);
+	} else if (send_rc < 0) {
+		return VENUS_ERR_IO;
+	} else {
+		rcv_rc = avcodec_receive_packet(s->avctx, s->pkt);
+	}
+	uint64_t t1_ns = vaapi_monotonic_ns();
+	out_res->encode_time_ns = (t1_ns >= t0_ns) ? (t1_ns - t0_ns) : 0ULL;
+	out_res->src_width = src_w;
+	out_res->src_height = src_h;
+
+	if (rcv_rc == AVERROR(EAGAIN)) {
+		out_res->encode_status = VENUS_VIDEO_ENC_STATUS_NEED_MORE_DATA;
+		out_res->packet_bytes = 0;
+		out_res->pts = pts;
+		return VENUS_OK;
+	}
+	if (rcv_rc < 0)
+		return VENUS_ERR_IO;
+
+	if (s->pkt->size < 0 || (uint32_t)s->pkt->size > VENUS_VIDEO_MAX_PACKET_SIZE ||
+	    (size_t)s->pkt->size > out_buf_size) {
+		av_packet_unref(s->pkt);
+		return VENUS_ERR_NOBUFS;
+	}
+	if (s->pkt->size > 0)
+		memcpy(out_buf, s->pkt->data, (size_t)s->pkt->size);
+
+	out_res->encode_status = VENUS_VIDEO_ENC_STATUS_PACKET_READY;
+	out_res->packet_bytes = (uint32_t)s->pkt->size;
+	out_res->pkt_flags = ((s->pkt->flags & AV_PKT_FLAG_KEY) != 0)
+		? VENUS_VIDEO_ENC_PKT_FLAG_KEYFRAME : 0U;
+	out_res->pts = (s->pkt->pts != AV_NOPTS_VALUE) ? s->pkt->pts : pts;
+	av_packet_unref(s->pkt);
+	return VENUS_OK;
+}
+
+__attribute__((visibility("default")))
+int
+venus_vaapi_enc_query_caps(void *ctx, struct venus_vaapi_enc_caps *out_caps)
+{
+	struct vaapi_ctx *c = (struct vaapi_ctx *)ctx;
+	if (c == NULL || out_caps == NULL)
+		return VENUS_ERR_INVALID;
+	*out_caps = c->enc_caps;
+	return VENUS_OK;
+}
+
+__attribute__((visibility("default")))
+void *
+venus_vaapi_enc_session_create(void *ctx,
+	const struct venus_vaapi_enc_config *cfg, uint32_t *out_hw_active)
+{
+	struct vaapi_ctx *c = (struct vaapi_ctx *)ctx;
+	if (c == NULL || cfg == NULL || cfg->codec >= 32U)
+		return NULL;
+	if ((c->enc_caps.codec_mask & VENUS_VIDEO_CODEC_BIT(cfg->codec)) == 0)
+		return NULL;
+
+	uint32_t max_w = c->enc_caps.max_width ? c->enc_caps.max_width : 4096U;
+	uint32_t max_h = c->enc_caps.max_height ? c->enc_caps.max_height : 4096U;
+	uint32_t src_w = cfg->src_width;
+	uint32_t src_h = cfg->src_height;
+	uint32_t enc_w = cfg->enc_width ? cfg->enc_width : src_w;
+	uint32_t enc_h = cfg->enc_height ? cfg->enc_height : src_h;
+
+	if (src_w < 16U || src_h < 16U || src_w > max_w || src_h > max_h ||
+	    enc_w < 16U || enc_h < 16U || enc_w > max_w || enc_h > max_h ||
+	    (enc_w & 1U) != 0 || (enc_h & 1U) != 0 ||
+	    cfg->bitrate_kbps > 500000U ||
+	    ((cfg->fps_num == 0) != (cfg->fps_den == 0)) ||
+	    cfg->fps_num > 240000U || cfg->fps_den > 10000U ||
+	    cfg->gop_size > 10000U)
+		return NULL;
+
+	struct vaapi_enc_session *s = calloc(1, sizeof(*s));
+	if (s == NULL)
+		return NULL;
+	s->owner = c;
+	s->codec = cfg->codec;
+	s->src_w = src_w;
+	s->src_h = src_h;
+	s->enc_w = enc_w;
+	s->enc_h = enc_h;
+	s->in_pixfmt = cfg->in_pixfmt ? cfg->in_pixfmt : VENUS_VIDEO_PIXFMT_BGRA32;
+	s->bitrate_kbps = cfg->bitrate_kbps ? cfg->bitrate_kbps : 4000U;
+	s->fps_num = cfg->fps_num ? cfg->fps_num : 60U;
+	s->fps_den = cfg->fps_den ? cfg->fps_den : 1U;
+	s->gop_size = cfg->gop_size ? cfg->gop_size : 60U;
+	s->flags = cfg->flags;
+	s->vpp_cfg = VA_INVALID_ID;
+	s->vpp_ctx = VA_INVALID_ID;
+	s->shm_surf = VA_INVALID_SURFACE;
+	for (uint32_t i = 0; i < VAAPI_ENC_IMPORT_SLOTS; i++)
+		s->imports[i].surf = VA_INVALID_SURFACE;
+
+	s->pkt = av_packet_alloc();
+	s->hw_frame = av_frame_alloc();
+	s->sw_frame = av_frame_alloc();
+	if (s->pkt == NULL || s->hw_frame == NULL || s->sw_frame == NULL)
+		goto fail;
+
+	if (!enc_open_avctx(s))
+		goto fail;
+
+	if (out_hw_active != NULL)
+		*out_hw_active = s->use_vaapi ? 1U : 0U;
+	return s;
+
+fail:
+	enc_imports_destroy_all(s);
+	enc_shm_staging_destroy(s);
+	enc_vpp_destroy(s);
+	if (s->avctx != NULL)
+		avcodec_free_context(&s->avctx);
+	if (s->hw_frames_ctx != NULL)
+		av_buffer_unref(&s->hw_frames_ctx);
+	if (s->pkt != NULL)
+		av_packet_free(&s->pkt);
+	if (s->hw_frame != NULL)
+		av_frame_free(&s->hw_frame);
+	if (s->sw_frame != NULL)
+		av_frame_free(&s->sw_frame);
+	free(s);
+	return NULL;
+}
+
+__attribute__((visibility("default")))
+int
+venus_vaapi_enc_session_reconfig(void *ctx, void *sess,
+	const struct venus_vaapi_enc_config *cfg)
+{
+	(void)ctx;
+	struct vaapi_enc_session *s = (struct vaapi_enc_session *)sess;
+	if (s == NULL || cfg == NULL)
+		return VENUS_ERR_INVALID;
+
+	uint32_t new_bitrate = (cfg->bitrate_kbps != 0) ? cfg->bitrate_kbps : s->bitrate_kbps;
+	uint32_t new_fps_num = s->fps_num;
+	uint32_t new_fps_den = s->fps_den;
+	if ((cfg->fps_num == 0) != (cfg->fps_den == 0))
+		return VENUS_ERR_INVALID;
+	if (cfg->fps_num != 0 && cfg->fps_den != 0) {
+		new_fps_num = cfg->fps_num;
+		new_fps_den = cfg->fps_den;
+	}
+	uint32_t new_gop = (cfg->gop_size != 0) ? cfg->gop_size : s->gop_size;
+	uint32_t new_flags = (s->flags & VENUS_VIDEO_ENC_FLAG_SOURCE_KMS) |
+		(cfg->flags & ~VENUS_VIDEO_ENC_FLAG_SOURCE_KMS);
+	if (new_bitrate > 500000U || new_fps_num > 240000U ||
+	    new_fps_den > 10000U || new_gop > 10000U)
+		return VENUS_ERR_INVALID;
+
+	AVCodecContext *new_avctx = NULL;
+	bool new_use_vaapi = false;
+	if (!enc_open_avctx_params(s, new_bitrate, new_fps_num, new_fps_den,
+	    new_gop, new_flags, &new_avctx, &new_use_vaapi))
+		return VENUS_ERR_IO;
+
+	if (s->avctx != NULL)
+		avcodec_free_context(&s->avctx);
+	s->avctx = new_avctx;
+	s->use_vaapi = new_use_vaapi;
+	s->bitrate_kbps = new_bitrate;
+	s->fps_num = new_fps_num;
+	s->fps_den = new_fps_den;
+	s->gop_size = new_gop;
+	s->flags = new_flags;
+	s->force_next_idr = true;
+	return VENUS_OK;
+}
+
+__attribute__((visibility("default")))
+int
+venus_vaapi_enc_session_encode_dmabuf(void *ctx, void *sess,
+	const struct venus_vaapi_enc_dmabuf_desc *dmabuf,
+	int64_t pts, uint32_t flags, uint8_t *out_buf, size_t out_buf_size,
+	struct venus_vaapi_enc_result *out_res)
+{
+	(void)ctx;
+	struct vaapi_enc_session *s = (struct vaapi_enc_session *)sess;
+	if (s == NULL || dmabuf == NULL || out_buf == NULL || out_buf_size == 0 ||
+	    out_res == NULL)
+		return VENUS_ERR_INVALID;
+	if (!s->use_vaapi || s->hw_frames_ctx == NULL || s->avctx == NULL)
+		return VENUS_ERR_NOTSUP;
+
+	memset(out_res, 0, sizeof(*out_res));
+	uint64_t t0 = vaapi_monotonic_ns();
+
+	VASurfaceID src_surf = VA_INVALID_SURFACE;
+	if (!enc_import_dmabuf(s, dmabuf, &src_surf))
+		return VENUS_ERR_IO;
+
+	av_frame_unref(s->hw_frame);
+	if (av_hwframe_get_buffer(s->hw_frames_ctx, s->hw_frame, 0) < 0)
+		return VENUS_ERR_NOMEM;
+
+	VASurfaceID dst_surf = (VASurfaceID)(uintptr_t)s->hw_frame->data[3];
+	if (!enc_vpp_convert(s, src_surf, dmabuf->width, dmabuf->height,
+	    false, dst_surf)) {
+		av_frame_unref(s->hw_frame);
+		return VENUS_ERR_IO;
+	}
+
+	s->src_w = dmabuf->width;
+	s->src_h = dmabuf->height;
+	int rc = enc_submit_and_receive(s, s->hw_frame, pts, flags,
+		dmabuf->width, dmabuf->height, t0, out_buf, out_buf_size, out_res);
+	av_frame_unref(s->hw_frame);
+	return rc;
+}
+
+__attribute__((visibility("default")))
+int
+venus_vaapi_enc_session_encode_shm(void *ctx, void *sess,
+	const uint8_t *in_buf, size_t in_buf_size, uint32_t in_width,
+	uint32_t in_height, uint32_t in_stride, uint32_t in_pixfmt,
+	int64_t pts, uint32_t flags, uint8_t *out_buf, size_t out_buf_size,
+	struct venus_vaapi_enc_result *out_res)
+{
+	(void)ctx;
+	struct vaapi_enc_session *s = (struct vaapi_enc_session *)sess;
+	if (s == NULL || s->avctx == NULL || in_buf == NULL || in_buf_size == 0 ||
+	    out_buf == NULL || out_buf_size == 0 || out_res == NULL)
+		return VENUS_ERR_INVALID;
+
+	uint32_t w = in_width ? in_width : s->src_w;
+	uint32_t h = in_height ? in_height : s->src_h;
+	uint32_t pf = in_pixfmt ? in_pixfmt : s->in_pixfmt;
+	uint32_t max_w = s->owner->enc_caps.max_width ? s->owner->enc_caps.max_width : 4096U;
+	uint32_t max_h = s->owner->enc_caps.max_height ? s->owner->enc_caps.max_height : 4096U;
+	if (w < 16U || h < 16U || w > max_w || h > max_h)
+		return VENUS_ERR_INVALID;
+
+	if (pf == VENUS_VIDEO_PIXFMT_BGRA32) {
+		if (in_stride < w * 4U || (uint64_t)in_stride * (uint64_t)h > in_buf_size)
+			return VENUS_ERR_INVALID;
+	} else if (pf == VENUS_VIDEO_PIXFMT_NV12) {
+		uint32_t uv_w = (w + 1U) & ~1U;
+		uint32_t uv_h = (h + 1U) / 2U;
+		if (in_stride < uv_w || (in_stride & 1U) != 0 ||
+		    (uint64_t)in_stride * (uint64_t)(h + uv_h) > in_buf_size)
+			return VENUS_ERR_INVALID;
+	} else {
+		return VENUS_ERR_INVALID;
+	}
+
+	memset(out_res, 0, sizeof(*out_res));
+	uint64_t t0 = vaapi_monotonic_ns();
+
+	/* Hardware VA-API path */
+	if (s->use_vaapi && s->hw_frames_ctx != NULL) {
+		av_frame_unref(s->hw_frame);
+		if (av_hwframe_get_buffer(s->hw_frames_ctx, s->hw_frame, 0) < 0)
+			return VENUS_ERR_NOMEM;
+
+		/* Fast path: upload SHM into cached staging VA surface + GPU VPP */
+		bool vpp_done = false;
+		if (s->owner->has_vpp && !s->vpp_failed &&
+		    (pf == VENUS_VIDEO_PIXFMT_BGRA32 || w != s->enc_w || h != s->enc_h)) {
+			VASurfaceID src_surf = VA_INVALID_SURFACE;
+			if (enc_shm_upload_to_surface(s, in_buf, in_buf_size,
+			    w, h, in_stride, pf, &src_surf)) {
+				VASurfaceID dst_surf = (VASurfaceID)(uintptr_t)s->hw_frame->data[3];
+				if (enc_vpp_convert(s, src_surf, w, h,
+				    (pf == VENUS_VIDEO_PIXFMT_NV12), dst_surf))
+					vpp_done = true;
+			}
+		}
+
+		if (!vpp_done) {
+			/* Fallback: CPU libswscale (or direct NV12) -> sw_frame -> hwframe upload */
+			av_frame_unref(s->sw_frame);
+			s->sw_frame->format = AV_PIX_FMT_NV12;
+			s->sw_frame->width = (int)s->enc_w;
+			s->sw_frame->height = (int)s->enc_h;
+			if (av_frame_get_buffer(s->sw_frame, 32) < 0) {
+				av_frame_unref(s->hw_frame);
+				return VENUS_ERR_NOMEM;
+			}
+			if (pf == VENUS_VIDEO_PIXFMT_NV12 && w == s->enc_w && h == s->enc_h) {
+				uint32_t uv_h = (h + 1U) / 2U;
+				uint32_t uv_w = (w + 1U) & ~1U;
+				const uint8_t *src_uv = in_buf + (size_t)in_stride * (size_t)h;
+				for (uint32_t y = 0; y < h; y++) {
+					memcpy(s->sw_frame->data[0] + (size_t)y * (size_t)s->sw_frame->linesize[0],
+						in_buf + (size_t)y * in_stride, w);
+				}
+				for (uint32_t y = 0; y < uv_h; y++) {
+					memcpy(s->sw_frame->data[1] + (size_t)y * (size_t)s->sw_frame->linesize[1],
+						src_uv + (size_t)y * in_stride, uv_w);
+				}
+			} else {
+				enum AVPixelFormat src_fmt = (pf == VENUS_VIDEO_PIXFMT_BGRA32)
+					? AV_PIX_FMT_BGRA : AV_PIX_FMT_NV12;
+				if (s->sws == NULL || s->sws_src_w != (int)w ||
+				    s->sws_src_h != (int)h || s->sws_src_fmt != src_fmt ||
+				    s->sws_dst_fmt != AV_PIX_FMT_NV12) {
+					if (s->sws != NULL)
+						sws_freeContext(s->sws);
+					s->sws = sws_getContext((int)w, (int)h, src_fmt,
+						(int)s->enc_w, (int)s->enc_h, AV_PIX_FMT_NV12,
+						SWS_BILINEAR, NULL, NULL, NULL);
+					s->sws_src_w = (int)w;
+					s->sws_src_h = (int)h;
+					s->sws_src_fmt = src_fmt;
+					s->sws_dst_fmt = AV_PIX_FMT_NV12;
+				}
+				if (s->sws == NULL) {
+					av_frame_unref(s->sw_frame);
+					av_frame_unref(s->hw_frame);
+					return VENUS_ERR_NOMEM;
+				}
+				const uint8_t *src_planes[4] = {
+					in_buf,
+					(pf == VENUS_VIDEO_PIXFMT_NV12)
+						? (in_buf + (size_t)in_stride * (size_t)h) : NULL,
+					NULL, NULL
+				};
+				int src_lines[4] = {
+					(int)in_stride,
+					(pf == VENUS_VIDEO_PIXFMT_NV12) ? (int)in_stride : 0,
+					0, 0
+				};
+				sws_scale(s->sws, src_planes, src_lines, 0, (int)h,
+					s->sw_frame->data, s->sw_frame->linesize);
+			}
+			if (av_hwframe_transfer_data(s->hw_frame, s->sw_frame, 0) < 0) {
+				av_frame_unref(s->sw_frame);
+				av_frame_unref(s->hw_frame);
+				return VENUS_ERR_IO;
+			}
+			av_frame_unref(s->sw_frame);
+		}
+
+		int rc = enc_submit_and_receive(s, s->hw_frame, pts, flags,
+			w, h, t0, out_buf, out_buf_size, out_res);
+		av_frame_unref(s->hw_frame);
+		return rc;
+	}
+
+	/* Software test fallback (--loopback only) */
+	av_frame_unref(s->sw_frame);
+	s->sw_frame->format = s->avctx->pix_fmt;
+	s->sw_frame->width = (int)s->enc_w;
+	s->sw_frame->height = (int)s->enc_h;
+	if (av_frame_get_buffer(s->sw_frame, 32) < 0)
+		return VENUS_ERR_NOMEM;
+
+	enum AVPixelFormat src_fmt = (pf == VENUS_VIDEO_PIXFMT_BGRA32)
+		? AV_PIX_FMT_BGRA : AV_PIX_FMT_NV12;
+	if (s->sws == NULL || s->sws_src_w != (int)w || s->sws_src_h != (int)h ||
+	    s->sws_src_fmt != src_fmt || s->sws_dst_fmt != s->avctx->pix_fmt) {
+		if (s->sws != NULL)
+			sws_freeContext(s->sws);
+		s->sws = sws_getContext((int)w, (int)h, src_fmt,
+			(int)s->enc_w, (int)s->enc_h, s->avctx->pix_fmt,
+			SWS_BILINEAR, NULL, NULL, NULL);
+		s->sws_src_w = (int)w;
+		s->sws_src_h = (int)h;
+		s->sws_src_fmt = src_fmt;
+		s->sws_dst_fmt = s->avctx->pix_fmt;
+	}
+	if (s->sws == NULL) {
+		av_frame_unref(s->sw_frame);
+		return VENUS_ERR_NOMEM;
+	}
+	const uint8_t *src_planes[4] = {
+		in_buf,
+		(pf == VENUS_VIDEO_PIXFMT_NV12)
+			? (in_buf + (size_t)in_stride * (size_t)h) : NULL,
+		NULL, NULL
+	};
+	int src_lines[4] = {
+		(int)in_stride,
+		(pf == VENUS_VIDEO_PIXFMT_NV12) ? (int)in_stride : 0,
+		0, 0
+	};
+	sws_scale(s->sws, src_planes, src_lines, 0, (int)h,
+		s->sw_frame->data, s->sw_frame->linesize);
+
+	int rc = enc_submit_and_receive(s, s->sw_frame, pts, flags,
+		w, h, t0, out_buf, out_buf_size, out_res);
+	av_frame_unref(s->sw_frame);
+	return rc;
+}
+
+__attribute__((visibility("default")))
+void
+venus_vaapi_enc_session_destroy(void *ctx, void *sess)
+{
+	(void)ctx;
+	struct vaapi_enc_session *s = (struct vaapi_enc_session *)sess;
+	if (s == NULL)
+		return;
+	enc_imports_destroy_all(s);
+	enc_shm_staging_destroy(s);
+	enc_vpp_destroy(s);
+	if (s->sws != NULL)
+		sws_freeContext(s->sws);
+	if (s->avctx != NULL)
+		avcodec_free_context(&s->avctx);
+	if (s->hw_frames_ctx != NULL)
+		av_buffer_unref(&s->hw_frames_ctx);
 	if (s->pkt != NULL)
 		av_packet_free(&s->pkt);
 	if (s->hw_frame != NULL)

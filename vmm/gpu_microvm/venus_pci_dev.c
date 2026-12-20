@@ -824,10 +824,12 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 	uint32_t peer_uid = c->peer_uid;
 	bool allow_test_kms = dev->allow_test_kms_auth;
 	bool allow_test_audio = dev->allow_test_audio_auth;
+	bool allow_test_capture = dev->allow_test_capture_auth;
 
 	if (req->channel_class != VENUS_CHAN_CLASS_CLIENT_NORMAL &&
 	    req->channel_class != VENUS_CHAN_CLASS_KMS_REALTIME &&
-	    req->channel_class != VENUS_CHAN_CLASS_AUDIO) {
+	    req->channel_class != VENUS_CHAN_CLASS_AUDIO &&
+	    req->channel_class != VENUS_CHAN_CLASS_CAPTURE) {
 		pthread_mutex_unlock(&dev->lock);
 		rsp.status = VENUS_ERR_INVALID;
 		(void)venus_send_attach_rsp(cfd, &rsp, -1);
@@ -870,8 +872,12 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 				venus_peer_matches_image(peer_pid,
 					"/boot/system/servers/app_server");
 			pthread_mutex_lock(&dev->lock);
-			if (!is_app_server || dev->clients[idx].fd != cfd ||
-			    dev->clients[idx].attached || dev->kms_owner_idx >= 0) {
+			if (!dev->ctrl_running || dev->clients[idx].fd != cfd) {
+				pthread_mutex_unlock(&dev->lock);
+				return;
+			}
+			if (!is_app_server || dev->clients[idx].attached ||
+			    dev->kms_owner_idx >= 0) {
 				pthread_mutex_unlock(&dev->lock);
 				rsp.status = VENUS_ERR_PERM;
 				(void)venus_send_attach_rsp(cfd, &rsp, -1);
@@ -888,8 +894,11 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 				venus_peer_matches_image(peer_pid,
 					"/boot/system/servers/media_addon_server")));
 		pthread_mutex_lock(&dev->lock);
-		if (!is_audio_auth || dev->clients[idx].fd != cfd ||
-		    dev->clients[idx].attached) {
+		if (!dev->ctrl_running || dev->clients[idx].fd != cfd) {
+			pthread_mutex_unlock(&dev->lock);
+			return;
+		}
+		if (!is_audio_auth || dev->clients[idx].attached) {
 			pthread_mutex_unlock(&dev->lock);
 			rsp.status = VENUS_ERR_PERM;
 			(void)venus_send_attach_rsp(cfd, &rsp, -1);
@@ -897,6 +906,27 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 			return;
 		}
 		granted_flags = VENUS_CHAN_FLAG_AUDIO;
+	} else if (req->channel_class == VENUS_CHAN_CLASS_CAPTURE) {
+		pthread_mutex_unlock(&dev->lock);
+		bool is_capture_auth = allow_test_capture ||
+			(peer_uid == 0U && (peer_pid == my_pid ||
+				venus_peer_matches_image(peer_pid,
+					"/boot/system/servers/app_server") ||
+				venus_peer_matches_image(peer_pid,
+					"/boot/system/servers/media_addon_server")));
+		pthread_mutex_lock(&dev->lock);
+		if (!dev->ctrl_running || dev->clients[idx].fd != cfd) {
+			pthread_mutex_unlock(&dev->lock);
+			return;
+		}
+		if (!is_capture_auth || dev->clients[idx].attached) {
+			pthread_mutex_unlock(&dev->lock);
+			rsp.status = VENUS_ERR_PERM;
+			(void)venus_send_attach_rsp(cfd, &rsp, -1);
+			venus_disconnect_client_idx(dev, idx);
+			return;
+		}
+		granted_flags = VENUS_CHAN_FLAG_CAPTURE;
 	}
 
 	if (want_ch0) {

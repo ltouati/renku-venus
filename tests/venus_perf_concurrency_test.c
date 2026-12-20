@@ -2699,18 +2699,378 @@ test_phase4b_hybrid_gpu_policy_and_security(const char *guestd_path)
 }
 
 
+/* -------------------------------------------------------------------------- */
+/* Test 21: Hardware Video Encode SHM Lifecycle (Encode, Reconfig, FORCE_IDR) */
+/* -------------------------------------------------------------------------- */
+
+static pid_t
+spawn_guestd_vaapi(const char *guestd_path, const char *socket_path,
+	const char *shm_mb, const char *kms_delay_ms, const char *vaapi_helper)
+{
+	unlink(socket_path);
+	pid_t pid = fork();
+	if (pid == 0) {
+		setenv("VENUS_VIDEO_ALLOW_SW_TEST", "1", 1);
+		if (vaapi_helper != NULL && vaapi_helper[0] != '\0')
+			setenv("VENUS_VAAPI_HELPER", vaapi_helper, 1);
+		if (kms_delay_ms != NULL) {
+			execl(guestd_path, guestd_path,
+				"--loopback", socket_path,
+				"--shm-mb", shm_mb,
+				"--test-kms-delay-ms", kms_delay_ms,
+				(char *)NULL);
+		} else {
+			execl(guestd_path, guestd_path,
+				"--loopback", socket_path,
+				"--shm-mb", shm_mb,
+				(char *)NULL);
+		}
+		perror("execl venus_guestd");
+		_exit(127);
+	}
+	if (pid < 0)
+		return -1;
+	for (int i = 0; i < 250; i++) {
+		struct stat st;
+		if (stat(socket_path, &st) == 0)
+			return pid;
+		usleep(20000);
+	}
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	return -1;
+}
+
+static int
+test_video_encode_shm_lifecycle(const char *guestd_path, const char *vaapi_helper)
+{
+	printf("[TEST] Video Encode SHM lifecycle (encode -> reconfig -> FORCE_IDR -> destroy)...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_venc_shm_%d.sock", (int)getpid());
+
+	pid_t pid = spawn_guestd_vaapi(guestd_path, sock, "16", NULL, vaapi_helper);
+	CHECK(pid > 0, "failed to spawn venus_guestd with vaapi helper");
+
+	struct venus_client *vc = NULL;
+	CHECK(venus_client_connect(sock, "venc-shm", &vc) == 0, "connect failed");
+
+	const struct venus_rsp_hello *hi = venus_client_info(vc);
+	CHECK(hi != NULL, "missing HELLO info");
+	if (vaapi_helper != NULL) {
+		CHECK((hi->server_features & VENUS_FEAT_VIDEO_ENCODE) != 0,
+			"HELLO should advertise VENUS_FEAT_VIDEO_ENCODE");
+		CHECK((hi->server_features & VENUS_FEAT_KMS_CAPTURE) != 0,
+			"HELLO should advertise VENUS_FEAT_KMS_CAPTURE");
+	}
+
+	struct venus_rsp_video_enc_query_caps caps;
+	CHECK(venus_client_video_enc_query_caps(vc, &caps) == 0, "enc query_caps failed");
+	if (caps.codec_mask == 0) {
+		printf("  [SKIP] no VA-API encode helper available in this environment\n");
+		venus_client_disconnect(vc);
+		stop_guestd(pid, sock);
+		return 0;
+	}
+	CHECK((caps.codec_mask & VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_H264)) != 0,
+		"H.264 encode codec bit missing");
+	CHECK((caps.in_pixfmt_mask & (1U << VENUS_VIDEO_PIXFMT_BGRA32)) != 0 &&
+	      (caps.in_pixfmt_mask & (1U << VENUS_VIDEO_PIXFMT_NV12)) != 0,
+		"BGRA32/NV12 input pixel formats missing");
+
+	uint32_t ctx = 0;
+	CHECK(venus_client_ctx_create(vc, VENUS_CAPSET_ID_VENUS, "venc", &ctx) == 0, "ctx create");
+
+	struct venus_blob in_blob, out_blob;
+	memset(&in_blob, 0, sizeof(in_blob));
+	memset(&out_blob, 0, sizeof(out_blob));
+	CHECK(venus_client_blob_create(vc, ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 128U * 128U * 4U, &in_blob) == 0, "in blob");
+	CHECK(venus_client_blob_create(vc, ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 65536U, &out_blob) == 0, "out blob");
+
+	/* BGRA32 SHM encode session */
+	struct venus_cmd_video_enc_session_create sc;
+	struct venus_rsp_video_enc_session_create sr;
+	memset(&sc, 0, sizeof(sc));
+	sc.codec = VENUS_VIDEO_CODEC_H264;
+	sc.src_width = 128;
+	sc.src_height = 128;
+	sc.enc_width = 128;
+	sc.enc_height = 128;
+	sc.in_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+	sc.bitrate_kbps = 3000;
+	sc.fps_num = 60;
+	sc.fps_den = 1;
+	sc.gop_size = 60;
+	sc.flags = VENUS_VIDEO_ENC_FLAG_LOW_LATENCY;
+	CHECK(venus_client_video_enc_session_create(vc, &sc, &sr) == 0 && sr.session_id != 0,
+		"BGRA32 enc session create failed");
+
+	/* Frame 0: initial IDR */
+	memset(in_blob.host_ptr, 0x42, 128U * 128U * 4U);
+	struct venus_cmd_video_enc_encode ec;
+	struct venus_rsp_video_enc_encode er;
+	memset(&ec, 0, sizeof(ec));
+	ec.session_id = sr.session_id;
+	ec.in_shm_offset = in_blob.shm_offset;
+	ec.in_stride = 128U * 4U;
+	ec.in_shm_size = 128U * 128U * 4U;
+	ec.pts = 0;
+	ec.out_shm_offset = out_blob.shm_offset;
+	ec.out_shm_size = out_blob.size;
+	CHECK(venus_client_video_enc_encode(vc, &ec, &er) == 0, "frame 0 encode failed");
+	CHECK(er.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY && er.packet_bytes > 0,
+		"frame 0 packet ready");
+	CHECK((er.flags & VENUS_VIDEO_ENC_PKT_FLAG_KEYFRAME) != 0, "frame 0 should be keyframe");
+	CHECK(er.src_width == 128U && er.src_height == 128U, "frame 0 dimensions");
+
+	/* Frame 1: P-frame */
+	memset(in_blob.host_ptr, 0x43, 128U * 128U * 4U);
+	ec.pts = 16666;
+	ec.flags = 0;
+	CHECK(venus_client_video_enc_encode(vc, &ec, &er) == 0, "frame 1 encode failed");
+	CHECK(er.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY && er.packet_bytes > 0,
+		"frame 1 packet ready");
+	CHECK((er.flags & VENUS_VIDEO_ENC_PKT_FLAG_KEYFRAME) == 0, "frame 1 should be P-frame");
+
+	/* Frame 2: FORCE_IDR */
+	ec.pts = 33333;
+	ec.flags = VENUS_VIDEO_ENC_FLAG_FORCE_IDR;
+	CHECK(venus_client_video_enc_encode(vc, &ec, &er) == 0, "frame 2 FORCE_IDR failed");
+	CHECK(er.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY &&
+	      (er.flags & VENUS_VIDEO_ENC_PKT_FLAG_KEYFRAME) != 0,
+		"frame 2 FORCE_IDR should produce keyframe");
+
+	/* Live reconfig bitrate/fps/gop -> next frame should be keyframe with updated bitrate */
+	struct venus_cmd_video_enc_reconfig rec;
+	memset(&rec, 0, sizeof(rec));
+	rec.session_id = sr.session_id;
+	rec.bitrate_kbps = 8500;
+	rec.fps_num = 30;
+	rec.fps_den = 1;
+	rec.gop_size = 30;
+	rec.flags = VENUS_VIDEO_ENC_FLAG_LOW_LATENCY;
+	CHECK(venus_client_video_enc_reconfig(vc, &rec) == 0, "reconfig failed");
+
+	ec.pts = 50000;
+	ec.flags = 0;
+	CHECK(venus_client_video_enc_encode(vc, &ec, &er) == 0, "post-reconfig encode failed");
+	CHECK(er.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY &&
+	      (er.flags & VENUS_VIDEO_ENC_PKT_FLAG_KEYFRAME) != 0,
+		"post-reconfig frame should be keyframe");
+	if (er.packet_bytes >= 16) {
+		uint32_t encoded_br = 0;
+		memcpy(&encoded_br, (const uint8_t *)out_blob.host_ptr + 12, 4);
+		CHECK(encoded_br == 8500U, "reconfig bitrate reflected in shim bitstream");
+	}
+
+	CHECK(venus_client_video_enc_session_destroy(vc, sr.session_id) == 0,
+		"BGRA32 enc session destroy failed");
+
+	/* NV12 SHM encode session */
+	memset(&sc, 0, sizeof(sc));
+	sc.codec = VENUS_VIDEO_CODEC_H264;
+	sc.src_width = 64;
+	sc.src_height = 64;
+	sc.in_pixfmt = VENUS_VIDEO_PIXFMT_NV12;
+	sc.bitrate_kbps = 1500;
+	sc.fps_num = 30;
+	sc.fps_den = 1;
+	CHECK(venus_client_video_enc_session_create(vc, &sc, &sr) == 0 && sr.session_id != 0,
+		"NV12 enc session create failed");
+	memset(&ec, 0, sizeof(ec));
+	ec.session_id = sr.session_id;
+	ec.in_shm_offset = in_blob.shm_offset;
+	ec.in_stride = 64U;
+	ec.in_shm_size = 64U * (64U + 32U);
+	ec.pts = 1000;
+	ec.out_shm_offset = out_blob.shm_offset;
+	ec.out_shm_size = out_blob.size;
+	CHECK(venus_client_video_enc_encode(vc, &ec, &er) == 0 &&
+	      er.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY &&
+	      er.packet_bytes > 0, "NV12 encode failed");
+	CHECK(venus_client_video_enc_session_destroy(vc, sr.session_id) == 0,
+		"NV12 enc session destroy failed");
+
+	CHECK(venus_client_blob_destroy(vc, ctx, &out_blob) == 0, "out blob destroy");
+	CHECK(venus_client_blob_destroy(vc, ctx, &in_blob) == 0, "in blob destroy");
+	CHECK(venus_client_ctx_destroy(vc, ctx) == 0, "ctx destroy");
+	venus_client_disconnect(vc);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Video Encode SHM lifecycle verified (BGRA32 + NV12 + reconfig + FORCE_IDR)\n");
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Test 22: Mode-B KMS Capture Encode, Unchanged Skip & Modeset Invalidation  */
+/* -------------------------------------------------------------------------- */
+
+static int
+test_kms_capture_encode_unchanged_and_modeset(const char *guestd_path,
+	const char *vaapi_helper)
+{
+	printf("[TEST] Mode-B KMS capture encode -> UNCHANGED skip -> modeset/resize...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_kms_cap_%d.sock", (int)getpid());
+
+	pid_t pid = spawn_guestd_vaapi(guestd_path, sock, "16", NULL, vaapi_helper);
+	CHECK(pid > 0, "failed to spawn venus_guestd for KMS capture test");
+
+	struct venus_client *kms = NULL, *cap = NULL;
+	CHECK(venus_client_connect_ex(sock, "kms-cap-src",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &kms) == 0, "kms attach failed");
+	CHECK(venus_client_connect_ex(sock, "kms-cap-enc",
+		VENUS_CHAN_CLASS_CAPTURE, &cap) == 0, "capture attach failed");
+
+	struct venus_rsp_video_enc_query_caps caps;
+	CHECK(venus_client_video_enc_query_caps(cap, &caps) == 0, "enc caps failed");
+	if (caps.codec_mask == 0) {
+		printf("  [SKIP] no VA-API encode helper available in this environment\n");
+		venus_client_disconnect(cap);
+		venus_client_disconnect(kms);
+		stop_guestd(pid, sock);
+		return 0;
+	}
+
+	uint32_t kms_ctx = 0, cap_ctx = 0;
+	CHECK(venus_client_ctx_create(kms, VENUS_CAPSET_ID_VENUS, "kms", &kms_ctx) == 0, "kms ctx");
+	CHECK(venus_client_ctx_create(cap, VENUS_CAPSET_ID_VENUS, "cap", &cap_ctx) == 0, "cap ctx");
+
+	struct venus_blob kms_fb, cap_out;
+	memset(&kms_fb, 0, sizeof(kms_fb));
+	memset(&cap_out, 0, sizeof(cap_out));
+	CHECK(venus_client_blob_create(kms, kms_ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 256U * 192U * 4U, &kms_fb) == 0, "kms fb");
+	CHECK(venus_client_blob_create(cap, cap_ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 65536U, &cap_out) == 0, "cap out");
+
+	/* Create KMS capture session */
+	struct venus_cmd_video_enc_session_create sc;
+	struct venus_rsp_video_enc_session_create sr;
+	memset(&sc, 0, sizeof(sc));
+	sc.codec = VENUS_VIDEO_CODEC_H264;
+	sc.src_width = 128;
+	sc.src_height = 128;
+	sc.enc_width = 128;
+	sc.enc_height = 128;
+	sc.in_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+	sc.bitrate_kbps = 4000;
+	sc.fps_num = 60;
+	sc.fps_den = 1;
+	sc.gop_size = 60;
+	sc.flags = VENUS_VIDEO_ENC_FLAG_SOURCE_KMS | VENUS_VIDEO_ENC_FLAG_SKIP_UNCHANGED;
+	sc.kms_output_id = 0;
+	CHECK(venus_client_video_enc_session_create(cap, &sc, &sr) == 0 && sr.session_id != 0,
+		"KMS capture session create failed");
+
+	/* Present frame 1 (128x128) */
+	memset(kms_fb.host_ptr, 0x11, 128U * 128U * 4U);
+	struct venus_cmd_kms_present_frame pcmd;
+	struct venus_rsp_kms_present_frame prsp;
+	memset(&pcmd, 0, sizeof(pcmd));
+	pcmd.output_id = 0;
+	pcmd.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pcmd.desktop_shm_offset = kms_fb.shm_offset;
+	pcmd.desktop_width = 128;
+	pcmd.desktop_height = 128;
+	pcmd.desktop_stride = 128U * 4U;
+	pcmd.dirty_w = 128;
+	pcmd.dirty_h = 128;
+	pcmd.frame_seq = 1;
+	CHECK(venus_client_kms_present_frame(kms, &pcmd, &prsp) == 0, "present 1 failed");
+
+	/* Capture encode 1 -> PACKET_READY, seq=1, 128x128 */
+	struct venus_cmd_video_enc_encode ec;
+	struct venus_rsp_video_enc_encode er;
+	memset(&ec, 0, sizeof(ec));
+	ec.session_id = sr.session_id;
+	ec.flags = VENUS_VIDEO_ENC_FLAG_SOURCE_KMS | VENUS_VIDEO_ENC_FLAG_SKIP_UNCHANGED;
+	ec.pts = 1000;
+	ec.last_kms_frame_seq = 0;
+	ec.out_shm_offset = cap_out.shm_offset;
+	ec.out_shm_size = cap_out.size;
+	CHECK(venus_client_video_enc_encode(cap, &ec, &er) == 0, "capture 1 failed");
+	CHECK(er.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY && er.packet_bytes > 0,
+		"capture 1 packet ready");
+	CHECK(er.kms_frame_seq == 1ULL && er.src_width == 128U && er.src_height == 128U,
+		"capture 1 seq=1 128x128");
+
+	/* Capture encode 2 with matching last_kms_frame_seq=1 -> UNCHANGED */
+	ec.pts = 17666;
+	ec.last_kms_frame_seq = er.kms_frame_seq;
+	CHECK(venus_client_video_enc_encode(cap, &ec, &er) == 0, "capture 2 (unchanged) failed");
+	CHECK(er.encode_status == VENUS_VIDEO_ENC_STATUS_UNCHANGED && er.packet_bytes == 0,
+		"capture 2 should return UNCHANGED with 0 bytes");
+	CHECK(er.kms_frame_seq == 1ULL, "capture 2 seq remains 1");
+
+	/* Present frame 2 -> capture sees seq=2 */
+	memset(kms_fb.host_ptr, 0x22, 128U * 128U * 4U);
+	pcmd.frame_seq = 2;
+	CHECK(venus_client_kms_present_frame(kms, &pcmd, &prsp) == 0, "present 2 failed");
+	ec.pts = 34333;
+	ec.last_kms_frame_seq = 1;
+	CHECK(venus_client_video_enc_encode(cap, &ec, &er) == 0, "capture 3 failed");
+	CHECK(er.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY && er.kms_frame_seq == 2ULL,
+		"capture 3 should encode frame seq=2");
+
+	/* Modeset / resize to 256x192 -> invalidates generation & reports new src_width/height */
+	struct venus_cmd_kms_set_mode mcmd;
+	memset(&mcmd, 0, sizeof(mcmd));
+	mcmd.output_id = 0;
+	mcmd.width = 256;
+	mcmd.height = 192;
+	CHECK(venus_client_kms_set_mode(kms, &mcmd) == 0, "modeset 256x192 failed");
+
+	memset(kms_fb.host_ptr, 0x33, 256U * 192U * 4U);
+	pcmd.desktop_width = 256;
+	pcmd.desktop_height = 192;
+	pcmd.desktop_stride = 256U * 4U;
+	pcmd.dirty_w = 256;
+	pcmd.dirty_h = 192;
+	pcmd.frame_seq = 3;
+	CHECK(venus_client_kms_present_frame(kms, &pcmd, &prsp) == 0, "present 3 (256x192) failed");
+
+	ec.pts = 51000;
+	ec.last_kms_frame_seq = 2;
+	CHECK(venus_client_video_enc_encode(cap, &ec, &er) == 0, "capture 4 (post-modeset) failed");
+	CHECK(er.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY &&
+	      er.packet_bytes > 0 && er.kms_frame_seq == 3ULL &&
+	      er.src_width == 256U && er.src_height == 192U,
+		"post-modeset capture should report updated 256x192 src dimensions");
+
+	CHECK(venus_client_video_enc_session_destroy(cap, sr.session_id) == 0,
+		"capture session destroy failed");
+	CHECK(venus_client_blob_destroy(cap, cap_ctx, &cap_out) == 0, "cap out destroy");
+	CHECK(venus_client_blob_destroy(kms, kms_ctx, &kms_fb) == 0, "kms fb destroy");
+	CHECK(venus_client_ctx_destroy(cap, cap_ctx) == 0, "cap ctx destroy");
+	CHECK(venus_client_ctx_destroy(kms, kms_ctx) == 0, "kms ctx destroy");
+	venus_client_disconnect(cap);
+	venus_client_disconnect(kms);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Mode-B KMS capture encode, UNCHANGED skip & modeset resize verified\n");
+	return 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
 	const char *guestd_path = NULL;
+	const char *vaapi_helper = NULL;
 	static const struct option opts[] = {
 		{ "guestd", required_argument, NULL, 'g' },
+		{ "vaapi-helper", required_argument, NULL, 'v' },
 		{ NULL, 0, NULL, 0 }
 	};
 	int opt;
-	while ((opt = getopt_long(argc, argv, "g:", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "g:v:", opts, NULL)) != -1) {
 		if (opt == 'g')
 			guestd_path = optarg;
+		else if (opt == 'v')
+			vaapi_helper = optarg;
 	}
 
 	printf("=== Running Reverse Venus Performance & Concurrency TDD Suite ===\n");
@@ -2737,6 +3097,8 @@ main(int argc, char **argv)
 		(void)test_phase3d_color_management_and_hdr(guestd_path);
 		(void)test_phase3e_hdmi_audio_bridge_and_security(guestd_path);
 		(void)test_phase4b_hybrid_gpu_policy_and_security(guestd_path);
+		(void)test_video_encode_shm_lifecycle(guestd_path, vaapi_helper);
+		(void)test_kms_capture_encode_unchanged_and_modeset(guestd_path, vaapi_helper);
 	} else {
 		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
 	}

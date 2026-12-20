@@ -131,6 +131,7 @@ struct venus_pci_dev {
 	bool closing_timeout_tripped;
 	bool allow_test_kms_auth;
 	bool allow_test_audio_auth;
+	bool allow_test_capture_auth;
 
 	pthread_t ctrl_thread;
 	bool ctrl_started;

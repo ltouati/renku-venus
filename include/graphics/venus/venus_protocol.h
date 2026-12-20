@@ -141,6 +141,8 @@ venus_strerror(int status)
 #define VENUS_FEAT_KMS_COLOR_MGMT	(1U << 15) /* Hardware GAMMA_LUT / CTM / HDR / 10-bit */
 #define VENUS_FEAT_HDMI_AUDIO		(1U << 16) /* HDMI / DisplayPort digital audio bridge */
 #define VENUS_FEAT_HYBRID_PRIME		(1U << 17) /* Unified hybrid iGPU+dGPU PRIME offload */
+#define VENUS_FEAT_VIDEO_ENCODE		(1U << 18) /* Hardware VA-API video encode */
+#define VENUS_FEAT_KMS_CAPTURE		(1U << 19) /* Zero-readback KMS scanout capture */
 
 /* Multi-Client Channel & BAR4 Aperture Constants */
 #define VENUS_MAX_CHANNELS		16U	/* ch 0 = KMS_REALTIME, 1..15 = clients */
@@ -154,12 +156,14 @@ enum venus_channel_class {
 	VENUS_CHAN_CLASS_CLIENT_NORMAL	= 0,	/* Isolated per-client BAR4 SHM */
 	VENUS_CHAN_CLASS_KMS_REALTIME	= 1,	/* Privileged high-priority KMS/power */
 	VENUS_CHAN_CLASS_AUDIO		= 2,	/* Authorized HDMI/DP audio bridge */
+	VENUS_CHAN_CLASS_CAPTURE	= 3,	/* Authorized zero-readback KMS capture */
 };
 
 /* Broker-granted Channel Flags (stored in BAR2 Channel Directory & ATTACH_RSP) */
 #define VENUS_CHAN_FLAG_KMS		(1U << 0) /* Authorized for KMS display mutations */
 #define VENUS_CHAN_FLAG_PRIVILEGED	(1U << 1) /* Authorized for power state / admin */
 #define VENUS_CHAN_FLAG_AUDIO		(1U << 2) /* Authorized for HDMI/DP ALSA audio */
+#define VENUS_CHAN_FLAG_CAPTURE		(1U << 3) /* Authorized for KMS scanout capture */
 
 /* Channel Directory Protocol States */
 #define VENUS_CHAN_DIR_MAGIC		0x52434452U /* "RCDR" */
@@ -213,7 +217,12 @@ enum venus_opcode {
 	VENUS_CMD_AUDIO_WRITE		= 0x001E, /* Write interleaved PCM frames */
 	VENUS_CMD_AUDIO_CLOSE		= 0x001F, /* Close PCM playback stream */
 	VENUS_CMD_GPU_POLICY		= 0x0020, /* Query / set hybrid dGPU PRIME policy */
-	VENUS_CMD_KMS_CAPTURE_FRAME	= 0x0021, /* Channel-0 on-demand composited frame capture */
+	VENUS_CMD_KMS_CAPTURE_FRAME		= 0x0021, /* Channel-0 on-demand composited frame capture */
+	VENUS_CMD_VIDEO_ENC_QUERY_CAPS		= 0x0022,
+	VENUS_CMD_VIDEO_ENC_SESSION_CREATE	= 0x0023,
+	VENUS_CMD_VIDEO_ENC_ENCODE		= 0x0024,
+	VENUS_CMD_VIDEO_ENC_RECONFIG		= 0x0025,
+	VENUS_CMD_VIDEO_ENC_SESSION_DESTROY	= 0x0026,
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,
@@ -235,7 +244,10 @@ enum venus_opcode {
 	VENUS_RSP_AUDIO_OPEN		= 0x801D,
 	VENUS_RSP_AUDIO_WRITE		= 0x801E,
 	VENUS_RSP_GPU_POLICY		= 0x8020,
-	VENUS_RSP_KMS_CAPTURE_FRAME	= 0x8021,
+	VENUS_RSP_KMS_CAPTURE_FRAME		= 0x8021,
+	VENUS_RSP_VIDEO_ENC_QUERY_CAPS		= 0x8022,
+	VENUS_RSP_VIDEO_ENC_SESSION_CREATE	= 0x8023,
+	VENUS_RSP_VIDEO_ENC_ENCODE		= 0x8024,
 
 	VENUS_EVT_FENCE_SIGNAL		= 0x9001,
 	VENUS_EVT_GUEST_SHUTDOWN	= 0x9002,
@@ -580,6 +592,110 @@ struct venus_cmd_video_session_destroy {
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_session_destroy) == 8,
 	"venus_cmd_video_session_destroy size mismatch");
+
+/* -------------------------------------------------------------------------- */
+/* Hardware Video Encode & Zero-Readback KMS Capture (VA-API in Guest)        */
+/* -------------------------------------------------------------------------- */
+
+#define VENUS_VIDEO_ENC_FLAG_FORCE_IDR		(1U << 0)
+#define VENUS_VIDEO_ENC_FLAG_LOW_LATENCY	(1U << 1)
+#define VENUS_VIDEO_ENC_FLAG_SKIP_UNCHANGED	(1U << 2)
+#define VENUS_VIDEO_ENC_FLAG_SOURCE_KMS		(1U << 3)
+
+#define VENUS_VIDEO_ENC_CAP_VPP			(1U << 0) /* GPU VPP BGRA->NV12/scale */
+#define VENUS_VIDEO_ENC_CAP_KMS_CAPTURE		(1U << 1) /* Zero-readback KMS capture */
+
+#define VENUS_VIDEO_ENC_PKT_FLAG_KEYFRAME	(1U << 0) /* Keyframe / IDR */
+
+enum venus_video_encode_status {
+	VENUS_VIDEO_ENC_STATUS_PACKET_READY	= 0,
+	VENUS_VIDEO_ENC_STATUS_UNCHANGED	= 1,
+	VENUS_VIDEO_ENC_STATUS_NEED_MORE_DATA	= 2,
+};
+
+struct venus_rsp_video_enc_query_caps {
+	uint32_t hw_backend;	/* 0 = none/SW test, 1 = Linux VA-API */
+	uint32_t codec_mask;	/* Bitmask of VENUS_VIDEO_CODEC_BIT(...) */
+	uint32_t max_width;
+	uint32_t max_height;
+	uint32_t in_pixfmt_mask;/* Bitmask of (1U << VENUS_VIDEO_PIXFMT_*) */
+	uint32_t flags;		/* VENUS_VIDEO_ENC_CAP_* */
+	char driver_name[40];	/* VA-API vendor string (NUL-terminated) */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_video_enc_query_caps) == 64,
+	"venus_rsp_video_enc_query_caps size mismatch");
+
+struct venus_cmd_video_enc_session_create {
+	uint32_t codec;		/* enum venus_video_codec */
+	uint32_t src_width;
+	uint32_t src_height;
+	uint32_t enc_width;	/* 0 = same as src_width */
+	uint32_t enc_height;	/* 0 = same as src_height */
+	uint32_t in_pixfmt;	/* enum venus_video_pixfmt */
+	uint32_t bitrate_kbps;
+	uint32_t fps_num;
+	uint32_t fps_den;
+	uint32_t gop_size;
+	uint32_t flags;		/* VENUS_VIDEO_ENC_FLAG_* */
+	uint32_t kms_output_id;	/* KMS output index when SOURCE_KMS is set */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_enc_session_create) == 48,
+	"venus_cmd_video_enc_session_create size mismatch");
+
+struct venus_rsp_video_enc_session_create {
+	uint32_t session_id;
+	uint32_t hw_active;	/* 1 if hardware VA-API active, 0 if SW test */
+	uint32_t codec;
+	uint32_t flags;		/* Negotiated session flags */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_video_enc_session_create) == 16,
+	"venus_rsp_video_enc_session_create size mismatch");
+
+struct venus_cmd_video_enc_reconfig {
+	uint32_t session_id;
+	uint32_t bitrate_kbps;
+	uint32_t fps_num;
+	uint32_t fps_den;
+	uint32_t gop_size;
+	uint32_t flags;		/* VENUS_VIDEO_ENC_FLAG_* */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_enc_reconfig) == 24,
+	"venus_cmd_video_enc_reconfig size mismatch");
+
+struct venus_cmd_video_enc_encode {
+	uint32_t session_id;
+	uint32_t flags;			/* VENUS_VIDEO_ENC_FLAG_* */
+	uint64_t in_shm_offset;		/* Client BAR4 SHM offset (SHM mode) */
+	uint32_t in_stride;		/* Source row stride in bytes (SHM mode) */
+	uint32_t in_shm_size;		/* Source frame byte size (SHM mode) */
+	int64_t pts;			/* Presentation timestamp (microseconds) */
+	uint64_t last_kms_frame_seq;	/* Last KMS seq for SKIP_UNCHANGED */
+	uint64_t out_shm_offset;	/* Client BAR4 SHM offset for bitstream */
+	uint64_t out_shm_size;		/* Capacity of output SHM buffer in bytes */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_enc_encode) == 56,
+	"venus_cmd_video_enc_encode size mismatch");
+
+struct venus_rsp_video_enc_encode {
+	uint32_t encode_status;		/* enum venus_video_encode_status */
+	uint32_t packet_bytes;		/* Bytes written to out_shm_offset */
+	uint32_t flags;			/* VENUS_VIDEO_ENC_PKT_FLAG_* */
+	uint32_t reserved;
+	int64_t pts;			/* Output packet PTS */
+	uint64_t kms_frame_seq;		/* KMS frame sequence number (SOURCE_KMS) */
+	uint64_t encode_time_ns;	/* Encode duration in nanoseconds */
+	uint32_t src_width;		/* Actual encoded source width */
+	uint32_t src_height;		/* Actual encoded source height */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_video_enc_encode) == 48,
+	"venus_rsp_video_enc_encode size mismatch");
+
+struct venus_cmd_video_enc_session_destroy {
+	uint32_t session_id;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_enc_session_destroy) == 8,
+	"venus_cmd_video_enc_session_destroy size mismatch");
 
 /* -------------------------------------------------------------------------- */
 /* Hybrid Multi-GPU PRIME Offload & Battery-Aware dGPU Policy                 */

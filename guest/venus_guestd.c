@@ -1204,6 +1204,8 @@ struct guestd_state {
 	bool vk_has_dmabuf_export;
 	bool vk_has_drm_modifier;
 	bool vk_has_video_decode;
+	bool vk_has_video_encode;
+	bool vk_has_kms_capture;
 	bool vk_is_hw_gpu;
 	uint32_t next_scanout_token;
 	struct VkPhysicalDeviceProperties vk_props;
@@ -3674,6 +3676,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				snprintf(rsp.device_name, sizeof(rsp.device_name),
 					"RenkuOS-Software-Fallback");
 			}
+			if (g->vk_has_video_encode)
+				rsp.server_features |= VENUS_FEAT_VIDEO_ENCODE;
+			if (g->vk_has_kms_capture)
+				rsp.server_features |= VENUS_FEAT_KMS_CAPTURE;
 
 			snprintf(rsp.backend_name, sizeof(rsp.backend_name), "%s",
 				g->virgl.active ? "virglrenderer+venus"
@@ -4621,6 +4627,26 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			guestd_handle_video_session_destroy(g, req, payload);
 			break;
 
+		case VENUS_CMD_VIDEO_ENC_QUERY_CAPS:
+			guestd_handle_video_enc_query_caps(g, req);
+			break;
+
+		case VENUS_CMD_VIDEO_ENC_SESSION_CREATE:
+			guestd_handle_video_enc_session_create(g, req, payload);
+			break;
+
+		case VENUS_CMD_VIDEO_ENC_RECONFIG:
+			guestd_handle_video_enc_reconfig(g, req, payload);
+			break;
+
+		case VENUS_CMD_VIDEO_ENC_ENCODE:
+			guestd_handle_video_enc_encode(g, req, payload);
+			break;
+
+		case VENUS_CMD_VIDEO_ENC_SESSION_DESTROY:
+			guestd_handle_video_enc_session_destroy(g, req, payload);
+			break;
+
 		case VENUS_CMD_AUDIO_QUERY: {
 			bool audio_priv = (g->channels[g->active_ch].flags &
 				(VENUS_CHAN_FLAG_AUDIO | VENUS_CHAN_FLAG_PRIVILEGED |
@@ -4966,7 +4992,8 @@ guestd_sync_pci_channels(struct guestd_state *g)
 			uint32_t spid = ds->peer_pid;
 			/* SEC-49: Strip VENUS_CHAN_FLAG_KMS on all client channels ch >= 1. */
 			uint32_t sflags = ds->flags
-				& (VENUS_CHAN_FLAG_PRIVILEGED | VENUS_CHAN_FLAG_AUDIO);
+				& (VENUS_CHAN_FLAG_PRIVILEGED | VENUS_CHAN_FLAG_AUDIO |
+				   VENUS_CHAN_FLAG_CAPTURE);
 			venus_atomic_fence_seq();
 			if (venus_atomic_load_acq(&ds->host_state) != VENUS_CHAN_STATE_ACTIVE ||
 			    venus_atomic_load_acq(&ds->generation) != hgen) {
@@ -5210,7 +5237,8 @@ loopback_handle_attach(struct guestd_state *g, uint32_t idx,
 	if (conn->attached ||
 	    (req->channel_class != VENUS_CHAN_CLASS_CLIENT_NORMAL &&
 	     req->channel_class != VENUS_CHAN_CLASS_KMS_REALTIME &&
-	     req->channel_class != VENUS_CHAN_CLASS_AUDIO)) {
+	     req->channel_class != VENUS_CHAN_CLASS_AUDIO &&
+	     req->channel_class != VENUS_CHAN_CLASS_CAPTURE)) {
 		rsp.status = VENUS_ERR_INVALID;
 		(void)send_attach_fd(conn->fd, &rsp, -1);
 		loopback_disconnect_conn(g, idx);
@@ -5248,6 +5276,15 @@ loopback_handle_attach(struct guestd_state *g, uint32_t idx,
 			return;
 		}
 		granted_flags = VENUS_CHAN_FLAG_AUDIO;
+	} else if (req->channel_class == VENUS_CHAN_CLASS_CAPTURE) {
+		uint32_t my_uid = (uint32_t)geteuid();
+		if (conn->peer_uid != 0U && conn->peer_uid != my_uid) {
+			rsp.status = VENUS_ERR_PERM;
+			(void)send_attach_fd(conn->fd, &rsp, -1);
+			loopback_disconnect_conn(g, idx);
+			return;
+		}
+		granted_flags = VENUS_CHAN_FLAG_CAPTURE;
 	}
 
 	if (want_ch0) {
