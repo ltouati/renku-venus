@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 RenkuOS Contributors
+#
+# Cross-compile all Haiku x86_64 components of renku-venus and build
+# renku_venus-<version>-1-x86_64.hpkg using Haiku's package tool.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+
+HAIKU_TOP="${HAIKU_TOP:?Set HAIKU_TOP to RenkuOS/Source checkout}"
+HAIKU_OUT="${HAIKU_OUT:-$HAIKU_TOP/generated.x86_64}"
+CROSS="${CROSS:-$HAIKU_OUT/cross-tools-x86_64/bin/x86_64-unknown-haiku}"
+VERSION="${VERSION:-0.1.0}"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/build/haiku_hpkg}"
+
+CC="${CROSS}-gcc"
+CXX="${CROSS}-g++"
+PACKAGE_TOOL="$HAIKU_OUT/objects/linux/x86_64/release/tools/package/package"
+GCC_SYSLIBS="$(ls -d "$HAIKU_OUT"/build_packages/gcc_syslibs-13* | sort -V | tail -n 1)"
+FFMPEG_PKG="$(ls -d "$HAIKU_OUT"/build_packages/ffmpeg6-* | sort -V | tail -n 1)"
+
+OBJ="$OUT_DIR/obj"
+STAGE="$OUT_DIR/stage"
+rm -rf "$OBJ" "$STAGE"
+mkdir -p "$OBJ/inc" \
+  "$STAGE/bin" \
+  "$STAGE/lib/app_server" \
+  "$STAGE/add-ons/media" \
+  "$STAGE/data/vulkan/icd.d" \
+  "$STAGE/develop/headers/graphics/venus"
+
+# Common Haiku header search paths
+INC_BASE=(
+  -I"$REPO_ROOT/include"
+  -I"$HAIKU_TOP/headers/compatibility/bsd"
+  -I"$HAIKU_TOP/src/libs/nvmm"
+  -I"$HAIKU_TOP/src/libs/nvmm/driver/include"
+  -I"$HAIKU_TOP/headers/os"
+  -I"$HAIKU_TOP/headers/os/app"
+  -I"$HAIKU_TOP/headers/os/drivers"
+  -I"$HAIKU_TOP/headers/os/interface"
+  -I"$HAIKU_TOP/headers/os/kernel"
+  -I"$HAIKU_TOP/headers/os/media"
+  -I"$HAIKU_TOP/headers/os/storage"
+  -I"$HAIKU_TOP/headers/os/support"
+  -I"$HAIKU_TOP/headers/libs/nvmm"
+  -I"$HAIKU_TOP/headers/private"
+  -I"$HAIKU_TOP/headers/private/app"
+  -I"$HAIKU_TOP/headers/private/graphics"
+  -I"$HAIKU_TOP/headers/private/interface"
+  -I"$HAIKU_TOP/headers/private/kernel"
+  -I"$HAIKU_TOP/headers/private/media"
+  -I"$HAIKU_TOP/headers/private/shared"
+  -I"$HAIKU_TOP/headers/private/storage"
+  -I"$HAIKU_TOP/headers/private/support"
+  -I"$HAIKU_TOP/headers/private/system"
+  -I"$HAIKU_TOP/headers/private/system/arch/x86_64"
+  -idirafter "$HAIKU_TOP/headers/posix"
+  -idirafter "$HAIKU_TOP/headers/glibc"
+  -I"$HAIKU_TOP/headers"
+)
+
+# Add every public OS header dir plus app_server internals (mirrors Jam UsePrivateHeaders)
+while IFS= read -r d; do INC_BASE+=(-I"$d"); done < <(find "$HAIKU_TOP/headers/os" -type d)
+for d in "$HAIKU_TOP/headers/libs/agg" \
+         "$HAIKU_TOP/src/servers/app/drawing/Painter/drawing_modes" \
+         "$HAIKU_TOP/src/servers/app/font" \
+         "$HAIKU_TOP/src/servers/app/decorator" \
+         "$HAIKU_TOP/src/servers/app/stackandtile"; do
+  INC_BASE+=(-I"$d")
+done
+
+# Header set without BSD compat (Media Kit / FFmpeg / app_server C++ add-ons)
+INC_NOBSD=()
+for a in "${INC_BASE[@]}"; do
+  case "$a" in *compatibility/bsd*) ;; *) INC_NOBSD+=("$a") ;; esac
+done
+
+LIB_BASE=(
+  -B"/home/ltouati/.gemini/antigravity/worktrees/haiku-nvmm/reverse_venus_stack/generated.x86_64/objects/haiku/x86_64/release/system/glue/arch/x86_64"
+  -B"/home/ltouati/.gemini/antigravity/worktrees/haiku-nvmm/reverse_venus_stack/generated.x86_64/objects/haiku/x86_64/release/system/glue"
+  -L"/home/ltouati/.gemini/antigravity/worktrees/haiku-nvmm/reverse_venus_stack/generated.x86_64/objects/haiku/x86_64/release/system/glue/arch/x86_64"
+  -L"/home/ltouati/.gemini/antigravity/worktrees/haiku-nvmm/reverse_venus_stack/generated.x86_64/objects/haiku/x86_64/release/system/glue"
+  -L"$STAGE/lib"
+  -L"$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot"
+  -L"$HAIKU_OUT/objects/haiku/x86_64/release/kits"
+  -L"$HAIKU_OUT/objects/haiku/x86_64/release/kits/media"
+  -L"$HAIKU_OUT/objects/haiku/x86_64/release/libs/nvmm"
+  -L"$HAIKU_OUT/objects/haiku/x86_64/release/system/libnetwork"
+  -L"$HAIKU_OUT/objects/haiku/x86_64/release/libs/bsd"
+  -L"$FFMPEG_PKG/lib"
+  -L"$GCC_SYSLIBS/lib"
+)
+
+COMMON_CFLAGS=(-D_DEFAULT_SOURCE -O2 -Wall -Wno-unused-function -fstack-protector-strong -D_FORTIFY_SOURCE=2)
+COMMON_LDFLAGS=(-Wl,-z,relro,-z,now)
+
+echo "=== [1/8] libvenus_transport.so ==="
+"$CC" "${COMMON_CFLAGS[@]}" -std=c11 -fPIC -shared \
+  "${INC_BASE[@]}" \
+  -Wl,-soname,libvenus_transport.so \
+  "$REPO_ROOT/lib/venus/venus_client.c" \
+  "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lnetwork -lroot \
+  -o "$STAGE/lib/libvenus_transport.so"
+
+echo "=== [2/8] libvulkan_renku_venus.so ==="
+"$CC" "${COMMON_CFLAGS[@]}" -std=c11 -fPIC -shared \
+  "${INC_BASE[@]}" \
+  -Wl,-soname,libvulkan_renku_venus.so \
+  "$REPO_ROOT/lib/venus_vk/venus_vk_icd.c" \
+  "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lvenus_transport -lroot \
+  -o "$STAGE/lib/libvulkan_renku_venus.so"
+cp "$REPO_ROOT/lib/venus_vk/renku_venus_icd.json" "$STAGE/data/vulkan/icd.d/"
+
+echo "=== [3/8] gpu_microvm ==="
+"$CC" "${COMMON_CFLAGS[@]}" -std=c11 -fPIE -pie \
+  "${INC_BASE[@]}" -I"$REPO_ROOT/vmm/gpu_microvm" \
+  "$REPO_ROOT/vmm/gpu_microvm/main.c" \
+  "$REPO_ROOT/vmm/gpu_microvm/vmm_nvmm.c" \
+  "$REPO_ROOT/vmm/gpu_microvm/linux_boot.c" \
+  "$REPO_ROOT/vmm/gpu_microvm/pci_bus.c" \
+  "$REPO_ROOT/vmm/gpu_microvm/uart16550.c" \
+  "$REPO_ROOT/vmm/gpu_microvm/venus_pci_dev.c" \
+  "$REPO_ROOT/vmm/gpu_microvm/boot_probe.c" \
+  "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lnvmm -lvenus_transport -lbsd -lnetwork -lroot \
+  -o "$STAGE/bin/gpu_microvm"
+
+for scr in venus-microvm-launch venus-gpu venus-color; do
+  cp "$REPO_ROOT/vmm/gpu_microvm/$scr" "$STAGE/bin/$scr"
+  chmod 0755 "$STAGE/bin/$scr"
+done
+
+echo "=== [4/8] libvenus_hwinterface.so (app_server dlopen backend) ==="
+"$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
+  "${INC_NOBSD[@]}" \
+  -I"$REPO_ROOT/addons/app_server_venus" \
+  -I"$HAIKU_TOP/src/servers/app" \
+  -I"$HAIKU_TOP/src/servers/app/drawing" \
+  -I"$HAIKU_TOP/src/servers/app/drawing/Painter" \
+  -I"$HAIKU_TOP/src/servers/app/drawing/interface/local" \
+  -I"$HAIKU_TOP/headers/libs/agg" \
+  -Wl,-soname,libvenus_hwinterface.so \
+  "$REPO_ROOT/addons/app_server_venus/VenusBuffer.cpp" \
+  "$REPO_ROOT/addons/app_server_venus/VenusHWInterface.cpp" \
+  "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lvenus_transport -lbe -lroot -lstdc++ \
+  -o "$STAGE/lib/app_server/libvenus_hwinterface.so"
+
+echo "=== [5/8] libvenus_video_bridge.so (ffmpeg dlopen backend) ==="
+"$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
+  "${INC_NOBSD[@]}" \
+  -I"$REPO_ROOT/addons/venus_video" \
+  -I"$FFMPEG_PKG/develop/headers" \
+  -I"$FFMPEG_PKG/develop/headers/libavcodec" \
+  -I"$FFMPEG_PKG/develop/headers/libavutil" \
+  -Wl,-soname,libvenus_video_bridge.so \
+  "$REPO_ROOT/addons/venus_video/VenusVideoBridge.cpp" \
+  "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -l:libavutil.so.58 -lbe -lroot -lstdc++ \
+  -o "$STAGE/lib/libvenus_video_bridge.so"
+
+echo "=== [6/8] venus_audio.media_addon ==="
+"$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
+  "${INC_NOBSD[@]}" \
+  -I"$REPO_ROOT/addons/venus_audio" \
+  "$REPO_ROOT/addons/venus_audio/VenusAudioAddOn.cpp" \
+  "$REPO_ROOT/addons/venus_audio/VenusAudioNode.cpp" \
+  "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lvenus_transport -lmedia -lbe -lroot -lstdc++ \
+  -o "$STAGE/add-ons/media/venus_audio.media_addon"
+
+echo "=== [7/8] venus_vkbench & venus_preview ==="
+"$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIE -pie \
+  "${INC_NOBSD[@]}" \
+  "$REPO_ROOT/tools/venus_vkbench/venus_vkbench.cpp" \
+  "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lvulkan_renku_venus -lvenus_transport -lbe -lroot -lstdc++ \
+  -o "$STAGE/bin/venus_vkbench"
+
+"$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIE -pie \
+  "${INC_NOBSD[@]}" \
+  "$REPO_ROOT/tools/venus_preview/venus_preview.cpp" \
+  "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lvenus_transport -lbe -lroot -lstdc++ \
+  -o "$STAGE/bin/venus_preview"
+
+cp "$REPO_ROOT"/include/graphics/venus/*.h "$STAGE/develop/headers/graphics/venus/"
+
+echo "=== [8/8] Verifying runtime symbols & building .hpkg ==="
+# Verify every undefined symbol in libvenus_hwinterface.so is exported by app_server or linked libs!
+GCC_SYSLIBS_LIB="$GCC_SYSLIBS/lib" python3 - "$STAGE/lib/app_server/libvenus_hwinterface.so" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/servers/app/app_server" \
+  "$STAGE/lib/libvenus_transport.so" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/kits/libbe.so" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot/libroot.so" \
+  "$HAIKU_OUT/objects/haiku/x86_64/release/system/libnetwork/libnetwork.so" <<'PYEOF'
+import subprocess, sys
+target = sys.argv[1]
+providers = sys.argv[2:]
+
+def dynsyms(path, undef_only=False):
+    out = subprocess.check_output(["nm", "-D", "--defined-only" if not undef_only else "--undefined-only", path], text=True)
+    syms = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        sym = parts[-1].split("@")[0]
+        if undef_only and len(parts) >= 2 and parts[-2] == "w":
+            continue
+        syms.add(sym)
+    return syms
+
+need = dynsyms(target, undef_only=True)
+avail = set()
+for p in providers:
+    avail |= dynsyms(p, undef_only=False)
+
+# Also include libstdc++ / libgcc_s from cross-tools
+import glob, os
+for pat in [os.environ.get("GCC_SYSLIBS_LIB","")+"/libstdc++.so.6*",
+            os.environ.get("GCC_SYSLIBS_LIB","")+"/libgcc_s.so.1"]:
+    for p in glob.glob(pat, recursive=True):
+        if os.path.isfile(p) and not p.endswith(".py"):
+            try: avail |= dynsyms(p, undef_only=False)
+            except Exception: pass
+
+missing = sorted(s for s in (need - avail) if not s.startswith("__cxa_") and not s.startswith("_Unwind_"))
+if missing:
+    print("UNRESOLVED SYMBOLS in libvenus_hwinterface.so:", missing)
+    sys.exit(1)
+print(f"SYMBOL CHECK OK: all {len(need)} required symbols in libvenus_hwinterface.so resolve cleanly!")
+PYEOF
+
+cat > "$STAGE/.PackageInfo" <<PKG_EOF
+name			renku_venus
+version			${VERSION}-1
+architecture	x86_64
+summary			"RenkuOS Reverse Venus GPU virtualization stack"
+description		"Hardware-accelerated Vulkan, OpenGL (Mesa Zink), VA-API video decode, KMS scanout, and HDMI/DP audio for RenkuOS via an isolated NVMM GPU microVM."
+packager		"RenkuOS Contributors"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_venus = ${VERSION}
+	cmd:gpu_microvm = ${VERSION}
+	cmd:venus_microvm_launch = ${VERSION}
+	cmd:venus_gpu = ${VERSION}
+	cmd:venus_color = ${VERSION}
+	cmd:venus_vkbench = ${VERSION}
+	cmd:venus_preview = ${VERSION}
+	lib:libvenus_transport = ${VERSION}
+	lib:libvulkan_renku_venus = ${VERSION}
+	lib:libvenus_video_bridge = ${VERSION}
+}
+requires {
+	haiku >= r1~beta6
+	lib:libnvmm
+	lib:libavutil >= 58
+}
+PKG_EOF
+
+HPKG="$OUT_DIR/renku_venus-${VERSION}-1-x86_64.hpkg"
+rm -f "$HPKG"
+"$PACKAGE_TOOL" create -C "$STAGE" "$HPKG"
+ls -lh "$HPKG"
