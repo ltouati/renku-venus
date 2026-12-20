@@ -1,0 +1,327 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ * All rights reserved.
+ *
+ * Minimal static C PID-1 /init for the RenkuOS Reverse Venus Linux GPU
+ * microVM. Eliminates /bin/busybox and /bin/sh from the production initramfs,
+ * loads renku_venus.ko, locks /proc/sys/kernel/modules_disabled=1, delegates
+ * GPU/audio/SHM device nodes to an unprivileged UID/GID, drops all root
+ * capabilities, sets PR_SET_NO_NEW_PRIVS, and execs /bin/venus_guestd.
+ */
+
+#define _GNU_SOURCE
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define GUESTD_UID	1000U
+#define GUESTD_GID	1000U
+
+#ifndef GUEST_INIT_GPU_MODE
+#define GUEST_INIT_GPU_MODE "auto"
+#endif
+
+static void
+write_sysctl(const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	ssize_t wr = write(fd, val, strlen(val));
+	(void)wr;
+	close(fd);
+}
+
+static bool
+load_module_file(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	long rc = syscall(SYS_finit_module, fd, "", 0);
+	close(fd);
+	return rc == 0 || errno == EEXIST;
+}
+
+static void
+chown_dir_entries(const char *dir_path, uid_t uid, gid_t gid)
+{
+	DIR *d = opendir(dir_path);
+	if (d == NULL)
+		return;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.')
+			continue;
+		char p[256];
+		int n = snprintf(p, sizeof(p), "%s/%s", dir_path, de->d_name);
+		if (n > 0 && (size_t)n < sizeof(p)) {
+			if (chown(p, uid, gid) == 0)
+				(void)chmod(p, 0660);
+		}
+	}
+	closedir(d);
+}
+
+static bool
+read_hex_u32(const char *path, uint32_t *out)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	char buf[32];
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+	*out = (uint32_t)strtoul(buf, NULL, 16);
+	return true;
+}
+
+static bool
+has_pcm_playback_node(void)
+{
+	DIR *d = opendir("/dev/snd");
+	if (d == NULL)
+		return false;
+	bool found = false;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		size_t len = strlen(de->d_name);
+		if (len >= 6 && strncmp(de->d_name, "pcmC", 4) == 0 &&
+		    de->d_name[len - 1] == 'p') {
+			found = true;
+			break;
+		}
+	}
+	closedir(d);
+	return found;
+}
+
+static void
+probe_pci_presence(bool *has_gpu, bool *has_hda)
+{
+	*has_gpu = false;
+	*has_hda = false;
+	DIR *d = opendir("/sys/bus/pci/devices");
+	if (d == NULL)
+		return;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.')
+			continue;
+		char path[384];
+		uint32_t cls = 0;
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/class", de->d_name);
+		if (!read_hex_u32(path, &cls))
+			continue;
+		if (((cls >> 16) & 0xFFU) == 0x03U)
+			*has_gpu = true;
+		if (((cls >> 8) & 0xFFFFU) == 0x0403U)
+			*has_hda = true;
+	}
+	closedir(d);
+}
+
+static void
+chown_best_effort(const char *path, uid_t uid, gid_t gid)
+{
+	if (chown(path, uid, gid) != 0)
+		return;
+}
+
+static void
+delegate_venus_pci_sysfs(uid_t uid, gid_t gid)
+{
+	DIR *d = opendir("/sys/bus/pci/devices");
+	if (d == NULL)
+		return;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.')
+			continue;
+		char path[384];
+		uint32_t vid = 0, did = 0;
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", de->d_name);
+		if (!read_hex_u32(path, &vid))
+			continue;
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/device", de->d_name);
+		if (!read_hex_u32(path, &did))
+			continue;
+
+		/* Enable & grant access to Renku Venus virtual PCI device (1B36:5645).
+		 * PCI sysfs enable_store requires CAP_SYS_ADMIN, so enable while root. */
+		if (vid == 0x1B36U && did == 0x5645U) {
+			snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/enable",
+				de->d_name);
+			write_sysctl(path, "1\n");
+
+			static const char *const kFiles[] = {
+				"enable", "resource0", "resource2", "resource2_wc",
+				"resource4", "resource4_wc"
+			};
+			for (size_t i = 0; i < sizeof(kFiles) / sizeof(kFiles[0]); i++) {
+				snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/%s",
+					de->d_name, kFiles[i]);
+				chown_best_effort(path, uid, gid);
+			}
+		}
+
+		/* Grant runtime PM & read-only Intel BAR0 KDL scanout probe access for GPUs */
+		uint32_t cls = 0;
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/class", de->d_name);
+		if (!read_hex_u32(path, &cls))
+			continue;
+
+		if (((cls >> 16) & 0xFFU) == 0x03U) {
+			snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/power/control",
+				de->d_name);
+			chown_best_effort(path, uid, gid);
+			snprintf(path, sizeof(path),
+				"/sys/bus/pci/devices/%s/power/autosuspend_delay_ms",
+				de->d_name);
+			chown_best_effort(path, uid, gid);
+
+			if (vid == 0x8086U) {
+				snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource0",
+					de->d_name);
+				/* Keep root as owner (0:gid, 0440) so unprivileged venus_guestd
+				 * can read BAR0 for KDL probe but cannot chmod(0600) it RW. */
+				if (chown(path, 0, gid) == 0)
+					(void)chmod(path, 0440);
+			}
+		} else if (((cls >> 8) & 0xFFFFU) == 0x0403U) {
+			/* Companion HDMI/HDA controller runtime PM controls */
+			snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/power/control",
+				de->d_name);
+			chown_best_effort(path, uid, gid);
+			snprintf(path, sizeof(path),
+				"/sys/bus/pci/devices/%s/power/autosuspend_delay_ms",
+				de->d_name);
+			chown_best_effort(path, uid, gid);
+		}
+	}
+	closedir(d);
+}
+
+static void
+delegate_backlight_sysfs(uid_t uid, gid_t gid)
+{
+	DIR *d = opendir("/sys/class/backlight");
+	if (d == NULL)
+		return;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.')
+			continue;
+		char path[384];
+		snprintf(path, sizeof(path), "/sys/class/backlight/%s/brightness",
+			de->d_name);
+		if (chown(path, uid, gid) != 0)
+			continue;
+	}
+	closedir(d);
+}
+
+int
+main(int argc, char **argv)
+{
+	(void)argc;
+	(void)argv;
+
+	(void)mkdir("/proc", 0555);
+	(void)mkdir("/sys", 0555);
+	(void)mkdir("/dev", 0755);
+	(void)mkdir("/tmp", 01777);
+
+	(void)mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
+	(void)mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
+	(void)mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC, NULL);
+	(void)mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NOEXEC | MS_NODEV,
+		"mode=1777,size=64M");
+
+	/* Load Renku Venus WB SHM PCI driver if shipped in initramfs */
+	(void)load_module_file("/lib/modules/renku_venus.ko");
+
+	/* Lock kernel module loading permanently before dropping privileges */
+	write_sysctl("/proc/sys/kernel/modules_disabled", "1\n");
+	write_sysctl("/proc/sys/kernel/kptr_restrict", "2\n");
+	write_sysctl("/proc/sys/kernel/dmesg_restrict", "1\n");
+	write_sysctl("/proc/sys/kernel/yama/ptrace_scope", "2\n");
+
+	/* Wait briefly for async GPU (i915) / HDA (snd_hda_intel azx_probe_work)
+	 * device node creation before chowning and dropping privileges. Zero delay
+	 * on VMs without passthrough GPU/HDA devices. */
+	bool has_gpu = false, has_hda = false;
+	probe_pci_presence(&has_gpu, &has_hda);
+	if (has_gpu) {
+		for (int i = 0; i < 100 && access("/dev/dri/card0", F_OK) != 0; i++)
+			usleep(20000);
+	}
+	if (has_hda) {
+		for (int i = 0; i < 100 && !has_pcm_playback_node(); i++)
+			usleep(20000);
+	}
+
+	/* Delegate strictly the required device nodes to unprivileged venus_guestd */
+	if (chown("/dev/renku_venus_shm", GUESTD_UID, GUESTD_GID) == 0)
+		(void)chmod("/dev/renku_venus_shm", 0600);
+	chown_dir_entries("/dev/dri", GUESTD_UID, GUESTD_GID);
+	chown_dir_entries("/dev/snd", GUESTD_UID, GUESTD_GID);
+	delegate_venus_pci_sysfs(GUESTD_UID, GUESTD_GID);
+	delegate_backlight_sysfs(GUESTD_UID, GUESTD_GID);
+
+	/* Drop all root privileges and capabilities before execing venus_guestd */
+	(void)setgroups(0, NULL);
+	if (setresgid(GUESTD_GID, GUESTD_GID, GUESTD_GID) != 0 ||
+	    setresuid(GUESTD_UID, GUESTD_UID, GUESTD_UID) != 0) {
+		fprintf(stderr, "renku-venus-init: failed to drop privileges (errno=%d)\n", errno);
+		return 1;
+	}
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+		fprintf(stderr, "renku-venus-init: PR_SET_NO_NEW_PRIVS failed (errno=%d)\n", errno);
+		return 1;
+	}
+
+	(void)setenv("HOME", "/tmp", 1);
+	(void)setenv("XDG_RUNTIME_DIR", "/tmp", 1);
+	(void)setenv("LD_LIBRARY_PATH", "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/lib", 1);
+
+	fprintf(stderr, "renku-venus-init: starting unprivileged venus_guestd (uid=%u --gpu %s)\n",
+		(unsigned)geteuid(), GUEST_INIT_GPU_MODE);
+
+	char *default_args[] = {
+		"/bin/venus_guestd",
+		"--gpu",
+		(char *)GUEST_INIT_GPU_MODE,
+		NULL
+	};
+	if (argc > 1 && argc < 32) {
+		char *pass_args[33];
+		pass_args[0] = "/bin/venus_guestd";
+		for (int i = 1; i < argc; i++)
+			pass_args[i] = argv[i];
+		pass_args[argc] = NULL;
+		execv("/bin/venus_guestd", pass_args);
+	} else {
+		execv("/bin/venus_guestd", default_args);
+	}
+	fprintf(stderr, "renku-venus-init: execv(/bin/venus_guestd) failed (errno=%d)\n", errno);
+	for (;;)
+		pause();
+	return 1;
+}

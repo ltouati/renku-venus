@@ -1,0 +1,236 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ * All rights reserved.
+ *
+ * Linux x86_64 seccomp-bpf confinement filters for venus_guestd and its
+ * isolated out-of-process VA-API/FFmpeg video decode worker.
+ */
+
+#ifndef _RENKU_VENUS_SECCOMP_H_
+#define _RENKU_VENUS_SECCOMP_H_
+
+#if defined(__linux__) && defined(__x86_64__)
+
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+
+#define VSEC_ALLOW_SYSCALL(nr) \
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(nr), 0, 1), \
+	BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+
+#define VSEC_DENY_SYSCALL(nr) \
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(nr), 0, 1), \
+	BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA))
+
+/*
+ * Tight allowlist seccomp-bpf filter for the untrusted FFmpeg/VA-API decode
+ * worker process. Blocks execve, ptrace, mount, module loading, networking,
+ * privilege changes, and arbitrary filesystem mutations while permitting
+ * DRM/VA-API ioctls, memory allocation, memfd/DMA-BUF mmap, and SEQPACKET IPC.
+ */
+static bool
+vaapi_worker_install_seccomp_filter(void)
+{
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+		return false;
+
+	struct sock_filter filter[] = {
+		/* Validate x86_64 architecture */
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			(uint32_t)offsetof(struct seccomp_data, arch)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+
+		/* Load syscall number */
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			(uint32_t)offsetof(struct seccomp_data, nr)),
+
+		/* Core IPC & I/O */
+		VSEC_ALLOW_SYSCALL(__NR_read),
+		VSEC_ALLOW_SYSCALL(__NR_write),
+		VSEC_ALLOW_SYSCALL(__NR_writev),
+		VSEC_ALLOW_SYSCALL(__NR_pread64),
+		VSEC_ALLOW_SYSCALL(__NR_pwrite64),
+		VSEC_ALLOW_SYSCALL(__NR_close),
+		VSEC_ALLOW_SYSCALL(__NR_fstat),
+		VSEC_ALLOW_SYSCALL(__NR_lseek),
+		VSEC_ALLOW_SYSCALL(__NR_poll),
+		VSEC_ALLOW_SYSCALL(__NR_ppoll),
+		VSEC_ALLOW_SYSCALL(__NR_recvmsg),
+		VSEC_ALLOW_SYSCALL(__NR_sendmsg),
+		VSEC_ALLOW_SYSCALL(__NR_recvfrom),
+		VSEC_ALLOW_SYSCALL(__NR_sendto),
+		VSEC_ALLOW_SYSCALL(__NR_fcntl),
+		VSEC_ALLOW_SYSCALL(__NR_ioctl),
+		VSEC_ALLOW_SYSCALL(__NR_ftruncate),
+		VSEC_ALLOW_SYSCALL(__NR_dup),
+#ifdef __NR_dup3
+		VSEC_ALLOW_SYSCALL(__NR_dup3),
+#endif
+#ifdef __NR_newfstatat
+		VSEC_ALLOW_SYSCALL(__NR_newfstatat),
+#endif
+#ifdef __NR_statx
+		VSEC_ALLOW_SYSCALL(__NR_statx),
+#endif
+
+		/* Memory management */
+		VSEC_ALLOW_SYSCALL(__NR_mmap),
+		VSEC_ALLOW_SYSCALL(__NR_munmap),
+		VSEC_ALLOW_SYSCALL(__NR_mprotect),
+		VSEC_ALLOW_SYSCALL(__NR_mremap),
+		VSEC_ALLOW_SYSCALL(__NR_madvise),
+		VSEC_ALLOW_SYSCALL(__NR_brk),
+
+		/* Threading, sync & time (FFmpeg internal decode threads / libva) */
+		VSEC_ALLOW_SYSCALL(__NR_futex),
+#ifdef __NR_futex_waitv
+		VSEC_ALLOW_SYSCALL(__NR_futex_waitv),
+#endif
+		VSEC_ALLOW_SYSCALL(__NR_clone),
+#ifdef __NR_clone3
+		VSEC_ALLOW_SYSCALL(__NR_clone3),
+#endif
+		VSEC_ALLOW_SYSCALL(__NR_set_robust_list),
+#ifdef __NR_rseq
+		VSEC_ALLOW_SYSCALL(__NR_rseq),
+#endif
+		VSEC_ALLOW_SYSCALL(__NR_sched_yield),
+		VSEC_ALLOW_SYSCALL(__NR_sched_getaffinity),
+		VSEC_ALLOW_SYSCALL(__NR_clock_gettime),
+		VSEC_ALLOW_SYSCALL(__NR_clock_nanosleep),
+		VSEC_ALLOW_SYSCALL(__NR_nanosleep),
+		VSEC_ALLOW_SYSCALL(__NR_gettimeofday),
+		VSEC_ALLOW_SYSCALL(__NR_getpid),
+		VSEC_ALLOW_SYSCALL(__NR_gettid),
+		VSEC_ALLOW_SYSCALL(__NR_getrandom),
+		VSEC_ALLOW_SYSCALL(__NR_prctl),
+		VSEC_ALLOW_SYSCALL(__NR_rt_sigaction),
+		VSEC_ALLOW_SYSCALL(__NR_rt_sigprocmask),
+		VSEC_ALLOW_SYSCALL(__NR_rt_sigreturn),
+		VSEC_ALLOW_SYSCALL(__NR_sigaltstack),
+		VSEC_ALLOW_SYSCALL(__NR_tgkill),
+		VSEC_ALLOW_SYSCALL(__NR_exit),
+		VSEC_ALLOW_SYSCALL(__NR_exit_group),
+
+		/* Default deny */
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+	};
+
+	struct sock_fprog prog;
+	prog.len = (unsigned short)(sizeof(filter) / sizeof(filter[0]));
+	prog.filter = filter;
+	return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
+}
+
+/*
+ * Post-initialization seccomp-bpf filter for venus_guestd itself.
+ * Installed after DRM/Vulkan/VA-API-worker/virgl/transport setup completes,
+ * immediately before entering run_event_loop(). Blocks privilege escalation,
+ * kernel module loading, mounts, ptrace, namespaces, BPF, io_uring, and
+ * execve while remaining compatible with Mesa Vulkan ICDs and sanitizers.
+ */
+static bool
+guestd_install_seccomp_filter(void)
+{
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+		return false;
+
+	struct sock_filter filter[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			(uint32_t)offsetof(struct seccomp_data, arch)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			(uint32_t)offsetof(struct seccomp_data, nr)),
+
+		VSEC_DENY_SYSCALL(__NR_execve),
+#ifdef __NR_execveat
+		VSEC_DENY_SYSCALL(__NR_execveat),
+#endif
+		VSEC_DENY_SYSCALL(__NR_ptrace),
+		VSEC_DENY_SYSCALL(__NR_mount),
+		VSEC_DENY_SYSCALL(__NR_umount2),
+		VSEC_DENY_SYSCALL(__NR_pivot_root),
+		VSEC_DENY_SYSCALL(__NR_chroot),
+		VSEC_DENY_SYSCALL(__NR_init_module),
+#ifdef __NR_finit_module
+		VSEC_DENY_SYSCALL(__NR_finit_module),
+#endif
+		VSEC_DENY_SYSCALL(__NR_delete_module),
+		VSEC_DENY_SYSCALL(__NR_kexec_load),
+#ifdef __NR_kexec_file_load
+		VSEC_DENY_SYSCALL(__NR_kexec_file_load),
+#endif
+		VSEC_DENY_SYSCALL(__NR_reboot),
+		VSEC_DENY_SYSCALL(__NR_swapon),
+		VSEC_DENY_SYSCALL(__NR_swapoff),
+		VSEC_DENY_SYSCALL(__NR_setuid),
+		VSEC_DENY_SYSCALL(__NR_setgid),
+		VSEC_DENY_SYSCALL(__NR_setreuid),
+		VSEC_DENY_SYSCALL(__NR_setregid),
+		VSEC_DENY_SYSCALL(__NR_setresuid),
+		VSEC_DENY_SYSCALL(__NR_setresgid),
+		VSEC_DENY_SYSCALL(__NR_setgroups),
+		VSEC_DENY_SYSCALL(__NR_capset),
+#ifdef __NR_bpf
+		VSEC_DENY_SYSCALL(__NR_bpf),
+#endif
+#ifdef __NR_userfaultfd
+		VSEC_DENY_SYSCALL(__NR_userfaultfd),
+#endif
+#ifdef __NR_io_uring_setup
+		VSEC_DENY_SYSCALL(__NR_io_uring_setup),
+#endif
+		VSEC_DENY_SYSCALL(__NR_perf_event_open),
+		VSEC_DENY_SYSCALL(__NR_unshare),
+		VSEC_DENY_SYSCALL(__NR_setns),
+		VSEC_DENY_SYSCALL(__NR_keyctl),
+		VSEC_DENY_SYSCALL(__NR_add_key),
+		VSEC_DENY_SYSCALL(__NR_request_key),
+		VSEC_DENY_SYSCALL(__NR_ioperm),
+		VSEC_DENY_SYSCALL(__NR_iopl),
+		VSEC_DENY_SYSCALL(__NR_modify_ldt),
+		VSEC_DENY_SYSCALL(__NR_process_vm_readv),
+		VSEC_DENY_SYSCALL(__NR_process_vm_writev),
+		VSEC_DENY_SYSCALL(__NR_sethostname),
+		VSEC_DENY_SYSCALL(__NR_setdomainname),
+		VSEC_DENY_SYSCALL(__NR_acct),
+		VSEC_DENY_SYSCALL(__NR_quotactl),
+		VSEC_DENY_SYSCALL(__NR_open_by_handle_at),
+		VSEC_DENY_SYSCALL(__NR_name_to_handle_at),
+		VSEC_DENY_SYSCALL(__NR_syslog),
+		VSEC_DENY_SYSCALL(__NR_personality),
+		VSEC_DENY_SYSCALL(__NR_chmod),
+		VSEC_DENY_SYSCALL(__NR_fchmod),
+		VSEC_DENY_SYSCALL(__NR_fchmodat),
+#ifdef __NR_fchmodat2
+		VSEC_DENY_SYSCALL(__NR_fchmodat2),
+#endif
+
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+	};
+
+	struct sock_fprog prog;
+	prog.len = (unsigned short)(sizeof(filter) / sizeof(filter[0]));
+	prog.filter = filter;
+	return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
+}
+
+#else
+
+static bool vaapi_worker_install_seccomp_filter(void) { return false; }
+static bool guestd_install_seccomp_filter(void) { return false; }
+
+#endif /* __linux__ && __x86_64__ */
+
+#endif /* _RENKU_VENUS_SECCOMP_H_ */

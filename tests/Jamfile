@@ -1,0 +1,120 @@
+SubDir HAIKU_TOP src tests libs venus ;
+
+if $(TARGET_ARCH) = x86_64 {
+	UsePrivateHeaders graphics ;
+	UseHeaders [ FDirName $(HAIKU_TOP) src bin gpu_microvm ] : true ;
+	SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src bin gpu_microvm ] ;
+
+	SimpleTest venus_transport_test :
+		venus_transport_test.c
+		linux_boot.c
+		pci_bus.c
+		uart16550.c
+		venus_pci_dev.c
+		: libvenus_transport.so libnetwork.so
+	;
+
+	SimpleTest venus_vk_icd_test :
+		venus_vk_icd_test.c
+		: libvulkan_renku_venus.so libvenus_transport.so
+	;
+
+	SimpleTest venus_kms_m4_test :
+		venus_kms_m4_test.c
+		linux_boot.c
+		: libvulkan_renku_venus.so libvenus_transport.so
+	;
+
+	SimpleTest venus_perf_concurrency_test :
+		venus_perf_concurrency_test.c
+		: libvenus_transport.so
+	;
+
+	SimpleTest venus_boot_probe_test : venus_boot_probe_test.c ;
+
+	SimpleTest venus_audio_smoke_test :
+		venus_audio_smoke_test.cpp
+		: be media libvenus_transport.so [ TargetLibstdc++ ]
+	;
+
+	SimpleTest venus_vmm_host_sec_test :
+		venus_vmm_host_sec_test.c
+		linux_boot.c
+		pci_bus.c
+		uart16550.c
+		venus_pci_dev.c
+		: libvulkan_renku_venus.so libvenus_transport.so libnetwork.so
+	;
+
+	{
+		UseHeaders [ FDirName $(HAIKU_TOP) headers compatibility bsd ] : true ;
+		UseHeaders [ FDirName $(HAIKU_TOP) headers libs nvmm ] : true ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm ] : true ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm driver include ] : true ;
+		UsePrivateHeaders graphics system ;
+		UsePrivateSystemHeaders ;
+
+		SimpleTest venus_vmm_nvmm_sec_test :
+			venus_vmm_nvmm_sec_test.c
+			linux_boot.c
+			pci_bus.c
+			uart16550.c
+			venus_pci_dev.c
+			: libnvmm.so libvenus_transport.so libbsd.so libnetwork.so
+		;
+	}
+
+	{
+		UseBuildFeatureHeaders ffmpeg ;
+		UseBuildFeatureHeaders freetype ;
+		local ffmpegHeaders = [ BuildFeatureAttribute ffmpeg : headers : path ] ;
+		UseHeaders $(ffmpegHeaders) ;
+		UseHeaders [ FDirName $(ffmpegHeaders) libavcodec ] ;
+		UseLibraryHeaders agg ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src servers app ] ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src servers app decorator ] ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src servers app font ] ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing Painter ] ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing Painter drawing_modes ] ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing interface venus ] ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src servers app stackandtile ] ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src servers power ] ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src add-ons media media-add-ons venus_audio ] ;
+		UseHeaders [ FDirName $(HAIKU_TOP) src add-ons media plugins ffmpeg ] ;
+		UsePrivateHeaders app graphics [ FDirName graphics common ] interface media net shared system ;
+		UsePrivateSystemHeaders ;
+
+		SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers app ] ;
+		SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
+		SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers app drawing interface venus ] ;
+		SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons media media-add-ons venus_audio ] ;
+		SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons media plugins ffmpeg ] ;
+
+		local cppSources =
+			venus_host_cpp_sec_test.cpp
+			VenusHWInterface.cpp
+			VenusBuffer.cpp
+			HWInterface.cpp
+			MallocBuffer.cpp
+			BitmapBuffer.cpp
+			Overlay.cpp
+			IntRect.cpp
+			MultiLocker.cpp
+			ServerCursor.cpp
+			ServerBitmap.cpp
+			VenusVideoBridge.cpp
+			VenusAudioNode.cpp
+			VenusAudioAddOn.cpp
+		;
+		Includes [ FGristFiles $(cppSources) ]
+			: [ BuildFeatureAttribute ffmpeg : headers ]
+				[ BuildFeatureAttribute freetype : headers ] ;
+
+		SimpleTest venus_host_cpp_sec_test :
+			$(cppSources)
+			: be media bnetapi libvenus_transport.so libnetwork.so
+				[ TargetLibstdc++ ]
+		;
+	}
+}

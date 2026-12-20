@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 RenkuOS Contributors
+#
+# RenkuOS Reverse Venus Security Hardening Backlog
+#
+# Every SEC-XX ID listed as an active entry in this file is an unfixed security
+# finding. While an ID remains listed here, `.github/scripts/venus-security-ci.sh
+# --mode ci` treats REPRODUCED as expected baseline behavior; any unlisted ID
+# reporting REPRODUCED fails PR CI immediately. Running `--mode strict` ignores
+# this file and fails if ANY SEC-XX reports REPRODUCED.
+#
+# Status: GRADUATED (0 active backlog entries).
+# All 59 empirically reproducible findings across Phases H1-H5 have been hardened
+# and graduated out of the backlog so every regression fails both `--mode ci`
+# and `--mode strict`.
+#
+# Defense-in-depth hardened findings that legitimately report NOT_REPRODUCED
+# under nested KVM / uninstrumented kernels (not active backlog items; any
+# future REPRODUCED result fails CI immediately):
+#   - SEC-17: NVMM os_mtx_lock preemption-disabled spin-timeout DoS
+#             (hardened in Phase H1; requires bare-metal timing/fault trigger)
+#   - SEC-20: NVMM unchecked VMX/SVM init allocations
+#             (hardened in Phase H1; requires kernel calloc() fault-injection)
+#   - SEC-41: NVMM SVM svm_exit_wcr4 stale exit->reason
+#             (hardened in Phase H1; kvm_amd masks CPUID DecodeAssists in nested KVM)
+#   - SEC-43: VMM/PCI BAR2 active_mask CAS fairness
+#             (hardened to wait-free atomic_fetch_and_explicit in Phase H3)
+#
+# Format (if a new finding is ever tracked temporarily):
+#   <SEC-ID> <BASELINE_STATUS> # <severity> <component> <short summary>

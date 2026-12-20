@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MIT
+name: venus-security
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Evaluation mode (strict fails on any REPRODUCED; ci checks backlog)'
+        type: choice
+        default: strict
+        options:
+          - strict
+          - ci
+
+permissions:
+  contents: read
+
+concurrency:
+  group: venus-security-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  venus-security:
+    name: Reverse Venus build & ASan/UBSan/TSan security gate (${{ inputs.mode || 'strict' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install runtime graphics, QEMU, and compiler dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc make python3 cpio gzip \
+            libvulkan1 mesa-vulkan-drivers libvirglrenderer1 \
+            qemu-system-x86 ovmf
+          sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
+
+      - name: Build guest & transport libraries
+        run: make all
+
+      - name: Run Reverse Venus security CI harness
+        env:
+          CI_MODE: ${{ inputs.mode || 'strict' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/venus-sec-ci-work
+          ./scripts/venus-security-ci.sh \
+            --mode "${CI_MODE}" \
+            --work-dir /tmp/venus-sec-ci-work
+
+      - name: Upload security CI logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: venus-security-logs-${{ github.run_id }}
+          path: |
+            /tmp/venus-sec-ci-work/sec_results.log
+            /tmp/venus-sec-ci-work/mode_c/*.run.log
+            /tmp/venus-sec-ci-work/mode_b2/serial_b2.log
+          if-no-files-found: ignore
+          retention-days: 7

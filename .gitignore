@@ -1,0 +1,10 @@
+*.o
+*.a
+*.so
+*.ko
+*.hpkg
+*.cpio.gz
+guest/venus_guestd
+guest/guest_init
+guest/venus_audio_route_test
+build/
