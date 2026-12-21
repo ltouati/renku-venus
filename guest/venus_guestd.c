@@ -3787,7 +3787,7 @@ guestd_sync_exact_host3d_blobs_locked(struct guestd_state *g, uint32_t ch_filter
 		if (b->sync_shadow == NULL || b->sync_shadow_size < (size_t)b->size) {
 			if (prefer_to_device)
 				memcpy(gpu_base, shm_base, (size_t)b->size);
-			else
+			else if (b->virgl_map_info == 0U || b->virgl_map_info == 1U)
 				memcpy(shm_base, gpu_base, (size_t)b->size);
 			continue;
 		}
@@ -4319,7 +4319,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 									uint8_t *sh = NULL;
 									size_t sh_size = 0;
 									if (exact_res_id && !detached &&
-									    cmd.size > 0 && cmd.size <= (16ULL << 20) &&
+									    cmd.size > 0 && cmd.size <= (32ULL << 20) &&
 									    guestd_shm_range_valid(g, cmd.shm_offset, cmd.size)) {
 										sh = (uint8_t *)calloc(1, (size_t)cmd.size);
 										if (sh != NULL) {

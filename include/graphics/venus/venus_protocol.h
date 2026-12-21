@@ -145,9 +145,9 @@ venus_strerror(int status)
 #define VENUS_FEAT_KMS_CAPTURE		(1U << 19) /* Zero-readback KMS scanout capture */
 
 /* Multi-Client Channel & BAR4 Aperture Constants */
-#define VENUS_MAX_CHANNELS		16U	/* ch 0 = KMS_REALTIME, 1..15 = clients */
+#define VENUS_MAX_CHANNELS		5U	/* ch 0 = KMS_REALTIME, 1..4 = clients */
 #define VENUS_MAX_CLIENT_CHANNELS	(VENUS_MAX_CHANNELS - 1U)
-#define VENUS_CLIENT_SLOT_SIZE		(32ULL * 1024ULL * 1024ULL) /* 32 MiB/client */
+#define VENUS_CLIENT_SLOT_SIZE		(128ULL * 1024ULL * 1024ULL) /* 128 MiB/client */
 #define VENUS_CLIENT_RING_SIZE		(64U * 1024U)
 #define VENUS_BAR4_APERTURE_SIZE	(512ULL * 1024ULL * 1024ULL) /* 512 MiB */
 
