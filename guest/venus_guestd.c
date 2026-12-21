@@ -4014,7 +4014,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					 * VIRGL_RENDERER_BLOB_MEM_GUEST_VRAM + FD_TYPE_SHM so
 					 * virgl_render_server mmaps the exact same host RAM.
 					 */
-					if (cmd.blob_mem == VENUS_BLOB_MEM_GUEST &&
+					if (!detached &&
 					    cmd.blob_id == 0 &&
 					    g->bar2_has_irq && g->bar2_fd >= 0 &&
 					    g->virgl.resource_import_blob != NULL &&
@@ -4070,7 +4070,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 						status = (rc < 0) ? rc : VENUS_ERR_IO;
 					} else {
 						g->virgl.ctx_attach_resource((int)vctx, (int)vres);
-						if ((cmd.blob_mem == VENUS_BLOB_MEM_HOST3D ||
+						if (!imported_shm &&
+						    (cmd.blob_mem == VENUS_BLOB_MEM_HOST3D ||
 						     cmd.blob_mem == VENUS_BLOB_MEM_HOST3D_GUEST) &&
 						    (cmd.blob_flags & VENUS_BLOB_FLAG_MAPPABLE) != 0 &&
 						    g->virgl.resource_map != NULL) {
