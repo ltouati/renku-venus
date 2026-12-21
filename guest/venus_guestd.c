@@ -3678,31 +3678,45 @@ guestd_sync_exact_host3d_blobs(struct guestd_state *g, uint32_t ch_filter,
 		 */
 		bool can_read_gpu = (!prefer_to_device) &&
 			(b->virgl_map_info == 0U || b->virgl_map_info == 1U);
-		for (uint64_t off = 0; off < b->size; off += 4096ULL) {
+		uint64_t off = 0;
+		while (off < b->size) {
 			size_t len = (b->size - off < 4096ULL)
 				? (size_t)(b->size - off) : 4096U;
 			uint8_t *sp = shm_base + off;
 			uint8_t *gp = gpu_base + off;
 			uint8_t *rp = ref_base + off;
-			bool shm_dirty = (memcmp(sp, rp, len) != 0);
-			if (prefer_to_device) {
-				if (shm_dirty) {
-					memcpy(gp, sp, len);
-					memcpy(rp, sp, len);
+			if (can_read_gpu && memcmp(gp, rp, len) != 0) {
+				/* Coalesce contiguous GPU-dirty pages into one memcpy to minimize tearing. */
+				uint64_t run_end = off + len;
+				while (run_end < b->size) {
+					size_t nlen = (b->size - run_end < 4096ULL)
+						? (size_t)(b->size - run_end) : 4096U;
+					if (memcmp(gpu_base + run_end, ref_base + run_end, nlen) == 0)
+						break;
+					run_end += nlen;
 				}
-			} else if (can_read_gpu) {
-				bool gpu_dirty = (memcmp(gp, rp, len) != 0);
-				if (gpu_dirty) {
-					memcpy(sp, gp, len);
-					memcpy(rp, gp, len);
-				} else if (shm_dirty) {
-					memcpy(gp, sp, len);
-					memcpy(rp, sp, len);
-				}
-			} else if (shm_dirty) {
-				memcpy(gp, sp, len);
-				memcpy(rp, sp, len);
+				size_t rlen = (size_t)(run_end - off);
+				memcpy(sp, gp, rlen);
+				memcpy(rp, gp, rlen);
+				off = run_end;
+				continue;
 			}
+			if (memcmp(sp, rp, len) != 0) {
+				uint64_t run_end = off + len;
+				while (run_end < b->size) {
+					size_t nlen = (b->size - run_end < 4096ULL)
+						? (size_t)(b->size - run_end) : 4096U;
+					if (memcmp(shm_base + run_end, ref_base + run_end, nlen) == 0)
+						break;
+					run_end += nlen;
+				}
+				size_t rlen = (size_t)(run_end - off);
+				memcpy(gp, sp, rlen);
+				memcpy(rp, sp, rlen);
+				off = run_end;
+				continue;
+			}
+			off += len;
 		}
 	}
 	return any_active;
@@ -4555,6 +4569,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					if (g->virgl.context_poll != NULL)
 						g->virgl.context_poll(vctx);
 					g->virgl.poll();
+					(void)guestd_sync_exact_host3d_blobs(g, g->active_ch, req->ctx_id, false);
 				}
 			} else if (cmd.fence_id != 0) {
 				guestd_signal_fence(g, req->ctx_id, cmd.ring_idx,
@@ -5948,7 +5963,7 @@ run_event_loop(struct guestd_state *g)
 			g->virgl.poll();
 			static uint64_t last_exact_readback_ns = 0;
 			uint64_t now_sync_ns = monotonic_ns();
-			if (now_sync_ns - last_exact_readback_ns >= 16ULL * 1000000ULL) {
+			if (now_sync_ns - last_exact_readback_ns >= 4ULL * 1000000ULL) {
 				exact_blobs_active = guestd_sync_exact_host3d_blobs(g, 0xFFFFFFFFU, 0, false);
 				last_exact_readback_ns = now_sync_ns;
 			} else {
