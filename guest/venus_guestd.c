@@ -2675,7 +2675,7 @@ virgl_cb_write_context_fence(void *cookie, uint32_t vctx,
 		guestd_save_channel(g);
 		guestd_select_channel(g, ch);
 	}
-	(void)guestd_sync_exact_host3d_blobs(g, ch, local_ctx, false);
+	(void)guestd_sync_exact_host3d_blobs(g, ch, 0, false);
 	guestd_signal_fence(g, local_ctx, ring_idx, fence_id);
 	if (prev_ch != ch) {
 		guestd_save_channel(g);

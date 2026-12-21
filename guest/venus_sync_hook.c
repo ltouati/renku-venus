@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -40,6 +41,10 @@ typedef int32_t (*PFN_vkWaitSemaphores)(void *device, const void *pWaitInfo, uin
 typedef int32_t (*PFN_vkGetSemaphoreCounterValue)(void *device, uint64_t semaphore, uint64_t *pValue);
 typedef int32_t (*PFN_vkInvalidateMappedMemoryRanges)(void *device, uint32_t memoryRangeCount,
 	const void *pMemoryRanges);
+typedef int32_t (*PFN_vkGetFenceFdKHR)(void *device, const void *pGetFdInfo, int *pFd);
+typedef int32_t (*PFN_vkGetSemaphoreFdKHR)(void *device, const void *pGetFdInfo, int *pFd);
+typedef int (*PFN_poll)(struct pollfd *fds, nfds_t nfds, int timeout);
+typedef int (*PFN_close)(int fd);
 
 static PFN_vkGetInstanceProcAddr g_real_gipa = NULL;
 static PFN_vkGetDeviceProcAddr g_real_gdpa = NULL;
@@ -52,6 +57,11 @@ static PFN_vkDeviceWaitIdle g_real_device_wait_idle = NULL;
 static PFN_vkWaitSemaphores g_real_wait_semaphores = NULL;
 static PFN_vkGetSemaphoreCounterValue g_real_get_sem_value = NULL;
 static PFN_vkInvalidateMappedMemoryRanges g_real_invalidate_mapped = NULL;
+static PFN_vkGetFenceFdKHR g_real_get_fence_fd = NULL;
+static PFN_vkGetSemaphoreFdKHR g_real_get_sem_fd = NULL;
+static PFN_poll g_real_poll = NULL;
+static PFN_close g_real_close = NULL;
+static uint8_t g_sync_fds[4096];
 
 static pthread_mutex_t g_sem_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -124,14 +134,24 @@ static int32_t
 hook_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence)
 {
 	sync_barrier('U');
-	return g_real_queue_submit(queue, submitCount, pSubmits, fence);
+	int32_t r = g_real_queue_submit(queue, submitCount, pSubmits, fence);
+	if (r == 0 && submitCount > 0 && g_real_queue_wait_idle != NULL) {
+		(void)g_real_queue_wait_idle(queue);
+		sync_barrier('R');
+	}
+	return r;
 }
 
 static int32_t
 hook_vkQueueSubmit2(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence)
 {
 	sync_barrier('U');
-	return g_real_queue_submit2(queue, submitCount, pSubmits, fence);
+	int32_t r = g_real_queue_submit2(queue, submitCount, pSubmits, fence);
+	if (r == 0 && submitCount > 0 && g_real_queue_wait_idle != NULL) {
+		(void)g_real_queue_wait_idle(queue);
+		sync_barrier('R');
+	}
+	return r;
 }
 
 static int32_t
@@ -228,6 +248,64 @@ hook_vkInvalidateMappedMemoryRanges(void *device, uint32_t memoryRangeCount,
 	return r;
 }
 
+static int32_t
+hook_vkGetFenceFdKHR(void *device, const void *pGetFdInfo, int *pFd)
+{
+	int32_t r = g_real_get_fence_fd(device, pGetFdInfo, pFd);
+	if (r == 0 && pFd != NULL && *pFd >= 0 && *pFd < 4096)
+		__atomic_store_n(&g_sync_fds[*pFd], 1U, __ATOMIC_RELEASE);
+	return r;
+}
+
+static int32_t
+hook_vkGetSemaphoreFdKHR(void *device, const void *pGetFdInfo, int *pFd)
+{
+	int32_t r = g_real_get_sem_fd(device, pGetFdInfo, pFd);
+	if (r == 0 && pFd != NULL && *pFd >= 0 && *pFd < 4096)
+		__atomic_store_n(&g_sync_fds[*pFd], 1U, __ATOMIC_RELEASE);
+	return r;
+}
+
+__attribute__((visibility("default")))
+int
+poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+	PFN_poll real_fn = __atomic_load_n(&g_real_poll, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL) {
+		real_fn = (PFN_poll)dlsym(RTLD_NEXT, "poll");
+		__atomic_store_n(&g_real_poll, real_fn, __ATOMIC_RELEASE);
+	}
+	int r = real_fn(fds, nfds, timeout);
+	if (r > 0 && fds != NULL) {
+		int need_readback = 0;
+		for (nfds_t i = 0; i < nfds; i++) {
+			int fd = fds[i].fd;
+			if (fd >= 0 && fd < 4096 && (fds[i].revents & POLLIN) != 0 &&
+			    __atomic_load_n(&g_sync_fds[fd], __ATOMIC_ACQUIRE) != 0U) {
+				__atomic_store_n(&g_sync_fds[fd], 0U, __ATOMIC_RELEASE);
+				need_readback = 1;
+			}
+		}
+		if (need_readback)
+			sync_barrier('R');
+	}
+	return r;
+}
+
+__attribute__((visibility("default")))
+int
+close(int fd)
+{
+	if (fd >= 0 && fd < 4096)
+		__atomic_store_n(&g_sync_fds[fd], 0U, __ATOMIC_RELEASE);
+	PFN_close real_fn = __atomic_load_n(&g_real_close, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL) {
+		real_fn = (PFN_close)dlsym(RTLD_NEXT, "close");
+		__atomic_store_n(&g_real_close, real_fn, __ATOMIC_RELEASE);
+	}
+	return real_fn(fd);
+}
+
 static PFN_vkVoidFunction
 wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 {
@@ -269,6 +347,14 @@ wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 	if (strcmp(pName, "vkInvalidateMappedMemoryRanges") == 0) {
 		g_real_invalidate_mapped = (PFN_vkInvalidateMappedMemoryRanges)fn;
 		return (PFN_vkVoidFunction)hook_vkInvalidateMappedMemoryRanges;
+	}
+	if (strcmp(pName, "vkGetFenceFdKHR") == 0) {
+		g_real_get_fence_fd = (PFN_vkGetFenceFdKHR)fn;
+		return (PFN_vkVoidFunction)hook_vkGetFenceFdKHR;
+	}
+	if (strcmp(pName, "vkGetSemaphoreFdKHR") == 0) {
+		g_real_get_sem_fd = (PFN_vkGetSemaphoreFdKHR)fn;
+		return (PFN_vkVoidFunction)hook_vkGetSemaphoreFdKHR;
 	}
 	return fn;
 }
