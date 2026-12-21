@@ -43,6 +43,9 @@ typedef int32_t (*PFN_vkInvalidateMappedMemoryRanges)(void *device, uint32_t mem
 	const void *pMemoryRanges);
 typedef int32_t (*PFN_vkGetFenceFdKHR)(void *device, const void *pGetFdInfo, int *pFd);
 typedef int32_t (*PFN_vkGetSemaphoreFdKHR)(void *device, const void *pGetFdInfo, int *pFd);
+typedef void (*PFN_vkCmdCopyImageToBuffer)(void *cmdBuf, uint64_t srcImage, uint32_t srcLayout,
+	uint64_t dstBuffer, uint32_t regionCount, const void *pRegions);
+typedef void (*PFN_vkCmdCopyImageToBuffer2)(void *cmdBuf, const void *pCopyInfo);
 typedef int (*PFN_poll)(struct pollfd *fds, nfds_t nfds, int timeout);
 typedef int (*PFN_close)(int fd);
 
@@ -59,6 +62,9 @@ static PFN_vkGetSemaphoreCounterValue g_real_get_sem_value = NULL;
 static PFN_vkInvalidateMappedMemoryRanges g_real_invalidate_mapped = NULL;
 static PFN_vkGetFenceFdKHR g_real_get_fence_fd = NULL;
 static PFN_vkGetSemaphoreFdKHR g_real_get_sem_fd = NULL;
+static PFN_vkCmdCopyImageToBuffer g_real_cmd_copy_img_to_buf = NULL;
+static PFN_vkCmdCopyImageToBuffer2 g_real_cmd_copy_img_to_buf2 = NULL;
+static uint32_t g_pending_readback = 0;
 static PFN_poll g_real_poll = NULL;
 static PFN_close g_real_close = NULL;
 static uint8_t g_sync_fds[4096];
@@ -133,9 +139,11 @@ sync_barrier(char op)
 static int32_t
 hook_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence)
 {
+	uint32_t need_r = (submitCount > 0)
+		? __atomic_exchange_n(&g_pending_readback, 0U, __ATOMIC_ACQ_REL) : 0U;
 	sync_barrier('U');
 	int32_t r = g_real_queue_submit(queue, submitCount, pSubmits, fence);
-	if (r == 0 && submitCount > 0 && g_real_queue_wait_idle != NULL) {
+	if (r == 0 && need_r != 0U && g_real_queue_wait_idle != NULL) {
 		(void)g_real_queue_wait_idle(queue);
 		sync_barrier('R');
 	}
@@ -145,13 +153,30 @@ hook_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint
 static int32_t
 hook_vkQueueSubmit2(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence)
 {
+	uint32_t need_r = (submitCount > 0)
+		? __atomic_exchange_n(&g_pending_readback, 0U, __ATOMIC_ACQ_REL) : 0U;
 	sync_barrier('U');
 	int32_t r = g_real_queue_submit2(queue, submitCount, pSubmits, fence);
-	if (r == 0 && submitCount > 0 && g_real_queue_wait_idle != NULL) {
+	if (r == 0 && need_r != 0U && g_real_queue_wait_idle != NULL) {
 		(void)g_real_queue_wait_idle(queue);
 		sync_barrier('R');
 	}
 	return r;
+}
+
+static void
+hook_vkCmdCopyImageToBuffer(void *cmdBuf, uint64_t srcImage, uint32_t srcLayout,
+	uint64_t dstBuffer, uint32_t regionCount, const void *pRegions)
+{
+	__atomic_store_n(&g_pending_readback, 1U, __ATOMIC_RELEASE);
+	g_real_cmd_copy_img_to_buf(cmdBuf, srcImage, srcLayout, dstBuffer, regionCount, pRegions);
+}
+
+static void
+hook_vkCmdCopyImageToBuffer2(void *cmdBuf, const void *pCopyInfo)
+{
+	__atomic_store_n(&g_pending_readback, 1U, __ATOMIC_RELEASE);
+	g_real_cmd_copy_img_to_buf2(cmdBuf, pCopyInfo);
 }
 
 static int32_t
@@ -355,6 +380,15 @@ wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 	if (strcmp(pName, "vkGetSemaphoreFdKHR") == 0) {
 		g_real_get_sem_fd = (PFN_vkGetSemaphoreFdKHR)fn;
 		return (PFN_vkVoidFunction)hook_vkGetSemaphoreFdKHR;
+	}
+	if (strcmp(pName, "vkCmdCopyImageToBuffer") == 0) {
+		g_real_cmd_copy_img_to_buf = (PFN_vkCmdCopyImageToBuffer)fn;
+		return (PFN_vkVoidFunction)hook_vkCmdCopyImageToBuffer;
+	}
+	if (strcmp(pName, "vkCmdCopyImageToBuffer2") == 0 ||
+	    strcmp(pName, "vkCmdCopyImageToBuffer2KHR") == 0) {
+		g_real_cmd_copy_img_to_buf2 = (PFN_vkCmdCopyImageToBuffer2)fn;
+		return (PFN_vkVoidFunction)hook_vkCmdCopyImageToBuffer2;
 	}
 	return fn;
 }
