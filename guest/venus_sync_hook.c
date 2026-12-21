@@ -37,6 +37,7 @@ typedef int32_t (*PFN_vkGetFenceStatus)(void *device, uint64_t fence);
 typedef int32_t (*PFN_vkQueueWaitIdle)(void *queue);
 typedef int32_t (*PFN_vkDeviceWaitIdle)(void *device);
 typedef int32_t (*PFN_vkWaitSemaphores)(void *device, const void *pWaitInfo, uint64_t timeout);
+typedef int32_t (*PFN_vkGetSemaphoreCounterValue)(void *device, uint64_t semaphore, uint64_t *pValue);
 
 static PFN_vkGetInstanceProcAddr g_real_gipa = NULL;
 static PFN_vkGetDeviceProcAddr g_real_gdpa = NULL;
@@ -47,6 +48,14 @@ static PFN_vkGetFenceStatus g_real_get_fence_status = NULL;
 static PFN_vkQueueWaitIdle g_real_queue_wait_idle = NULL;
 static PFN_vkDeviceWaitIdle g_real_device_wait_idle = NULL;
 static PFN_vkWaitSemaphores g_real_wait_semaphores = NULL;
+static PFN_vkGetSemaphoreCounterValue g_real_get_sem_value = NULL;
+
+static pthread_mutex_t g_sem_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+	uint64_t sem;
+	uint64_t val;
+} g_sem_cache[16];
+static size_t g_sem_cache_next = 0;
 
 static pthread_mutex_t g_sock_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_sync_fd = -1;
@@ -168,6 +177,44 @@ hook_vkWaitSemaphores(void *device, const void *pWaitInfo, uint64_t timeout)
 	return r;
 }
 
+static int32_t
+hook_vkGetSemaphoreCounterValue(void *device, uint64_t semaphore, uint64_t *pValue)
+{
+	int32_t r = g_real_get_sem_value(device, semaphore, pValue);
+	if (r == 0 && pValue != NULL) {
+		uint64_t val = *pValue;
+		int need_sync = 1;
+		pthread_mutex_lock(&g_sem_lock);
+		for (size_t i = 0; i < 16; i++) {
+			if (g_sem_cache[i].sem == semaphore && g_sem_cache[i].val == val) {
+				need_sync = 0;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&g_sem_lock);
+		if (need_sync) {
+			sync_barrier('R');
+			pthread_mutex_lock(&g_sem_lock);
+			int updated = 0;
+			for (size_t i = 0; i < 16; i++) {
+				if (g_sem_cache[i].sem == semaphore) {
+					if (val > g_sem_cache[i].val)
+						g_sem_cache[i].val = val;
+					updated = 1;
+					break;
+				}
+			}
+			if (!updated) {
+				g_sem_cache[g_sem_cache_next].sem = semaphore;
+				g_sem_cache[g_sem_cache_next].val = val;
+				g_sem_cache_next = (g_sem_cache_next + 1U) & 15U;
+			}
+			pthread_mutex_unlock(&g_sem_lock);
+		}
+	}
+	return r;
+}
+
 static PFN_vkVoidFunction
 wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 {
@@ -200,6 +247,11 @@ wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 	if (strcmp(pName, "vkWaitSemaphores") == 0 || strcmp(pName, "vkWaitSemaphoresKHR") == 0) {
 		g_real_wait_semaphores = (PFN_vkWaitSemaphores)fn;
 		return (PFN_vkVoidFunction)hook_vkWaitSemaphores;
+	}
+	if (strcmp(pName, "vkGetSemaphoreCounterValue") == 0 ||
+	    strcmp(pName, "vkGetSemaphoreCounterValueKHR") == 0) {
+		g_real_get_sem_value = (PFN_vkGetSemaphoreCounterValue)fn;
+		return (PFN_vkVoidFunction)hook_vkGetSemaphoreCounterValue;
 	}
 	return fn;
 }

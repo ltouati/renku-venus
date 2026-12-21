@@ -2654,6 +2654,11 @@ virgl_cb_write_fence(void *cookie, uint32_t fence)
 }
 
 
+static bool
+guestd_sync_exact_host3d_blobs(struct guestd_state *g, uint32_t ch_filter,
+	uint32_t ctx_filter, bool prefer_to_device);
+
+
 static void
 virgl_cb_write_context_fence(void *cookie, uint32_t vctx,
 	uint32_t ring_idx, uint64_t fence_id)
@@ -2670,6 +2675,7 @@ virgl_cb_write_context_fence(void *cookie, uint32_t vctx,
 		guestd_save_channel(g);
 		guestd_select_channel(g, ch);
 	}
+	(void)guestd_sync_exact_host3d_blobs(g, ch, local_ctx, false);
 	guestd_signal_fence(g, local_ctx, ring_idx, fence_id);
 	if (prev_ch != ch) {
 		guestd_save_channel(g);
@@ -3781,72 +3787,99 @@ guestd_sync_exact_host3d_blobs_locked(struct guestd_state *g, uint32_t ch_filter
 		if (ch->shm_base == NULL || b->shm_offset > ch->shm_size ||
 		    b->size > ch->shm_size - b->shm_offset)
 			continue;
+		if (!prefer_to_device &&
+		    b->virgl_map_info != 0U && b->virgl_map_info != 1U)
+			continue;
 		any_active = true;
 		uint8_t *shm_base = ch->shm_base + b->shm_offset;
 		uint8_t *gpu_base = (uint8_t *)b->virgl_map;
 		if (b->sync_shadow == NULL || b->sync_shadow_size < (size_t)b->size) {
 			if (prefer_to_device)
 				memcpy(gpu_base, shm_base, (size_t)b->size);
-			else if (b->virgl_map_info == 0U || b->virgl_map_info == 1U)
+			else
 				memcpy(shm_base, gpu_base, (size_t)b->size);
 			continue;
 		}
 		uint8_t *ref_base = b->sync_shadow;
-		/*
-		 * Only read from b->virgl_map when its cache type is CACHED (1)
-		 * or unknown (0). Reading WC (3) / uncached GPU memory via memcmp
-		 * stalls the single-vCPU micro-VM and triggers Venus ring timeouts;
-		 * HOST_CACHED readback buffers are CACHED (1), while upload/VRAM
-		 * buffers are WC (3).
-		 */
-		bool can_read_gpu = (!prefer_to_device) &&
-			(b->virgl_map_info == 0U || b->virgl_map_info == 1U);
-		uint64_t off = 0;
-		while (off < b->size) {
-			size_t len = (b->size - off < 4096ULL)
-				? (size_t)(b->size - off) : 4096U;
-			uint8_t *sp = shm_base + off;
-			uint8_t *gp = gpu_base + off;
-			uint8_t *rp = ref_base + off;
+		if (prefer_to_device) {
 			/*
-			 * Always check guest->GPU (shm_dirty) BEFORE GPU->guest
-			 * (gpu_dirty) so a guest CPU upload into a suballocated
-			 * HOST_CACHED staging buffer can never be clobbered by
-			 * stale GPU data from a previous readback on the same page.
+			 * Guest -> GPU ('U', before vkQueueSubmit):
+			 * Fast-skip untouched 64 KiB chunks, then coalesce dirty
+			 * 4 KiB page runs into a single WC write.
 			 */
-			if (memcmp(sp, rp, len) != 0) {
-				uint64_t run_end = off + len;
-				while (run_end < b->size) {
-					size_t nlen = (b->size - run_end < 4096ULL)
-						? (size_t)(b->size - run_end) : 4096U;
-					if (memcmp(shm_base + run_end, ref_base + run_end, nlen) == 0)
-						break;
-					run_end += nlen;
+			uint64_t off = 0;
+			while (off < b->size) {
+				size_t chunk = (b->size - off < 65536ULL)
+					? (size_t)(b->size - off) : 65536U;
+				if (memcmp(shm_base + off, ref_base + off, chunk) == 0) {
+					off += chunk;
+					continue;
 				}
-				size_t rlen = (size_t)(run_end - off);
-				memcpy(gp, sp, rlen);
-				memcpy(rp, sp, rlen);
-				off = run_end;
-				continue;
-			}
-			if (can_read_gpu && memcmp(gp, rp, len) != 0) {
-				/* Coalesce contiguous GPU-dirty (and guest-clean) pages into one memcpy. */
-				uint64_t run_end = off + len;
-				while (run_end < b->size) {
-					size_t nlen = (b->size - run_end < 4096ULL)
-						? (size_t)(b->size - run_end) : 4096U;
-					if (memcmp(shm_base + run_end, ref_base + run_end, nlen) != 0 ||
-					    memcmp(gpu_base + run_end, ref_base + run_end, nlen) == 0)
-						break;
-					run_end += nlen;
+				uint64_t chunk_end = off + chunk;
+				while (off < chunk_end) {
+					size_t len = (b->size - off < 4096ULL)
+						? (size_t)(b->size - off) : 4096U;
+					if (memcmp(shm_base + off, ref_base + off, len) != 0) {
+						uint64_t run_end = off + len;
+						while (run_end < b->size) {
+							size_t nlen = (b->size - run_end < 4096ULL)
+								? (size_t)(b->size - run_end) : 4096U;
+							if (memcmp(shm_base + run_end, ref_base + run_end, nlen) == 0)
+								break;
+							run_end += nlen;
+						}
+						size_t rlen = (size_t)(run_end - off);
+						memcpy(gpu_base + off, shm_base + off, rlen);
+						memcpy(ref_base + off, shm_base + off, rlen);
+						off = run_end;
+						if (off >= chunk_end)
+							break;
+						continue;
+					}
+					off += len;
 				}
-				size_t rlen = (size_t)(run_end - off);
-				memcpy(sp, gp, rlen);
-				memcpy(rp, gp, rlen);
-				off = run_end;
-				continue;
 			}
-			off += len;
+		} else {
+			/*
+			 * GPU -> Guest ('R', after fence/wait on CACHED blobs only):
+			 * Fast-skip untouched 64 KiB chunks by checking gpu vs ref
+			 * first (1 memcmp instead of 2). Only copy pages where the
+			 * guest has NOT concurrently dirtied shm_base (sp == rp).
+			 */
+			uint64_t off = 0;
+			while (off < b->size) {
+				size_t chunk = (b->size - off < 65536ULL)
+					? (size_t)(b->size - off) : 65536U;
+				if (memcmp(gpu_base + off, ref_base + off, chunk) == 0) {
+					off += chunk;
+					continue;
+				}
+				uint64_t chunk_end = off + chunk;
+				while (off < chunk_end) {
+					size_t len = (b->size - off < 4096ULL)
+						? (size_t)(b->size - off) : 4096U;
+					if (memcmp(gpu_base + off, ref_base + off, len) != 0 &&
+					    memcmp(shm_base + off, ref_base + off, len) == 0) {
+						uint64_t run_end = off + len;
+						while (run_end < b->size) {
+							size_t nlen = (b->size - run_end < 4096ULL)
+								? (size_t)(b->size - run_end) : 4096U;
+							if (memcmp(gpu_base + run_end, ref_base + run_end, nlen) == 0 ||
+							    memcmp(shm_base + run_end, ref_base + run_end, nlen) != 0)
+								break;
+							run_end += nlen;
+						}
+						size_t rlen = (size_t)(run_end - off);
+						memcpy(shm_base + off, gpu_base + off, rlen);
+						memcpy(ref_base + off, gpu_base + off, rlen);
+						off = run_end;
+						if (off >= chunk_end)
+							break;
+						continue;
+					}
+					off += len;
+				}
+			}
 		}
 	}
 	return any_active;
@@ -4694,7 +4727,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 
 			if (ctx != NULL && ctx->use_virgl && g->virgl.active) {
 				uint32_t vctx = guestd_virgl_id(g->active_ch, req->ctx_id);
-				(void)guestd_sync_exact_host3d_blobs(g, g->active_ch, req->ctx_id, true);
+				if (!g->exact_sync_thread_started)
+					(void)guestd_sync_exact_host3d_blobs(g, g->active_ch, req->ctx_id, true);
 				if (cmd.cs_size > 0) {
 					if ((cmd.cs_size & 3U) != 0) {
 						send_generic_reply(g, req, VENUS_ERR_INVALID);
@@ -4715,7 +4749,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					if (g->virgl.context_poll != NULL)
 						g->virgl.context_poll(vctx);
 					g->virgl.poll();
-					(void)guestd_sync_exact_host3d_blobs(g, g->active_ch, req->ctx_id, false);
+					if (!g->exact_sync_thread_started)
+						(void)guestd_sync_exact_host3d_blobs(g, g->active_ch, req->ctx_id, false);
 				}
 			} else if (cmd.fence_id != 0) {
 				guestd_signal_fence(g, req->ctx_id, cmd.ring_idx,
