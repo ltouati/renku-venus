@@ -1222,6 +1222,10 @@ struct guestd_state {
 	int kms_wake_pipe[2];
 	pthread_mutex_t bar0_lock;
 	pthread_mutex_t vk_lock;
+	pthread_mutex_t exact_sync_lock;
+	int exact_sync_listen_fd;
+	pthread_t exact_sync_thread;
+	bool exact_sync_thread_started;
 
 	/* Active contexts & blobs (tagged with owner_ch) */
 	struct guest_ctx_entry contexts[GUESTD_MAX_CONTEXTS];
@@ -2676,6 +2680,104 @@ virgl_cb_write_context_fence(void *cookie, uint32_t vctx,
 
 
 static bool
+guestd_sync_exact_host3d_blobs_locked(struct guestd_state *g, uint32_t ch_filter,
+	uint32_t ctx_filter, bool prefer_to_device);
+
+static void *
+guestd_exact_sync_thread_main(void *arg)
+{
+	struct guestd_state *g = (struct guestd_state *)arg;
+	int clients[64];
+	size_t nclients = 0;
+
+	while (!g_quit) {
+		struct pollfd pfds[65];
+		pfds[0].fd = g->exact_sync_listen_fd;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		for (size_t i = 0; i < nclients; i++) {
+			pfds[1 + i].fd = clients[i];
+			pfds[1 + i].events = POLLIN;
+			pfds[1 + i].revents = 0;
+		}
+		int prc = poll(pfds, (nfds_t)(1 + nclients), 250);
+		if (prc <= 0)
+			continue;
+		if ((pfds[0].revents & POLLIN) != 0) {
+			int cfd = accept(g->exact_sync_listen_fd, NULL, NULL);
+			if (cfd >= 0) {
+				if (nclients < 64) {
+					clients[nclients++] = cfd;
+				} else {
+					close(cfd);
+				}
+			}
+		}
+		for (size_t i = 0; i < nclients; ) {
+			if ((pfds[1 + i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+				i++;
+				continue;
+			}
+			char op = 0;
+			ssize_t r = recv(clients[i], &op, 1, 0);
+			if (r != 1) {
+				close(clients[i]);
+				clients[i] = clients[--nclients];
+				continue;
+			}
+			pthread_mutex_lock(&g->exact_sync_lock);
+			if (op == 'U')
+				(void)guestd_sync_exact_host3d_blobs_locked(g, 0xFFFFFFFFU, 0, true);
+			else if (op == 'R')
+				(void)guestd_sync_exact_host3d_blobs_locked(g, 0xFFFFFFFFU, 0, false);
+			pthread_mutex_unlock(&g->exact_sync_lock);
+			char ack = 'K';
+			if (send(clients[i], &ack, 1, MSG_NOSIGNAL) != 1) {
+				close(clients[i]);
+				clients[i] = clients[--nclients];
+				continue;
+			}
+			i++;
+		}
+	}
+	for (size_t i = 0; i < nclients; i++)
+		close(clients[i]);
+	return NULL;
+}
+
+static void
+guestd_start_exact_sync_server(struct guestd_state *g)
+{
+	if (g->exact_sync_thread_started)
+		return;
+	int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (lfd < 0)
+		return;
+	char sock_name[64];
+	snprintf(sock_name, sizeof(sock_name), "renku_venus_sync_%ld", (long)getpid());
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	size_t nlen = strlen(sock_name);
+	addr.sun_path[0] = '\0';
+	memcpy(addr.sun_path + 1, sock_name, nlen);
+	socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1U + nlen);
+	if (bind(lfd, (const struct sockaddr *)&addr, alen) != 0 || listen(lfd, 16) != 0) {
+		close(lfd);
+		return;
+	}
+	g->exact_sync_listen_fd = lfd;
+	setenv("RENKU_VENUS_SYNC_SOCK", sock_name, 1);
+	if (pthread_create(&g->exact_sync_thread, NULL, guestd_exact_sync_thread_main, g) == 0) {
+		g->exact_sync_thread_started = true;
+		fprintf(stderr, "venus_guestd: exact sync server listening on @%s\n", sock_name);
+	} else {
+		close(lfd);
+		g->exact_sync_listen_fd = -1;
+	}
+}
+
+static bool
 guestd_init_virgl(struct guestd_state *g)
 {
 	struct virgl_funcs *v = &g->virgl;
@@ -2731,7 +2833,19 @@ guestd_init_virgl(struct guestd_state *g)
 	int flags = VIRGL_RENDERER_VENUS | VIRGL_RENDERER_NO_VIRGL
 		| VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_USE_EXTERNAL_BLOB
 		| VIRGL_RENDERER_THREAD_SYNC;
-	if (v->init(g, flags, &cbs) != 0)
+	const char *hook_path = "/lib/libvenus_sync_hook.so";
+	bool used_hook = false;
+	if (access(hook_path, R_OK) == 0) {
+		guestd_start_exact_sync_server(g);
+		if (g->exact_sync_thread_started) {
+			setenv("LD_PRELOAD", hook_path, 1);
+			used_hook = true;
+		}
+	}
+	int init_rc = v->init(g, flags, &cbs);
+	if (used_hook)
+		unsetenv("LD_PRELOAD");
+	if (init_rc != 0)
 		goto fail;
 
 	v->active = true;
@@ -3277,10 +3391,17 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	}
 	if (b->use_virgl && g->virgl.active) {
 		uint32_t vres = guestd_blob_virgl_id(b);
-		if (b->virgl_map != NULL && g->virgl.resource_unmap != NULL) {
+		pthread_mutex_lock(&g->exact_sync_lock);
+		bool had_map = (b->virgl_map != NULL);
+		b->virgl_map = NULL;
+		b->virgl_map_size = 0;
+		uint8_t *old_shadow = b->sync_shadow;
+		b->sync_shadow = NULL;
+		b->sync_shadow_size = 0;
+		pthread_mutex_unlock(&g->exact_sync_lock);
+		free(old_shadow);
+		if (had_map && g->virgl.resource_unmap != NULL) {
 			(void)g->virgl.resource_unmap(vres);
-			b->virgl_map = NULL;
-			b->virgl_map_size = 0;
 		}
 		if (b->ctx_id != 0) {
 			g->virgl.ctx_detach_resource(
@@ -3289,6 +3410,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 		}
 		g->virgl.resource_unref(vres);
 	}
+	pthread_mutex_lock(&g->exact_sync_lock);
 	b->virgl_map = NULL;
 	b->virgl_map_size = 0;
 	if (b->sync_shadow != NULL) {
@@ -3299,6 +3421,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	b->use_virgl = false;
 	b->scanout_token = 0;
 	b->in_use = false;
+	pthread_mutex_unlock(&g->exact_sync_lock);
 }
 
 
@@ -3638,7 +3761,7 @@ guestd_handle_gpu_policy(struct guestd_state *g,
 
 
 static bool
-guestd_sync_exact_host3d_blobs(struct guestd_state *g, uint32_t ch_filter,
+guestd_sync_exact_host3d_blobs_locked(struct guestd_state *g, uint32_t ch_filter,
 	uint32_t ctx_filter, bool prefer_to_device)
 {
 	bool any_active = false;
@@ -3727,6 +3850,16 @@ guestd_sync_exact_host3d_blobs(struct guestd_state *g, uint32_t ch_filter,
 		}
 	}
 	return any_active;
+}
+
+static bool
+guestd_sync_exact_host3d_blobs(struct guestd_state *g, uint32_t ch_filter,
+	uint32_t ctx_filter, bool prefer_to_device)
+{
+	pthread_mutex_lock(&g->exact_sync_lock);
+	bool any = guestd_sync_exact_host3d_blobs_locked(g, ch_filter, ctx_filter, prefer_to_device);
+	pthread_mutex_unlock(&g->exact_sync_lock);
+	return any;
 }
 
 static void
@@ -4179,27 +4312,33 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 							uint64_t vsize = 0;
 							if (g->virgl.resource_map(vres, &vmap, &vsize) == 0) {
 								if (vmap != NULL && vsize >= cmd.size) {
-									slot->virgl_map = vmap;
-									slot->virgl_map_size = vsize;
 									uint32_t mi = 0;
 									if (g->virgl.resource_get_map_info != NULL &&
 									    g->virgl.resource_get_map_info(vres, &mi) == 0)
-										slot->virgl_map_info = mi & 0x0FU;
+										mi &= 0x0FU;
+									uint8_t *sh = NULL;
+									size_t sh_size = 0;
 									if (exact_res_id && !detached &&
 									    cmd.size > 0 && cmd.size <= (16ULL << 20) &&
 									    guestd_shm_range_valid(g, cmd.shm_offset, cmd.size)) {
-										uint8_t *sh = (uint8_t *)calloc(1, (size_t)cmd.size);
+										sh = (uint8_t *)calloc(1, (size_t)cmd.size);
 										if (sh != NULL) {
-											if (slot->virgl_map_info == 0U || slot->virgl_map_info == 1U) {
+											if (mi == 0U || mi == 1U) {
 												memcpy(sh, vmap, (size_t)cmd.size);
 												memcpy(g->shm_base + cmd.shm_offset, vmap, (size_t)cmd.size);
 											} else {
 												memset(g->shm_base + cmd.shm_offset, 0, (size_t)cmd.size);
 											}
-											slot->sync_shadow = sh;
-											slot->sync_shadow_size = (size_t)cmd.size;
+											sh_size = (size_t)cmd.size;
 										}
 									}
+									pthread_mutex_lock(&g->exact_sync_lock);
+									slot->virgl_map = vmap;
+									slot->virgl_map_size = vsize;
+									slot->virgl_map_info = mi;
+									slot->sync_shadow = sh;
+									slot->sync_shadow_size = sh_size;
+									pthread_mutex_unlock(&g->exact_sync_lock);
 								} else if (g->virgl.resource_unmap != NULL) {
 									(void)g->virgl.resource_unmap(vres);
 								}
@@ -5968,13 +6107,15 @@ run_event_loop(struct guestd_state *g)
 				}
 			}
 			g->virgl.poll();
-			static uint64_t last_exact_readback_ns = 0;
-			uint64_t now_sync_ns = monotonic_ns();
-			if (now_sync_ns - last_exact_readback_ns >= 1ULL * 1000000ULL) {
-				exact_blobs_active = guestd_sync_exact_host3d_blobs(g, 0xFFFFFFFFU, 0, false);
-				last_exact_readback_ns = now_sync_ns;
-			} else {
-				exact_blobs_active = guestd_sync_exact_host3d_blobs(g, 0xFFFFFFFFU, 0, true);
+			if (!g->exact_sync_thread_started) {
+				static uint64_t last_exact_readback_ns = 0;
+				uint64_t now_sync_ns = monotonic_ns();
+				if (now_sync_ns - last_exact_readback_ns >= 1ULL * 1000000ULL) {
+					exact_blobs_active = guestd_sync_exact_host3d_blobs(g, 0xFFFFFFFFU, 0, false);
+					last_exact_readback_ns = now_sync_ns;
+				} else {
+					exact_blobs_active = guestd_sync_exact_host3d_blobs(g, 0xFFFFFFFFU, 0, true);
+				}
 			}
 		}
 
@@ -6172,6 +6313,8 @@ main(int argc, char **argv)
 	g.rr_next_ch = 1U;
 	pthread_mutex_init(&g.bar0_lock, NULL);
 	pthread_mutex_init(&g.vk_lock, NULL);
+	pthread_mutex_init(&g.exact_sync_lock, NULL);
+	g.exact_sync_listen_fd = -1;
 	for (uint32_t i = 0; i < VENUS_MAX_CHANNELS; i++) {
 		g.channels[i].channel_id = i;
 		g.channels[i].shm_fd = -1;

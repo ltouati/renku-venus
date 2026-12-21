@@ -1,0 +1,230 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * libvenus_sync_hook.so — Lightweight LD_PRELOAD Vulkan interposer for
+ * virgl_render_server inside the Renku Venus gpu_microvm.
+ *
+ * Synchronizes nested VirtIO-GPU HOST3D shadow blobs with venus_guestd over an
+ * abstract AF_UNIX socket strictly BEFORE vkQueueSubmit / vkQueueSubmit2 and
+ * strictly AFTER vkWaitForFences / vkGetFenceStatus(VK_SUCCESS) /
+ * vkQueueWaitIdle / vkDeviceWaitIdle. This eliminates 1-frame UBO/staging
+ * upload races and mid-copy glReadPixels tearing without stalling the Venus
+ * command ring.
+ */
+
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+typedef void (*PFN_vkVoidFunction)(void);
+typedef PFN_vkVoidFunction (*PFN_vkGetInstanceProcAddr)(void *instance, const char *pName);
+typedef PFN_vkVoidFunction (*PFN_vkGetDeviceProcAddr)(void *device, const char *pName);
+
+typedef int32_t (*PFN_vkQueueSubmit)(void *queue, uint32_t submitCount,
+	const void *pSubmits, uint64_t fence);
+typedef int32_t (*PFN_vkQueueSubmit2)(void *queue, uint32_t submitCount,
+	const void *pSubmits, uint64_t fence);
+typedef int32_t (*PFN_vkWaitForFences)(void *device, uint32_t fenceCount,
+	const uint64_t *pFences, uint32_t waitAll, uint64_t timeout);
+typedef int32_t (*PFN_vkGetFenceStatus)(void *device, uint64_t fence);
+typedef int32_t (*PFN_vkQueueWaitIdle)(void *queue);
+typedef int32_t (*PFN_vkDeviceWaitIdle)(void *device);
+typedef int32_t (*PFN_vkWaitSemaphores)(void *device, const void *pWaitInfo, uint64_t timeout);
+
+static PFN_vkGetInstanceProcAddr g_real_gipa = NULL;
+static PFN_vkGetDeviceProcAddr g_real_gdpa = NULL;
+static PFN_vkQueueSubmit g_real_queue_submit = NULL;
+static PFN_vkQueueSubmit2 g_real_queue_submit2 = NULL;
+static PFN_vkWaitForFences g_real_wait_fences = NULL;
+static PFN_vkGetFenceStatus g_real_get_fence_status = NULL;
+static PFN_vkQueueWaitIdle g_real_queue_wait_idle = NULL;
+static PFN_vkDeviceWaitIdle g_real_device_wait_idle = NULL;
+static PFN_vkWaitSemaphores g_real_wait_semaphores = NULL;
+
+static pthread_mutex_t g_sock_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_sync_fd = -1;
+static pid_t g_sync_pid = 0;
+
+static void
+sync_barrier(char op)
+{
+	const char *sock_name = getenv("RENKU_VENUS_SYNC_SOCK");
+	if (sock_name == NULL || sock_name[0] == '\0')
+		return;
+
+	pthread_mutex_lock(&g_sock_lock);
+	pid_t me = getpid();
+	if (g_sync_fd >= 0 && g_sync_pid != me) {
+		close(g_sync_fd);
+		g_sync_fd = -1;
+	}
+	if (g_sync_fd < 0) {
+		int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd >= 0) {
+			struct sockaddr_un addr;
+			memset(&addr, 0, sizeof(addr));
+			addr.sun_family = AF_UNIX;
+			size_t nlen = strlen(sock_name);
+			if (nlen > sizeof(addr.sun_path) - 2U)
+				nlen = sizeof(addr.sun_path) - 2U;
+			addr.sun_path[0] = '\0';
+			memcpy(addr.sun_path + 1, sock_name, nlen);
+			socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1U + nlen);
+			if (connect(fd, (const struct sockaddr *)&addr, alen) == 0) {
+				g_sync_fd = fd;
+				g_sync_pid = me;
+			} else {
+				close(fd);
+			}
+		}
+	}
+	if (g_sync_fd >= 0) {
+		ssize_t w;
+		do {
+			w = send(g_sync_fd, &op, 1, MSG_NOSIGNAL);
+		} while (w < 0 && errno == EINTR);
+		if (w == 1) {
+			char ack = 0;
+			ssize_t r;
+			do {
+				r = recv(g_sync_fd, &ack, 1, 0);
+			} while (r < 0 && errno == EINTR);
+			if (r != 1) {
+				close(g_sync_fd);
+				g_sync_fd = -1;
+			}
+		} else {
+			close(g_sync_fd);
+			g_sync_fd = -1;
+		}
+	}
+	pthread_mutex_unlock(&g_sock_lock);
+}
+
+static int32_t
+hook_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence)
+{
+	sync_barrier('U');
+	return g_real_queue_submit(queue, submitCount, pSubmits, fence);
+}
+
+static int32_t
+hook_vkQueueSubmit2(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence)
+{
+	sync_barrier('U');
+	return g_real_queue_submit2(queue, submitCount, pSubmits, fence);
+}
+
+static int32_t
+hook_vkWaitForFences(void *device, uint32_t fenceCount, const uint64_t *pFences,
+	uint32_t waitAll, uint64_t timeout)
+{
+	int32_t r = g_real_wait_fences(device, fenceCount, pFences, waitAll, timeout);
+	if (r == 0)
+		sync_barrier('R');
+	return r;
+}
+
+static int32_t
+hook_vkGetFenceStatus(void *device, uint64_t fence)
+{
+	int32_t r = g_real_get_fence_status(device, fence);
+	if (r == 0)
+		sync_barrier('R');
+	return r;
+}
+
+static int32_t
+hook_vkQueueWaitIdle(void *queue)
+{
+	int32_t r = g_real_queue_wait_idle(queue);
+	if (r == 0)
+		sync_barrier('R');
+	return r;
+}
+
+static int32_t
+hook_vkDeviceWaitIdle(void *device)
+{
+	int32_t r = g_real_device_wait_idle(device);
+	if (r == 0)
+		sync_barrier('R');
+	return r;
+}
+
+static int32_t
+hook_vkWaitSemaphores(void *device, const void *pWaitInfo, uint64_t timeout)
+{
+	int32_t r = g_real_wait_semaphores(device, pWaitInfo, timeout);
+	if (r == 0)
+		sync_barrier('R');
+	return r;
+}
+
+static PFN_vkVoidFunction
+wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
+{
+	if (fn == NULL || pName == NULL)
+		return fn;
+	if (strcmp(pName, "vkQueueSubmit") == 0) {
+		g_real_queue_submit = (PFN_vkQueueSubmit)fn;
+		return (PFN_vkVoidFunction)hook_vkQueueSubmit;
+	}
+	if (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0) {
+		g_real_queue_submit2 = (PFN_vkQueueSubmit2)fn;
+		return (PFN_vkVoidFunction)hook_vkQueueSubmit2;
+	}
+	if (strcmp(pName, "vkWaitForFences") == 0) {
+		g_real_wait_fences = (PFN_vkWaitForFences)fn;
+		return (PFN_vkVoidFunction)hook_vkWaitForFences;
+	}
+	if (strcmp(pName, "vkGetFenceStatus") == 0) {
+		g_real_get_fence_status = (PFN_vkGetFenceStatus)fn;
+		return (PFN_vkVoidFunction)hook_vkGetFenceStatus;
+	}
+	if (strcmp(pName, "vkQueueWaitIdle") == 0) {
+		g_real_queue_wait_idle = (PFN_vkQueueWaitIdle)fn;
+		return (PFN_vkVoidFunction)hook_vkQueueWaitIdle;
+	}
+	if (strcmp(pName, "vkDeviceWaitIdle") == 0) {
+		g_real_device_wait_idle = (PFN_vkDeviceWaitIdle)fn;
+		return (PFN_vkVoidFunction)hook_vkDeviceWaitIdle;
+	}
+	if (strcmp(pName, "vkWaitSemaphores") == 0 || strcmp(pName, "vkWaitSemaphoresKHR") == 0) {
+		g_real_wait_semaphores = (PFN_vkWaitSemaphores)fn;
+		return (PFN_vkVoidFunction)hook_vkWaitSemaphores;
+	}
+	return fn;
+}
+
+static PFN_vkVoidFunction
+hook_vkGetDeviceProcAddr(void *device, const char *pName)
+{
+	PFN_vkVoidFunction fn = g_real_gdpa(device, pName);
+	return wrap_device_proc(pName, fn);
+}
+
+__attribute__((visibility("default")))
+PFN_vkVoidFunction
+vkGetInstanceProcAddr(void *instance, const char *pName)
+{
+	if (g_real_gipa == NULL)
+		g_real_gipa = (PFN_vkGetInstanceProcAddr)dlsym(RTLD_NEXT, "vkGetInstanceProcAddr");
+	if (g_real_gipa == NULL)
+		return NULL;
+	PFN_vkVoidFunction fn = g_real_gipa(instance, pName);
+	if (fn == NULL || pName == NULL)
+		return fn;
+	if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+		g_real_gdpa = (PFN_vkGetDeviceProcAddr)fn;
+		return (PFN_vkVoidFunction)hook_vkGetDeviceProcAddr;
+	}
+	return wrap_device_proc(pName, fn);
+}

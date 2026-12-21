@@ -85,13 +85,15 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 chmod 0755 "$STAGE"
 
-make -C "$SCRIPT_DIR" venus_guestd
+make -C "$SCRIPT_DIR" venus_guestd libvenus_sync_hook.so
 
 mkdir -p "$STAGE/bin" "$STAGE/dev" "$STAGE/proc" "$STAGE/sys" "$STAGE/tmp" \
 	"$STAGE/lib" "$STAGE/lib64" "$STAGE/usr/lib" "$STAGE/etc/vulkan/icd.d"
 
 cp "$SCRIPT_DIR/venus_guestd" "$STAGE/bin/venus_guestd"
 chmod 0755 "$STAGE/bin/venus_guestd"
+cp "$SCRIPT_DIR/libvenus_sync_hook.so" "$STAGE/lib/libvenus_sync_hook.so"
+chmod 0755 "$STAGE/lib/libvenus_sync_hook.so"
 
 copy_with_deps() {
 	bin="$1"

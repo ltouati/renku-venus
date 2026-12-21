@@ -7,7 +7,7 @@ HARDEN_LDFLAGS = -pie -Wl,-z,relro,-z,now
 CFLAGS ?= -O2 -Wall -Wextra -std=c11 -I../include $(HARDEN_CFLAGS)
 LDFLAGS ?= $(HARDEN_LDFLAGS) -ldl -lpthread -lm
 
-all: venus_guestd guest_init
+all: venus_guestd guest_init libvenus_sync_hook.so
 
 VENUS_HEADERS = $(wildcard ../include/graphics/venus/*.h)
 AUDIO_ROUTE_TEST = ../tests/venus_audio_route_test.c
@@ -21,6 +21,9 @@ venus_guestd: venus_guestd.c $(wildcard venus_*.h) $(VENUS_HEADERS)
 libvenus_vaapi.so: venus_vaapi_helper.c venus_vaapi_abi.h $(VENUS_HEADERS)
 	$(CC) -O2 -Wall -Wextra -std=c11 -I../include -march=x86-64 -mno-avx -mno-avx2 -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -shared -fPIC -fvisibility=hidden $(VAAPI_CFLAGS) -o $@ venus_vaapi_helper.c -Wl,-z,relro,-z,now $(VAAPI_LIBS)
 
+libvenus_sync_hook.so: venus_sync_hook.c
+	$(CC) -O2 -Wall -Wextra -Werror -std=c11 -march=x86-64 -mno-avx -mno-avx2 -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -shared -fPIC -fvisibility=hidden -o $@ venus_sync_hook.c -Wl,-z,relro,-z,now -ldl -lpthread
+
 guest_init: guest_init.c
 	$(CC) -O2 -Wall -Wextra -Werror -std=c11 -march=x86-64 -mno-avx -mno-avx2 -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -static -o $@ guest_init.c
 
@@ -31,6 +34,6 @@ check: venus_audio_route_test
 	./venus_audio_route_test
 
 clean:
-	rm -f venus_guestd guest_init libvenus_vaapi.so venus_audio_route_test
+	rm -f venus_guestd guest_init libvenus_vaapi.so libvenus_sync_hook.so venus_audio_route_test
 
 .PHONY: all check clean
