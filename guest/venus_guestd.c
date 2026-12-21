@@ -3685,22 +3685,12 @@ guestd_sync_exact_host3d_blobs(struct guestd_state *g, uint32_t ch_filter,
 			uint8_t *sp = shm_base + off;
 			uint8_t *gp = gpu_base + off;
 			uint8_t *rp = ref_base + off;
-			if (can_read_gpu && memcmp(gp, rp, len) != 0) {
-				/* Coalesce contiguous GPU-dirty pages into one memcpy to minimize tearing. */
-				uint64_t run_end = off + len;
-				while (run_end < b->size) {
-					size_t nlen = (b->size - run_end < 4096ULL)
-						? (size_t)(b->size - run_end) : 4096U;
-					if (memcmp(gpu_base + run_end, ref_base + run_end, nlen) == 0)
-						break;
-					run_end += nlen;
-				}
-				size_t rlen = (size_t)(run_end - off);
-				memcpy(sp, gp, rlen);
-				memcpy(rp, gp, rlen);
-				off = run_end;
-				continue;
-			}
+			/*
+			 * Always check guest->GPU (shm_dirty) BEFORE GPU->guest
+			 * (gpu_dirty) so a guest CPU upload into a suballocated
+			 * HOST_CACHED staging buffer can never be clobbered by
+			 * stale GPU data from a previous readback on the same page.
+			 */
 			if (memcmp(sp, rp, len) != 0) {
 				uint64_t run_end = off + len;
 				while (run_end < b->size) {
@@ -3713,6 +3703,23 @@ guestd_sync_exact_host3d_blobs(struct guestd_state *g, uint32_t ch_filter,
 				size_t rlen = (size_t)(run_end - off);
 				memcpy(gp, sp, rlen);
 				memcpy(rp, sp, rlen);
+				off = run_end;
+				continue;
+			}
+			if (can_read_gpu && memcmp(gp, rp, len) != 0) {
+				/* Coalesce contiguous GPU-dirty (and guest-clean) pages into one memcpy. */
+				uint64_t run_end = off + len;
+				while (run_end < b->size) {
+					size_t nlen = (b->size - run_end < 4096ULL)
+						? (size_t)(b->size - run_end) : 4096U;
+					if (memcmp(shm_base + run_end, ref_base + run_end, nlen) != 0 ||
+					    memcmp(gpu_base + run_end, ref_base + run_end, nlen) == 0)
+						break;
+					run_end += nlen;
+				}
+				size_t rlen = (size_t)(run_end - off);
+				memcpy(sp, gp, rlen);
+				memcpy(rp, gp, rlen);
 				off = run_end;
 				continue;
 			}
@@ -5963,7 +5970,7 @@ run_event_loop(struct guestd_state *g)
 			g->virgl.poll();
 			static uint64_t last_exact_readback_ns = 0;
 			uint64_t now_sync_ns = monotonic_ns();
-			if (now_sync_ns - last_exact_readback_ns >= 4ULL * 1000000ULL) {
+			if (now_sync_ns - last_exact_readback_ns >= 1ULL * 1000000ULL) {
 				exact_blobs_active = guestd_sync_exact_host3d_blobs(g, 0xFFFFFFFFU, 0, false);
 				last_exact_readback_ns = now_sync_ns;
 			} else {
@@ -6058,7 +6065,7 @@ run_event_loop(struct guestd_state *g)
 					}
 				}
 			}
-			int poll_ms = exact_blobs_active ? 2 : ((drm_idx >= 0) ? 20 : 250);
+			int poll_ms = exact_blobs_active ? 1 : ((drm_idx >= 0) ? 20 : 250);
 			int prc = poll(pfds, nfds, poll_ms);
 			if (prc > 0) {
 				if ((pfds[0].revents & POLLIN) != 0) {
