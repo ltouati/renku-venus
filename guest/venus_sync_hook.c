@@ -139,12 +139,14 @@ sync_barrier(char op)
 static int32_t
 hook_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence)
 {
+	PFN_vkQueueSubmit real_fn = __atomic_load_n(&g_real_queue_submit, __ATOMIC_ACQUIRE);
+	PFN_vkQueueWaitIdle real_wait = __atomic_load_n(&g_real_queue_wait_idle, __ATOMIC_ACQUIRE);
 	uint32_t need_r = (submitCount > 0)
 		? __atomic_exchange_n(&g_pending_readback, 0U, __ATOMIC_ACQ_REL) : 0U;
 	sync_barrier('U');
-	int32_t r = g_real_queue_submit(queue, submitCount, pSubmits, fence);
-	if (r == 0 && need_r != 0U && g_real_queue_wait_idle != NULL) {
-		(void)g_real_queue_wait_idle(queue);
+	int32_t r = real_fn(queue, submitCount, pSubmits, fence);
+	if (r == 0 && need_r != 0U && real_wait != NULL) {
+		(void)real_wait(queue);
 		sync_barrier('R');
 	}
 	return r;
@@ -153,12 +155,14 @@ hook_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint
 static int32_t
 hook_vkQueueSubmit2(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence)
 {
+	PFN_vkQueueSubmit2 real_fn = __atomic_load_n(&g_real_queue_submit2, __ATOMIC_ACQUIRE);
+	PFN_vkQueueWaitIdle real_wait = __atomic_load_n(&g_real_queue_wait_idle, __ATOMIC_ACQUIRE);
 	uint32_t need_r = (submitCount > 0)
 		? __atomic_exchange_n(&g_pending_readback, 0U, __ATOMIC_ACQ_REL) : 0U;
 	sync_barrier('U');
-	int32_t r = g_real_queue_submit2(queue, submitCount, pSubmits, fence);
-	if (r == 0 && need_r != 0U && g_real_queue_wait_idle != NULL) {
-		(void)g_real_queue_wait_idle(queue);
+	int32_t r = real_fn(queue, submitCount, pSubmits, fence);
+	if (r == 0 && need_r != 0U && real_wait != NULL) {
+		(void)real_wait(queue);
 		sync_barrier('R');
 	}
 	return r;
@@ -168,22 +172,27 @@ static void
 hook_vkCmdCopyImageToBuffer(void *cmdBuf, uint64_t srcImage, uint32_t srcLayout,
 	uint64_t dstBuffer, uint32_t regionCount, const void *pRegions)
 {
+	PFN_vkCmdCopyImageToBuffer real_fn =
+		__atomic_load_n(&g_real_cmd_copy_img_to_buf, __ATOMIC_ACQUIRE);
 	__atomic_store_n(&g_pending_readback, 1U, __ATOMIC_RELEASE);
-	g_real_cmd_copy_img_to_buf(cmdBuf, srcImage, srcLayout, dstBuffer, regionCount, pRegions);
+	real_fn(cmdBuf, srcImage, srcLayout, dstBuffer, regionCount, pRegions);
 }
 
 static void
 hook_vkCmdCopyImageToBuffer2(void *cmdBuf, const void *pCopyInfo)
 {
+	PFN_vkCmdCopyImageToBuffer2 real_fn =
+		__atomic_load_n(&g_real_cmd_copy_img_to_buf2, __ATOMIC_ACQUIRE);
 	__atomic_store_n(&g_pending_readback, 1U, __ATOMIC_RELEASE);
-	g_real_cmd_copy_img_to_buf2(cmdBuf, pCopyInfo);
+	real_fn(cmdBuf, pCopyInfo);
 }
 
 static int32_t
 hook_vkWaitForFences(void *device, uint32_t fenceCount, const uint64_t *pFences,
 	uint32_t waitAll, uint64_t timeout)
 {
-	int32_t r = g_real_wait_fences(device, fenceCount, pFences, waitAll, timeout);
+	PFN_vkWaitForFences real_fn = __atomic_load_n(&g_real_wait_fences, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(device, fenceCount, pFences, waitAll, timeout);
 	if (r == 0)
 		sync_barrier('R');
 	return r;
@@ -192,7 +201,8 @@ hook_vkWaitForFences(void *device, uint32_t fenceCount, const uint64_t *pFences,
 static int32_t
 hook_vkGetFenceStatus(void *device, uint64_t fence)
 {
-	int32_t r = g_real_get_fence_status(device, fence);
+	PFN_vkGetFenceStatus real_fn = __atomic_load_n(&g_real_get_fence_status, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(device, fence);
 	if (r == 0)
 		sync_barrier('R');
 	return r;
@@ -201,7 +211,8 @@ hook_vkGetFenceStatus(void *device, uint64_t fence)
 static int32_t
 hook_vkQueueWaitIdle(void *queue)
 {
-	int32_t r = g_real_queue_wait_idle(queue);
+	PFN_vkQueueWaitIdle real_fn = __atomic_load_n(&g_real_queue_wait_idle, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(queue);
 	if (r == 0)
 		sync_barrier('R');
 	return r;
@@ -210,7 +221,8 @@ hook_vkQueueWaitIdle(void *queue)
 static int32_t
 hook_vkDeviceWaitIdle(void *device)
 {
-	int32_t r = g_real_device_wait_idle(device);
+	PFN_vkDeviceWaitIdle real_fn = __atomic_load_n(&g_real_device_wait_idle, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(device);
 	if (r == 0)
 		sync_barrier('R');
 	return r;
@@ -219,7 +231,8 @@ hook_vkDeviceWaitIdle(void *device)
 static int32_t
 hook_vkWaitSemaphores(void *device, const void *pWaitInfo, uint64_t timeout)
 {
-	int32_t r = g_real_wait_semaphores(device, pWaitInfo, timeout);
+	PFN_vkWaitSemaphores real_fn = __atomic_load_n(&g_real_wait_semaphores, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(device, pWaitInfo, timeout);
 	if (r == 0)
 		sync_barrier('R');
 	return r;
@@ -228,7 +241,9 @@ hook_vkWaitSemaphores(void *device, const void *pWaitInfo, uint64_t timeout)
 static int32_t
 hook_vkGetSemaphoreCounterValue(void *device, uint64_t semaphore, uint64_t *pValue)
 {
-	int32_t r = g_real_get_sem_value(device, semaphore, pValue);
+	PFN_vkGetSemaphoreCounterValue real_fn =
+		__atomic_load_n(&g_real_get_sem_value, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(device, semaphore, pValue);
 	if (r == 0 && pValue != NULL) {
 		uint64_t val = *pValue;
 		int need_sync = 1;
@@ -267,7 +282,9 @@ static int32_t
 hook_vkInvalidateMappedMemoryRanges(void *device, uint32_t memoryRangeCount,
 	const void *pMemoryRanges)
 {
-	int32_t r = g_real_invalidate_mapped(device, memoryRangeCount, pMemoryRanges);
+	PFN_vkInvalidateMappedMemoryRanges real_fn =
+		__atomic_load_n(&g_real_invalidate_mapped, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(device, memoryRangeCount, pMemoryRanges);
 	if (r == 0)
 		sync_barrier('R');
 	return r;
@@ -276,7 +293,8 @@ hook_vkInvalidateMappedMemoryRanges(void *device, uint32_t memoryRangeCount,
 static int32_t
 hook_vkGetFenceFdKHR(void *device, const void *pGetFdInfo, int *pFd)
 {
-	int32_t r = g_real_get_fence_fd(device, pGetFdInfo, pFd);
+	PFN_vkGetFenceFdKHR real_fn = __atomic_load_n(&g_real_get_fence_fd, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(device, pGetFdInfo, pFd);
 	if (r == 0 && pFd != NULL && *pFd >= 0 && *pFd < 4096)
 		__atomic_store_n(&g_sync_fds[*pFd], 1U, __ATOMIC_RELEASE);
 	return r;
@@ -285,7 +303,8 @@ hook_vkGetFenceFdKHR(void *device, const void *pGetFdInfo, int *pFd)
 static int32_t
 hook_vkGetSemaphoreFdKHR(void *device, const void *pGetFdInfo, int *pFd)
 {
-	int32_t r = g_real_get_sem_fd(device, pGetFdInfo, pFd);
+	PFN_vkGetSemaphoreFdKHR real_fn = __atomic_load_n(&g_real_get_sem_fd, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(device, pGetFdInfo, pFd);
 	if (r == 0 && pFd != NULL && *pFd >= 0 && *pFd < 4096)
 		__atomic_store_n(&g_sync_fds[*pFd], 1U, __ATOMIC_RELEASE);
 	return r;
@@ -299,6 +318,10 @@ poll(struct pollfd *fds, nfds_t nfds, int timeout)
 	if (real_fn == NULL) {
 		real_fn = (PFN_poll)dlsym(RTLD_NEXT, "poll");
 		__atomic_store_n(&g_real_poll, real_fn, __ATOMIC_RELEASE);
+	}
+	if (real_fn == NULL) {
+		errno = ENOSYS;
+		return -1;
 	}
 	int r = real_fn(fds, nfds, timeout);
 	if (r > 0 && fds != NULL) {
@@ -328,6 +351,10 @@ close(int fd)
 		real_fn = (PFN_close)dlsym(RTLD_NEXT, "close");
 		__atomic_store_n(&g_real_close, real_fn, __ATOMIC_RELEASE);
 	}
+	if (real_fn == NULL) {
+		errno = ENOSYS;
+		return -1;
+	}
 	return real_fn(fd);
 }
 
@@ -337,57 +364,57 @@ wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 	if (fn == NULL || pName == NULL)
 		return fn;
 	if (strcmp(pName, "vkQueueSubmit") == 0) {
-		g_real_queue_submit = (PFN_vkQueueSubmit)fn;
+		__atomic_store_n(&g_real_queue_submit, (PFN_vkQueueSubmit)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkQueueSubmit;
 	}
 	if (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0) {
-		g_real_queue_submit2 = (PFN_vkQueueSubmit2)fn;
+		__atomic_store_n(&g_real_queue_submit2, (PFN_vkQueueSubmit2)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkQueueSubmit2;
 	}
 	if (strcmp(pName, "vkWaitForFences") == 0) {
-		g_real_wait_fences = (PFN_vkWaitForFences)fn;
+		__atomic_store_n(&g_real_wait_fences, (PFN_vkWaitForFences)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkWaitForFences;
 	}
 	if (strcmp(pName, "vkGetFenceStatus") == 0) {
-		g_real_get_fence_status = (PFN_vkGetFenceStatus)fn;
+		__atomic_store_n(&g_real_get_fence_status, (PFN_vkGetFenceStatus)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkGetFenceStatus;
 	}
 	if (strcmp(pName, "vkQueueWaitIdle") == 0) {
-		g_real_queue_wait_idle = (PFN_vkQueueWaitIdle)fn;
+		__atomic_store_n(&g_real_queue_wait_idle, (PFN_vkQueueWaitIdle)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkQueueWaitIdle;
 	}
 	if (strcmp(pName, "vkDeviceWaitIdle") == 0) {
-		g_real_device_wait_idle = (PFN_vkDeviceWaitIdle)fn;
+		__atomic_store_n(&g_real_device_wait_idle, (PFN_vkDeviceWaitIdle)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkDeviceWaitIdle;
 	}
 	if (strcmp(pName, "vkWaitSemaphores") == 0 || strcmp(pName, "vkWaitSemaphoresKHR") == 0) {
-		g_real_wait_semaphores = (PFN_vkWaitSemaphores)fn;
+		__atomic_store_n(&g_real_wait_semaphores, (PFN_vkWaitSemaphores)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkWaitSemaphores;
 	}
 	if (strcmp(pName, "vkGetSemaphoreCounterValue") == 0 ||
 	    strcmp(pName, "vkGetSemaphoreCounterValueKHR") == 0) {
-		g_real_get_sem_value = (PFN_vkGetSemaphoreCounterValue)fn;
+		__atomic_store_n(&g_real_get_sem_value, (PFN_vkGetSemaphoreCounterValue)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkGetSemaphoreCounterValue;
 	}
 	if (strcmp(pName, "vkInvalidateMappedMemoryRanges") == 0) {
-		g_real_invalidate_mapped = (PFN_vkInvalidateMappedMemoryRanges)fn;
+		__atomic_store_n(&g_real_invalidate_mapped, (PFN_vkInvalidateMappedMemoryRanges)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkInvalidateMappedMemoryRanges;
 	}
 	if (strcmp(pName, "vkGetFenceFdKHR") == 0) {
-		g_real_get_fence_fd = (PFN_vkGetFenceFdKHR)fn;
+		__atomic_store_n(&g_real_get_fence_fd, (PFN_vkGetFenceFdKHR)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkGetFenceFdKHR;
 	}
 	if (strcmp(pName, "vkGetSemaphoreFdKHR") == 0) {
-		g_real_get_sem_fd = (PFN_vkGetSemaphoreFdKHR)fn;
+		__atomic_store_n(&g_real_get_sem_fd, (PFN_vkGetSemaphoreFdKHR)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkGetSemaphoreFdKHR;
 	}
 	if (strcmp(pName, "vkCmdCopyImageToBuffer") == 0) {
-		g_real_cmd_copy_img_to_buf = (PFN_vkCmdCopyImageToBuffer)fn;
+		__atomic_store_n(&g_real_cmd_copy_img_to_buf, (PFN_vkCmdCopyImageToBuffer)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkCmdCopyImageToBuffer;
 	}
 	if (strcmp(pName, "vkCmdCopyImageToBuffer2") == 0 ||
 	    strcmp(pName, "vkCmdCopyImageToBuffer2KHR") == 0) {
-		g_real_cmd_copy_img_to_buf2 = (PFN_vkCmdCopyImageToBuffer2)fn;
+		__atomic_store_n(&g_real_cmd_copy_img_to_buf2, (PFN_vkCmdCopyImageToBuffer2)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkCmdCopyImageToBuffer2;
 	}
 	return fn;
@@ -396,7 +423,10 @@ wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 static PFN_vkVoidFunction
 hook_vkGetDeviceProcAddr(void *device, const char *pName)
 {
-	PFN_vkVoidFunction fn = g_real_gdpa(device, pName);
+	PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&g_real_gdpa, __ATOMIC_ACQUIRE);
+	if (real_gdpa == NULL)
+		return NULL;
+	PFN_vkVoidFunction fn = real_gdpa(device, pName);
 	return wrap_device_proc(pName, fn);
 }
 
@@ -404,15 +434,18 @@ __attribute__((visibility("default")))
 PFN_vkVoidFunction
 vkGetInstanceProcAddr(void *instance, const char *pName)
 {
-	if (g_real_gipa == NULL)
-		g_real_gipa = (PFN_vkGetInstanceProcAddr)dlsym(RTLD_NEXT, "vkGetInstanceProcAddr");
-	if (g_real_gipa == NULL)
+	PFN_vkGetInstanceProcAddr real_gipa = __atomic_load_n(&g_real_gipa, __ATOMIC_ACQUIRE);
+	if (real_gipa == NULL) {
+		real_gipa = (PFN_vkGetInstanceProcAddr)dlsym(RTLD_NEXT, "vkGetInstanceProcAddr");
+		__atomic_store_n(&g_real_gipa, real_gipa, __ATOMIC_RELEASE);
+	}
+	if (real_gipa == NULL)
 		return NULL;
-	PFN_vkVoidFunction fn = g_real_gipa(instance, pName);
+	PFN_vkVoidFunction fn = real_gipa(instance, pName);
 	if (fn == NULL || pName == NULL)
 		return fn;
 	if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
-		g_real_gdpa = (PFN_vkGetDeviceProcAddr)fn;
+		__atomic_store_n(&g_real_gdpa, (PFN_vkGetDeviceProcAddr)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkGetDeviceProcAddr;
 	}
 	return wrap_device_proc(pName, fn);

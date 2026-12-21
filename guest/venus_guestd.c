@@ -1223,6 +1223,7 @@ struct guestd_state {
 	pthread_mutex_t bar0_lock;
 	pthread_mutex_t vk_lock;
 	pthread_mutex_t exact_sync_lock;
+	size_t sync_shadow_total_bytes;
 	int exact_sync_listen_fd;
 	pthread_t exact_sync_thread;
 	bool exact_sync_thread_started;
@@ -3403,6 +3404,10 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 		b->virgl_map = NULL;
 		b->virgl_map_size = 0;
 		uint8_t *old_shadow = b->sync_shadow;
+		if (g->sync_shadow_total_bytes >= b->sync_shadow_size)
+			g->sync_shadow_total_bytes -= b->sync_shadow_size;
+		else
+			g->sync_shadow_total_bytes = 0;
 		b->sync_shadow = NULL;
 		b->sync_shadow_size = 0;
 		pthread_mutex_unlock(&g->exact_sync_lock);
@@ -3421,6 +3426,10 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	b->virgl_map = NULL;
 	b->virgl_map_size = 0;
 	if (b->sync_shadow != NULL) {
+		if (g->sync_shadow_total_bytes >= b->sync_shadow_size)
+			g->sync_shadow_total_bytes -= b->sync_shadow_size;
+		else
+			g->sync_shadow_total_bytes = 0;
 		free(b->sync_shadow);
 		b->sync_shadow = NULL;
 		b->sync_shadow_size = 0;
@@ -4352,18 +4361,36 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 										mi &= 0x0FU;
 									uint8_t *sh = NULL;
 									size_t sh_size = 0;
+									const size_t k_max_total_shadow = 256U * 1024U * 1024U;
 									if (exact_res_id && !detached &&
 									    cmd.size > 0 && cmd.size <= (32ULL << 20) &&
 									    guestd_shm_range_valid(g, cmd.shm_offset, cmd.size)) {
-										sh = (uint8_t *)calloc(1, (size_t)cmd.size);
-										if (sh != NULL) {
-											if (mi == 0U || mi == 1U) {
-												memcpy(sh, vmap, (size_t)cmd.size);
-												memcpy(g->shm_base + cmd.shm_offset, vmap, (size_t)cmd.size);
+										bool budget_ok = false;
+										pthread_mutex_lock(&g->exact_sync_lock);
+										if (g->sync_shadow_total_bytes <= k_max_total_shadow &&
+										    (size_t)cmd.size <= k_max_total_shadow - g->sync_shadow_total_bytes) {
+											g->sync_shadow_total_bytes += (size_t)cmd.size;
+											budget_ok = true;
+										}
+										pthread_mutex_unlock(&g->exact_sync_lock);
+										if (budget_ok) {
+											sh = (uint8_t *)calloc(1, (size_t)cmd.size);
+											if (sh != NULL) {
+												if (mi == 0U || mi == 1U) {
+													memcpy(sh, vmap, (size_t)cmd.size);
+													memcpy(g->shm_base + cmd.shm_offset, vmap, (size_t)cmd.size);
+												} else {
+													memset(g->shm_base + cmd.shm_offset, 0, (size_t)cmd.size);
+												}
+												sh_size = (size_t)cmd.size;
 											} else {
-												memset(g->shm_base + cmd.shm_offset, 0, (size_t)cmd.size);
+												pthread_mutex_lock(&g->exact_sync_lock);
+												if (g->sync_shadow_total_bytes >= (size_t)cmd.size)
+													g->sync_shadow_total_bytes -= (size_t)cmd.size;
+												else
+													g->sync_shadow_total_bytes = 0;
+												pthread_mutex_unlock(&g->exact_sync_lock);
 											}
-											sh_size = (size_t)cmd.size;
 										}
 									}
 									pthread_mutex_lock(&g->exact_sync_lock);

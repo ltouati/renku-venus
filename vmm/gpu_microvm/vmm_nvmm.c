@@ -836,7 +836,7 @@ vm_pt_find_msix_exclusions(struct microvm_state *vm, uint32_t pt_handle,
 			break;
 		off = next;
 	}
-	if (msix_off == 0)
+	if (msix_off == 0 || msix_off > 0xF4U)
 		return;
 
 	uint32_t ctrl = 0, tbl_reg = 0, pba_reg = 0;
