@@ -41,8 +41,9 @@
 #define VENUS_YIELD_ITERS		16U
 #define VENUS_SPIN_ITERS		200U
 #define VENUS_MAX_CLIENT_SLOTS		4U
-#define VENUS_BAR4_DIRECT_MAX_BO	(4ULL << 20)
+#define VENUS_BAR4_DIRECT_MAX_BO	(8ULL << 20)
 #define VENUS_BAR4_HEADROOM_MIN		(12ULL << 20)
+#define VENUS_SHADOW_POOL_SIZE		(128ULL << 20)
 
 struct venus_client {
 	int ctrl_fd;
@@ -52,6 +53,12 @@ struct venus_client {
 #ifdef __HAIKU__
 	area_id cloned_area;
 #endif
+	void *shadow_pool_base;
+	uint64_t shadow_pool_size;
+#ifdef __HAIKU__
+	area_id shadow_pool_area;
+#endif
+	struct venus_shm_arena shadow_arena;
 	struct venus_shm_header *hdr;
 	struct venus_ring_view h2g;
 	struct venus_ring_view g2h;
@@ -603,6 +610,7 @@ venus_client_connect_ex(const char *socket_path, const char *client_name,
 	c->ctrl_fd = -1;
 #ifdef __HAIKU__
 	c->cloned_area = -1;
+	c->shadow_pool_area = -1;
 #endif
 	pthread_mutex_init(&c->lock, NULL);
 
@@ -856,6 +864,12 @@ venus_client_disconnect(struct venus_client *c)
 		return;
 
 #ifdef __HAIKU__
+	if (c->shadow_pool_area >= 0) {
+		delete_area(c->shadow_pool_area);
+		c->shadow_pool_area = -1;
+		c->shadow_pool_base = NULL;
+		c->shadow_pool_size = 0;
+	}
 	if (c->cloned_area >= 0) {
 		venus_active_area_unregister(c->cloned_area);
 		delete_area(c->cloned_area);
@@ -863,6 +877,11 @@ venus_client_disconnect(struct venus_client *c)
 		c->shm_base = NULL;
 	}
 #endif
+	if (c->shadow_pool_base != NULL && c->shadow_pool_size > 0) {
+		munmap(c->shadow_pool_base, (size_t)c->shadow_pool_size);
+		c->shadow_pool_base = NULL;
+		c->shadow_pool_size = 0;
+	}
 	if (c->shm_base != NULL) {
 		munmap(c->shm_base, (size_t)c->shm_size);
 		c->shm_base = NULL;
@@ -1095,10 +1114,76 @@ venus_client_blob_create_with_id(struct venus_client *c, uint32_t ctx_id,
 	 * window; spill larger or overflow BOs cleanly into host RAM.
 	 */
 	bool prefer_direct_bar4 = (want_host_shadow &&
+		(blob_flags & VENUS_BLOB_FLAG_MAPPABLE) != 0 &&
 		aligned_size <= VENUS_BAR4_DIRECT_MAX_BO &&
 		venus_arena_free_bytes(&c->arena) >= aligned_size + VENUS_BAR4_HEADROOM_MIN);
 	if (want_host_shadow && !prefer_direct_bar4 && aligned_size <= (1ULL << 30)) {
-		void *host_buf = calloc(1, (size_t)aligned_size);
+		void *host_buf = NULL;
+		bool from_pool = false;
+		uint64_t pool_off = 0;
+#ifdef __HAIKU__
+		area_id shadow_area = -1;
+#endif
+		/*
+		 * Lazily allocate a single demand-paged 128 MiB host-RAM shadow
+		 * pool so all spilled HOST3D BOs share one Haiku area (and one
+		 * NVMM hmapping slot in nested VMMs) while using zero physical
+		 * RAM for untouched pages.
+		 */
+		if (c->shadow_pool_base == NULL && aligned_size <= VENUS_SHADOW_POOL_SIZE) {
+			void *pool_buf = NULL;
+#ifdef __HAIKU__
+			void *src_buf = NULL;
+			area_id src_area = create_area("venus_shadow_pool_src", &src_buf,
+				B_ANY_ADDRESS, (size_t)VENUS_SHADOW_POOL_SIZE, B_NO_LOCK,
+				B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+			if (src_area >= 0) {
+				area_id pa = clone_area("venus_host_shadow_pool", &pool_buf,
+					B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, src_area);
+				delete_area(src_area);
+				if (pa >= 0) {
+					c->shadow_pool_area = pa;
+					c->shadow_pool_base = pool_buf;
+					c->shadow_pool_size = VENUS_SHADOW_POOL_SIZE;
+					(void)venus_arena_init(&c->shadow_arena, 0,
+						VENUS_SHADOW_POOL_SIZE);
+				}
+			}
+#else
+			pool_buf = mmap(NULL, (size_t)VENUS_SHADOW_POOL_SIZE,
+				PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (pool_buf != MAP_FAILED) {
+				c->shadow_pool_base = pool_buf;
+				c->shadow_pool_size = VENUS_SHADOW_POOL_SIZE;
+				(void)venus_arena_init(&c->shadow_arena, 0,
+					VENUS_SHADOW_POOL_SIZE);
+			}
+#endif
+		}
+		if (c->shadow_pool_base != NULL &&
+		    venus_arena_alloc(&c->shadow_arena, aligned_size, &pool_off) == 0) {
+			host_buf = (uint8_t *)c->shadow_pool_base + pool_off;
+			from_pool = true;
+		} else {
+#ifdef __HAIKU__
+			void *src_buf = NULL;
+			area_id src_area = create_area("venus_host_shadow_src", &src_buf,
+				B_ANY_ADDRESS, (size_t)aligned_size, B_NO_LOCK,
+				B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+			if (src_area >= 0) {
+				shadow_area = clone_area("venus_host_shadow", &host_buf,
+					B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, src_area);
+				delete_area(src_area);
+				if (shadow_area < 0)
+					host_buf = NULL;
+			}
+#else
+			host_buf = mmap(NULL, (size_t)aligned_size,
+				PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (host_buf == MAP_FAILED)
+				host_buf = NULL;
+#endif
+		}
 		if (host_buf != NULL) {
 			res_id = (requested_res_id != 0)
 				? requested_res_id
@@ -1133,7 +1218,16 @@ venus_client_blob_create_with_id(struct venus_client *c, uint32_t ctx_id,
 				venus_client_unlock(c);
 				return 0;
 			}
-			free(host_buf);
+			if (from_pool) {
+				(void)venus_arena_free(&c->shadow_arena, pool_off, aligned_size);
+			} else {
+#ifdef __HAIKU__
+				if (shadow_area >= 0)
+					delete_area(shadow_area);
+#else
+				munmap(host_buf, (size_t)aligned_size);
+#endif
+			}
 			if (rc != VENUS_ERR_INVALID) {
 				venus_client_unlock(c);
 				return rc;
@@ -1219,10 +1313,28 @@ venus_client_blob_destroy(struct venus_client *c, uint32_t ctx_id,
 			VENUS_DEFAULT_TIMEOUT_MS);
 	}
 
-	if (blob->shm_offset == 0)
-		free(blob->host_ptr);
-	else
+	if (blob->shm_offset == 0) {
+		if (blob->host_ptr != NULL && blob->size > 0) {
+			uintptr_t ptr_u = (uintptr_t)blob->host_ptr;
+			uintptr_t pool_u = (uintptr_t)c->shadow_pool_base;
+			if (c->shadow_pool_base != NULL &&
+			    ptr_u >= pool_u &&
+			    ptr_u - pool_u < c->shadow_pool_size) {
+				(void)venus_arena_free(&c->shadow_arena,
+					(uint64_t)(ptr_u - pool_u), blob->size);
+			} else {
+#ifdef __HAIKU__
+				area_id shadow_area = area_for(blob->host_ptr);
+				if (shadow_area >= 0)
+					delete_area(shadow_area);
+#else
+				munmap(blob->host_ptr, (size_t)blob->size);
+#endif
+			}
+		}
+	} else {
 		(void)venus_arena_free(&c->arena, blob->shm_offset, blob->size);
+	}
 	memset(blob, 0, sizeof(*blob));
 	venus_client_unlock(c);
 	return rc;
