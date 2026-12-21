@@ -804,6 +804,131 @@ vm_setup_intel_igd(struct microvm_state *vm, struct microvm_pt_slot *slot,
 }
 
 
+static void
+vm_pt_find_msix_exclusions(struct microvm_state *vm, uint32_t pt_handle,
+	uint8_t bar_index, uint64_t bar_size,
+	uint64_t excl_start[2], uint64_t excl_end[2], size_t *excl_count_out)
+{
+	*excl_count_out = 0;
+
+	uint32_t status = 0;
+	if (nvmm_pci_config_read(&vm->mach, pt_handle, 0x06U, 2, &status) == -1)
+		return;
+	if ((status & 0x0010U) == 0)
+		return;
+
+	uint32_t cap_ptr = 0;
+	if (nvmm_pci_config_read(&vm->mach, pt_handle, 0x34U, 1, &cap_ptr) == -1)
+		return;
+
+	uint32_t off = cap_ptr & 0xFCU;
+	uint32_t msix_off = 0;
+	for (unsigned iter = 0; iter < 48U && off >= 0x40U && off <= 0xFCU; iter++) {
+		uint32_t hdr = 0;
+		if (nvmm_pci_config_read(&vm->mach, pt_handle, off, 2, &hdr) == -1)
+			return;
+		if ((hdr & 0xFFU) == 0x11U) {
+			msix_off = off;
+			break;
+		}
+		uint32_t next = (hdr >> 8) & 0xFCU;
+		if (next == off)
+			break;
+		off = next;
+	}
+	if (msix_off == 0)
+		return;
+
+	uint32_t ctrl = 0, tbl_reg = 0, pba_reg = 0;
+	if (nvmm_pci_config_read(&vm->mach, pt_handle, msix_off + 2U, 2, &ctrl) == -1 ||
+	    nvmm_pci_config_read(&vm->mach, pt_handle, msix_off + 4U, 4, &tbl_reg) == -1 ||
+	    nvmm_pci_config_read(&vm->mach, pt_handle, msix_off + 8U, 4, &pba_reg) == -1)
+		return;
+
+	uint64_t entries = (uint64_t)(ctrl & 0x07FFU) + 1ULL;
+	struct {
+		uint32_t bir;
+		uint64_t off;
+		uint64_t bytes;
+	} ranges[2] = {
+		{ tbl_reg & 0x7U, (uint64_t)(tbl_reg & ~0x7U), entries * 16ULL },
+		{ pba_reg & 0x7U, (uint64_t)(pba_reg & ~0x7U), ((entries + 63ULL) / 64ULL) * 8ULL },
+	};
+
+	size_t count = 0;
+	for (size_t i = 0; i < 2; i++) {
+		if (ranges[i].bir != bar_index || ranges[i].off >= bar_size)
+			continue;
+		uint64_t pg_start = ranges[i].off & ~0xFFFULL;
+		uint64_t raw_end = (ranges[i].off + ranges[i].bytes < ranges[i].off)
+			? bar_size : (ranges[i].off + ranges[i].bytes);
+		if (raw_end > bar_size)
+			raw_end = bar_size;
+		uint64_t pg_end = (raw_end + 0xFFFULL) & ~0xFFFULL;
+		if (pg_end < raw_end || pg_end > bar_size)
+			pg_end = bar_size;
+		if (pg_end > pg_start) {
+			excl_start[count] = pg_start;
+			excl_end[count] = pg_end;
+			count++;
+		}
+	}
+
+	if (count == 2) {
+		if (excl_start[1] < excl_start[0]) {
+			uint64_t ts = excl_start[0], te = excl_end[0];
+			excl_start[0] = excl_start[1];
+			excl_end[0] = excl_end[1];
+			excl_start[1] = ts;
+			excl_end[1] = te;
+		}
+		if (excl_start[1] <= excl_end[0]) {
+			if (excl_end[1] > excl_end[0])
+				excl_end[0] = excl_end[1];
+			count = 1;
+		}
+	}
+
+	*excl_count_out = count;
+}
+
+
+static int
+vm_pt_map_bar_mmio(struct microvm_state *vm, uint32_t pt_handle,
+	const struct microvm_pt_bdf *bdf, uint8_t bar_index,
+	uint64_t bar_gpa, uint64_t bar_hpa, uint64_t bar_size, uint32_t memtype)
+{
+	uint64_t excl_start[2] = { 0, 0 };
+	uint64_t excl_end[2] = { 0, 0 };
+	size_t excl_count = 0;
+	vm_pt_find_msix_exclusions(vm, pt_handle, bar_index, bar_size,
+		excl_start, excl_end, &excl_count);
+
+	uint64_t cursor = 0;
+	for (size_t i = 0; i < excl_count; i++) {
+		if (excl_start[i] > cursor) {
+			uint64_t seg_len = excl_start[i] - cursor;
+			if (nvmm_gpa_map_mmio(&vm->mach, pt_handle,
+			    bar_gpa + cursor, bar_hpa + cursor, seg_len, memtype) == -1)
+				return -1;
+		}
+		fprintf(stderr, "gpu_microvm: PT %02x:%02x.%u BAR%u skipping MSI-X "
+			"pages [0x%llx..0x%llx)\n",
+			bdf->bus, bdf->dev, bdf->func, bar_index,
+			(unsigned long long)excl_start[i],
+			(unsigned long long)excl_end[i]);
+		cursor = excl_end[i];
+	}
+	if (cursor < bar_size) {
+		uint64_t seg_len = bar_size - cursor;
+		if (nvmm_gpa_map_mmio(&vm->mach, pt_handle,
+		    bar_gpa + cursor, bar_hpa + cursor, seg_len, memtype) == -1)
+			return -1;
+	}
+	return 0;
+}
+
+
 static int
 vm_attach_passthrough_devices(struct microvm_state *vm,
 	const struct microvm_config *cfg)
@@ -956,8 +1081,8 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 			if (g_stop_requested)
 				return VENUS_ERR_IO;
 			uint32_t memtype = is_prefetch ? NVMM_MMIO_WC : NVMM_MMIO_UC;
-			if (nvmm_gpa_map_mmio(&vm->mach, slot->pt_handle, bar_gpa,
-			    bar->hpa, bar->size, memtype) == -1) {
+			if (vm_pt_map_bar_mmio(vm, slot->pt_handle, bdf, b,
+			    bar_gpa, bar->hpa, bar->size, memtype) == -1) {
 				fprintf(stderr, "gpu_microvm: nvmm_gpa_map_mmio(BAR%u) failed: %s\n",
 					b, strerror(errno));
 				return venus_from_errno(errno);
