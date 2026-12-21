@@ -38,6 +38,8 @@ typedef int32_t (*PFN_vkQueueWaitIdle)(void *queue);
 typedef int32_t (*PFN_vkDeviceWaitIdle)(void *device);
 typedef int32_t (*PFN_vkWaitSemaphores)(void *device, const void *pWaitInfo, uint64_t timeout);
 typedef int32_t (*PFN_vkGetSemaphoreCounterValue)(void *device, uint64_t semaphore, uint64_t *pValue);
+typedef int32_t (*PFN_vkInvalidateMappedMemoryRanges)(void *device, uint32_t memoryRangeCount,
+	const void *pMemoryRanges);
 
 static PFN_vkGetInstanceProcAddr g_real_gipa = NULL;
 static PFN_vkGetDeviceProcAddr g_real_gdpa = NULL;
@@ -49,6 +51,7 @@ static PFN_vkQueueWaitIdle g_real_queue_wait_idle = NULL;
 static PFN_vkDeviceWaitIdle g_real_device_wait_idle = NULL;
 static PFN_vkWaitSemaphores g_real_wait_semaphores = NULL;
 static PFN_vkGetSemaphoreCounterValue g_real_get_sem_value = NULL;
+static PFN_vkInvalidateMappedMemoryRanges g_real_invalidate_mapped = NULL;
 
 static pthread_mutex_t g_sem_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -215,6 +218,16 @@ hook_vkGetSemaphoreCounterValue(void *device, uint64_t semaphore, uint64_t *pVal
 	return r;
 }
 
+static int32_t
+hook_vkInvalidateMappedMemoryRanges(void *device, uint32_t memoryRangeCount,
+	const void *pMemoryRanges)
+{
+	int32_t r = g_real_invalidate_mapped(device, memoryRangeCount, pMemoryRanges);
+	if (r == 0)
+		sync_barrier('R');
+	return r;
+}
+
 static PFN_vkVoidFunction
 wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 {
@@ -252,6 +265,10 @@ wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 	    strcmp(pName, "vkGetSemaphoreCounterValueKHR") == 0) {
 		g_real_get_sem_value = (PFN_vkGetSemaphoreCounterValue)fn;
 		return (PFN_vkVoidFunction)hook_vkGetSemaphoreCounterValue;
+	}
+	if (strcmp(pName, "vkInvalidateMappedMemoryRanges") == 0) {
+		g_real_invalidate_mapped = (PFN_vkInvalidateMappedMemoryRanges)fn;
+		return (PFN_vkVoidFunction)hook_vkInvalidateMappedMemoryRanges;
 	}
 	return fn;
 }
