@@ -146,7 +146,7 @@ test_host_shadow_direct_bar4_and_spill(const char *guestd_path)
 
 	/*
 	 * 1a. Allocate 4x 2 MiB HOST3D | HOST_SHADOW BOs on a 32 MiB arena:
-	 *     All 4 leave >= 12 MiB headroom, so all 4 MUST land directly in BAR4.
+	 *     All 4 leave >= 16 MiB headroom, so all 4 MUST land directly in BAR4.
 	 */
 	struct venus_blob direct_bos[4];
 	memset(direct_bos, 0, sizeof(direct_bos));
@@ -156,35 +156,35 @@ test_host_shadow_direct_bar4_and_spill(const char *guestd_path)
 			0, 2ULL << 20, &direct_bos[i]);
 		CHECK(rc == 0, "direct BAR4 HOST_SHADOW create failed");
 		CHECK(direct_bos[i].shm_offset != 0,
-			"expected <=4 MiB BO with >=12 MiB headroom to use direct BAR4");
+			"expected <=32 MiB BO with >=16 MiB headroom to use direct BAR4");
 		CHECK(direct_bos[i].host_ptr != NULL, "direct BO host_ptr is NULL");
 	}
 
 	/*
-	 * 1b. Allocate a 6 MiB HOST3D | HOST_SHADOW BO (> 4 MiB direct cap and
+	 * 1b. Allocate a 36 MiB HOST3D | HOST_SHADOW BO (> 32 MiB direct cap and
 	 *     larger than the 4 MiB bounce window): MUST spill to host RAM
-	 *     (shm_offset == 0) and sync cleanly across 2 bounce chunks!
+	 *     (shm_offset == 0) and sync cleanly across multiple bounce chunks!
 	 */
 	struct venus_blob big_bo;
 	memset(&big_bo, 0, sizeof(big_bo));
 	rc = venus_client_blob_create(vc, ctx_id, VENUS_BLOB_MEM_HOST3D,
 		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_HOST_SHADOW,
-		0, 6ULL << 20, &big_bo);
-	CHECK(rc == 0, "6 MiB detached HOST_SHADOW create failed");
-	CHECK(big_bo.shm_offset == 0, "expected >4 MiB BO to spill to detached host RAM");
+		0, 36ULL << 20, &big_bo);
+	CHECK(rc == 0, "36 MiB detached HOST_SHADOW create failed");
+	CHECK(big_bo.shm_offset == 0, "expected >32 MiB BO to spill to detached host RAM");
 	CHECK(big_bo.host_ptr != NULL, "detached BO host_ptr is NULL");
 
 	memset(big_bo.host_ptr, 0x5A, (size_t)big_bo.size);
 	rc = venus_client_blob_sync(vc, ctx_id, &big_bo,
 		VENUS_BLOB_SYNC_TO_DEVICE, 0, big_bo.size);
-	CHECK(rc == 0, "6 MiB multi-chunk TO_DEVICE bounce sync failed");
+	CHECK(rc == 0, "36 MiB multi-chunk TO_DEVICE bounce sync failed");
 
 	rc = venus_client_blob_sync(vc, ctx_id, &big_bo,
 		VENUS_BLOB_SYNC_FROM_DEVICE, 0, big_bo.size);
-	CHECK(rc == 0, "6 MiB multi-chunk FROM_DEVICE bounce sync failed");
+	CHECK(rc == 0, "36 MiB multi-chunk FROM_DEVICE bounce sync failed");
 
 	/*
-	 * 1c. Allocate more 4 MiB BOs until BAR4 headroom drops below 12 MiB,
+	 * 1c. Allocate more 4 MiB BOs until BAR4 headroom drops below 16 MiB,
 	 *     confirming automatic spill to host RAM with zero OOM!
 	 */
 	struct venus_blob extra_bos[8];
@@ -198,7 +198,7 @@ test_host_shadow_direct_bar4_and_spill(const char *guestd_path)
 		if (extra_bos[i].shm_offset == 0)
 			spilled_count++;
 	}
-	CHECK(spilled_count >= 5, "expected automatic host-RAM spill once BAR4 headroom < 12 MiB");
+	CHECK(spilled_count >= 5, "expected automatic host-RAM spill once BAR4 headroom < 16 MiB");
 
 	for (int i = 0; i < 8; i++) {
 		rc = venus_client_blob_destroy(vc, ctx_id, &extra_bos[i]);
