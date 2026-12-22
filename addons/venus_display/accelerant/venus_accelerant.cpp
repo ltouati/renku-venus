@@ -375,7 +375,25 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 	st->output_index = (nextCfg.primary_output < nextCfg.output_count)
 		? nextCfg.primary_output : 0;
 	st->damage.full_frame = true;
+	uint32_t outIdx = st->output_index;
+	uint32_t dpms = st->dpms_mode;
+	uint32_t refresh = st->refresh_mhz;
+	float bright = st->brightness;
 	pthread_mutex_unlock(&st->state_lock);
+
+	/* Re-apply mode + backlight brightness so eDP panels (e.g. Haswell MacBook) wake up live. */
+	struct venus_cmd_kms_set_mode mcmd;
+	memset(&mcmd, 0, sizeof(mcmd));
+	mcmd.output_id = outIdx;
+	mcmd.dpms_state = dpms;
+	mcmd.width = w;
+	mcmd.height = h;
+	mcmd.refresh_mhz = refresh;
+	mcmd.vrr_enable = 0xFFFFFFFFU;
+	mcmd.brightness_milli = (uint32_t)(bright * 1000.0f + 0.5f);
+	if (mcmd.brightness_milli == 0)
+		mcmd.brightness_milli = 1000U;
+	(void)venus_client_kms_set_mode(nextClient, &mcmd);
 
 	syslog(LOG_INFO, "venus_display.accelerant: reconnected to gpu_microvm (%ux%u)\n",
 		w, h);
