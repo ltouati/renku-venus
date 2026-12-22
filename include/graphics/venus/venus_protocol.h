@@ -408,6 +408,14 @@ struct venus_rsp_blob_map_info {
 VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_blob_map_info) == 16,
 	"venus_rsp_blob_map_info size mismatch");
 
+/*
+ * Optional flag in venus_cmd_blob_export_scanout.flags: when bit 31 is set,
+ * bits 0..30 carry a host PID explicitly authorized by the blob owner to
+ * present this scanout_token via app_server (used by vmm-cli -> rsl-gui).
+ */
+#define VENUS_BLOB_EXPORT_FLAG_DELEGATE_PID	(1U << 31)
+#define VENUS_BLOB_EXPORT_DELEGATE_PID_MASK	0x7FFFFFFFU
+
 struct venus_cmd_blob_export_scanout {
 	uint32_t resource_id;
 	uint32_t width;

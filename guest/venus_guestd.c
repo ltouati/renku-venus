@@ -1036,6 +1036,7 @@ struct guest_blob_entry {
 	int export_fd;
 	uint32_t export_fd_type;
 	uint32_t scanout_token;
+	uint32_t scanout_delegate_pid;
 	/* Mode-B zero-readback GPU scanout import state */
 	uint32_t scanout_width;
 	uint32_t scanout_height;
@@ -3135,9 +3136,17 @@ guestd_find_scanout_blob(struct guestd_state *g, uint32_t owner_ch,
 		return NULL;
 	for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
 		struct guest_blob_entry *b = &g->blobs[i];
-		if (b->in_use && b->scanout_token == scanout_token &&
-		    guestd_channel_matches_owner(g, b->owner_ch, owner_ch) &&
-		    b->scanout_vk_buf != 0 && b->scanout_vk_img != 0)
+		if (!b->in_use || b->scanout_token != scanout_token ||
+		    b->scanout_vk_buf == 0 || b->scanout_vk_img == 0)
+			continue;
+		bool owner_ok = guestd_channel_matches_owner(g, b->owner_ch, owner_ch);
+		if (!owner_ok && b->scanout_delegate_pid != 0 &&
+		    owner_ch > 0 && owner_ch < VENUS_MAX_CHANNELS &&
+		    g->channels[owner_ch].active &&
+		    g->channels[owner_ch].peer_pid == b->scanout_delegate_pid) {
+			owner_ok = true;
+		}
+		if (owner_ok)
 			return b;
 	}
 	return NULL;
@@ -3155,8 +3164,10 @@ guestd_blob_release_scanout_vk(struct guestd_state *g, struct guest_blob_entry *
 	if (has_vk || b->scanout_shm_map != NULL || clear_token) {
 		guestd_kms_worker_wait_idle(g);
 		pthread_mutex_lock(&g->vk_lock);
-		if (clear_token)
+		if (clear_token) {
 			b->scanout_token = 0;
+			b->scanout_delegate_pid = 0;
+		}
 		b->scanout_width = 0;
 		b->scanout_height = 0;
 		b->scanout_stride = 0;
@@ -3471,6 +3482,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	}
 	b->use_virgl = false;
 	b->scanout_token = 0;
+	b->scanout_delegate_pid = 0;
 	b->in_use = false;
 	pthread_mutex_unlock(&g->exact_sync_lock);
 }
@@ -4725,6 +4737,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				close(b->export_fd);
 				b->export_fd = -1;
 			}
+			if ((cmd.flags & VENUS_BLOB_EXPORT_FLAG_DELEGATE_PID) != 0U)
+				b->scanout_delegate_pid = cmd.flags & VENUS_BLOB_EXPORT_DELEGATE_PID_MASK;
+			else
+				b->scanout_delegate_pid = 0;
 			rsp.resource_id = b->resource_id;
 			rsp.scanout_token = b->scanout_token;
 			rsp.fd_type = fd_type;
