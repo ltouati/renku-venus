@@ -1109,9 +1109,10 @@ venus_client_blob_create_with_id(struct venus_client *c, uint32_t ctx_id,
 		(blob_flags & VENUS_BLOB_FLAG_HOST_SHADOW) != 0);
 	uint32_t wire_flags = blob_flags & ~VENUS_BLOB_FLAG_HOST_SHADOW;
 	/*
-	 * Prefer direct BAR4 WB placement for active <= 4 MiB HOST3D BOs while
-	 * keeping >= 12 MiB BAR4 headroom for rings, shmems, and the bounce
-	 * window; spill larger or overflow BOs cleanly into host RAM.
+	 * Prefer direct BAR4 WB placement for active <= VENUS_BAR4_DIRECT_MAX_BO
+	 * HOST3D BOs while keeping >= VENUS_BAR4_HEADROOM_MIN BAR4 headroom for
+	 * rings, shmems, and the bounce window; spill larger or overflow BOs
+	 * cleanly into host RAM.
 	 */
 	bool prefer_direct_bar4 = (want_host_shadow &&
 		(blob_flags & VENUS_BLOB_FLAG_MAPPABLE) != 0 &&

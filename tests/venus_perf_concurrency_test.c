@@ -126,10 +126,10 @@ stop_guestd(pid_t pid, const char *socket_path)
 static int
 test_host_shadow_direct_bar4_and_spill(const char *guestd_path)
 {
-	printf("[TEST 1] HOST_SHADOW direct BAR4 WB placement, spill & 6 MiB bounce sync...\n");
+	printf("[TEST 1] HOST_SHADOW direct BAR4 WB placement, spill & 20 MiB bounce sync...\n");
 	char sock[108];
 	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t1_%d.sock", (int)getpid());
-	pid_t pid = spawn_guestd(guestd_path, sock, "32", NULL);
+	pid_t pid = spawn_guestd(guestd_path, sock, "80", NULL);
 	CHECK(pid > 0, "failed to spawn venus_guestd");
 
 	struct venus_client *vc = NULL;
@@ -145,8 +145,8 @@ test_host_shadow_direct_bar4_and_spill(const char *guestd_path)
 	CHECK(rc == 0 && ctx_id != 0, "ctx_create failed");
 
 	/*
-	 * 1a. Allocate 4x 2 MiB HOST3D | HOST_SHADOW BOs on a 32 MiB arena:
-	 *     All 4 leave >= 16 MiB headroom, so all 4 MUST land directly in BAR4.
+	 * 1a. Allocate 4x 2 MiB HOST3D | HOST_SHADOW BOs on an 80 MiB arena:
+	 *     All 4 leave >= 48 MiB headroom, so all 4 MUST land directly in BAR4.
 	 */
 	struct venus_blob direct_bos[4];
 	memset(direct_bos, 0, sizeof(direct_bos));
@@ -156,35 +156,36 @@ test_host_shadow_direct_bar4_and_spill(const char *guestd_path)
 			0, 2ULL << 20, &direct_bos[i]);
 		CHECK(rc == 0, "direct BAR4 HOST_SHADOW create failed");
 		CHECK(direct_bos[i].shm_offset != 0,
-			"expected <=32 MiB BO with >=16 MiB headroom to use direct BAR4");
+			"expected <=16 MiB BO with >=48 MiB headroom to use direct BAR4");
 		CHECK(direct_bos[i].host_ptr != NULL, "direct BO host_ptr is NULL");
 	}
 
 	/*
-	 * 1b. Allocate a 36 MiB HOST3D | HOST_SHADOW BO (> 32 MiB direct cap and
-	 *     larger than the 4 MiB bounce window): MUST spill to host RAM
+	 * 1b. Allocate a 20 MiB HOST3D | HOST_SHADOW BO (> 16 MiB direct cap,
+	 *     even though ~71.5 MiB free >= 20 + 48 MiB headroom, and larger
+	 *     than the 4 MiB bounce window): MUST spill to host RAM
 	 *     (shm_offset == 0) and sync cleanly across multiple bounce chunks!
 	 */
 	struct venus_blob big_bo;
 	memset(&big_bo, 0, sizeof(big_bo));
 	rc = venus_client_blob_create(vc, ctx_id, VENUS_BLOB_MEM_HOST3D,
 		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_HOST_SHADOW,
-		0, 36ULL << 20, &big_bo);
-	CHECK(rc == 0, "36 MiB detached HOST_SHADOW create failed");
-	CHECK(big_bo.shm_offset == 0, "expected >32 MiB BO to spill to detached host RAM");
+		0, 20ULL << 20, &big_bo);
+	CHECK(rc == 0, "20 MiB detached HOST_SHADOW create failed");
+	CHECK(big_bo.shm_offset == 0, "expected >16 MiB BO to spill to detached host RAM");
 	CHECK(big_bo.host_ptr != NULL, "detached BO host_ptr is NULL");
 
 	memset(big_bo.host_ptr, 0x5A, (size_t)big_bo.size);
 	rc = venus_client_blob_sync(vc, ctx_id, &big_bo,
 		VENUS_BLOB_SYNC_TO_DEVICE, 0, big_bo.size);
-	CHECK(rc == 0, "36 MiB multi-chunk TO_DEVICE bounce sync failed");
+	CHECK(rc == 0, "20 MiB multi-chunk TO_DEVICE bounce sync failed");
 
 	rc = venus_client_blob_sync(vc, ctx_id, &big_bo,
 		VENUS_BLOB_SYNC_FROM_DEVICE, 0, big_bo.size);
-	CHECK(rc == 0, "36 MiB multi-chunk FROM_DEVICE bounce sync failed");
+	CHECK(rc == 0, "20 MiB multi-chunk FROM_DEVICE bounce sync failed");
 
 	/*
-	 * 1c. Allocate more 4 MiB BOs until BAR4 headroom drops below 16 MiB,
+	 * 1c. Allocate more 4 MiB BOs until BAR4 headroom drops below 48 MiB,
 	 *     confirming automatic spill to host RAM with zero OOM!
 	 */
 	struct venus_blob extra_bos[8];
@@ -198,7 +199,7 @@ test_host_shadow_direct_bar4_and_spill(const char *guestd_path)
 		if (extra_bos[i].shm_offset == 0)
 			spilled_count++;
 	}
-	CHECK(spilled_count >= 5, "expected automatic host-RAM spill once BAR4 headroom < 16 MiB");
+	CHECK(spilled_count >= 4, "expected automatic host-RAM spill once BAR4 headroom < 48 MiB");
 
 	for (int i = 0; i < 8; i++) {
 		rc = venus_client_blob_destroy(vc, ctx_id, &extra_bos[i]);
@@ -223,7 +224,7 @@ test_host_shadow_direct_bar4_and_spill(const char *guestd_path)
 	CHECK(venus_client_ctx_destroy(vc, ctx_id) == 0, "ctx_destroy failed");
 	venus_client_disconnect(vc);
 	stop_guestd(pid, sock);
-	printf("  [PASS] direct BAR4 (4x2 MiB), 6 MiB 2-chunk bounce sync, %d spilled BOs, zero leaks\n",
+	printf("  [PASS] direct BAR4 (4x2 MiB), 20 MiB multi-chunk bounce sync, %d spilled BOs, zero leaks\n",
 		spilled_count);
 	return 0;
 }
@@ -239,7 +240,7 @@ test_blob_sync_dirty_range_and_validation(const char *guestd_path)
 	printf("[TEST 2] VENUS_BLOB_SYNC_FLAG_DIRTY_RANGE & bounds/flag validation...\n");
 	char sock[108];
 	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t2_%d.sock", (int)getpid());
-	pid_t pid = spawn_guestd(guestd_path, sock, "32", NULL);
+	pid_t pid = spawn_guestd(guestd_path, sock, "64", NULL);
 	CHECK(pid > 0, "failed to spawn venus_guestd");
 
 	struct venus_client *vc = NULL;
