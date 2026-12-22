@@ -506,6 +506,67 @@ test_underlay_ssbo_cache_and_alpha_scan(void)
 }
 
 
+static void
+test_live_reconnect_and_fb_dirty_copy(void)
+{
+	struct venus_reconnect_state r;
+	venus_reconnect_init(&r);
+	CHECK(!r.disconnected);
+	CHECK(r.backoff_us == VENUS_RECONNECT_INITIAL_BACKOFF_US);
+
+	/* Successful present keeps state connected */
+	CHECK(!venus_reconnect_on_present_result(&r, 0, 1000000));
+	CHECK(!r.disconnected);
+
+	/* First failure immediately allows a reconnect attempt */
+	CHECK(venus_reconnect_on_present_result(&r, -1, 1000000));
+	CHECK(r.disconnected && r.consecutive_failures == 1U);
+
+	/* Failed reconnect sets 250ms backoff and blocks early retries */
+	venus_reconnect_on_attempt_result(&r, false, 1000000);
+	CHECK(r.next_retry_us == 1250000);
+	CHECK(r.backoff_us == 500000U);
+	CHECK(!venus_reconnect_on_present_result(&r, -1, 1200000));
+	CHECK(venus_reconnect_on_present_result(&r, -1, 1250000));
+
+	/* Repeated failures double backoff and cap at 2s */
+	venus_reconnect_on_attempt_result(&r, false, 1250000);
+	CHECK(r.backoff_us == 1000000U);
+	venus_reconnect_on_attempt_result(&r, false, 2000000);
+	CHECK(r.backoff_us == VENUS_RECONNECT_MAX_BACKOFF_US);
+	venus_reconnect_on_attempt_result(&r, false, 5000000);
+	CHECK(r.backoff_us == VENUS_RECONNECT_MAX_BACKOFF_US);
+
+	/* Successful reconnect resets backoff and disconnected flag */
+	venus_reconnect_on_attempt_result(&r, true, 7000000);
+	CHECK(!r.disconnected && r.consecutive_failures == 0U);
+	CHECK(r.backoff_us == VENUS_RECONNECT_INITIAL_BACKOFF_US);
+
+	/* Dirty-rect copy: partial sub-rect copies only targeted pixels */
+	uint32_t src[16];
+	uint32_t dst[16];
+	for (uint32_t i = 0; i < 16; i++) {
+		src[i] = 0x11000000U + i;
+		dst[i] = 0xDEADBEEFU;
+	}
+	CHECK(venus_copy_fb_dirty_rect(dst, src, 4, 4, 16, 1, 1, 2, 2));
+	CHECK(dst[0] == 0xDEADBEEFU);
+	CHECK(dst[5] == src[5] && dst[6] == src[6]);
+	CHECK(dst[9] == src[9] && dst[10] == src[10]);
+	CHECK(dst[15] == 0xDEADBEEFU);
+
+	/* Full-frame copy when dw/dh == 0 */
+	CHECK(venus_copy_fb_dirty_rect(dst, src, 4, 4, 16, 0, 0, 0, 0));
+	CHECK(memcmp(dst, src, sizeof(src)) == 0);
+
+	/* Bounds rejections */
+	CHECK(!venus_copy_fb_dirty_rect(NULL, src, 4, 4, 16, 0, 0, 4, 4));
+	CHECK(!venus_copy_fb_dirty_rect(dst, dst, 4, 4, 16, 0, 0, 4, 4));
+	CHECK(!venus_copy_fb_dirty_rect(dst, src, 4, 4, 12, 0, 0, 4, 4));
+	CHECK(!venus_copy_fb_dirty_rect(dst, src, 4, 4, 16, 4, 0, 1, 1));
+}
+
+
 int
 main(void)
 {
@@ -517,6 +578,7 @@ main(void)
 	test_security_and_bounds_validators();
 	test_async_overlay_present_and_owner_cache();
 	test_underlay_ssbo_cache_and_alpha_scan();
+	test_live_reconnect_and_fb_dirty_copy();
 
 	printf("%d of %d checks failed\n", s_failures, s_checks);
 	return s_failures == 0 ? 0 : 1;

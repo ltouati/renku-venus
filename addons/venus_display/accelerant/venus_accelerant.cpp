@@ -47,6 +47,7 @@ struct venus_accelerant_state {
 
 	/* Protected by ipc_lock (allocated/destroyed on primary only) */
 	struct venus_client*				client;
+	struct venus_client*				fb_owner_client;
 	uint32_t							ctx_id;
 	struct venus_blob					desktop_blob;
 	struct venus_blob					cursor_blob;
@@ -57,6 +58,9 @@ struct venus_accelerant_state {
 	struct venus_rsp_kms_get_config		kms_config;
 	uint64_t							last_hotplug_seq;
 
+	void*								fb_backing_ptr;
+	bool								needs_fb_copy;
+	struct venus_reconnect_state		reconnect;
 	void*								desktop_host_ptr;
 	uint32_t							desktop_resource_id;
 	uint64_t							desktop_shm_offset;
@@ -209,6 +213,8 @@ ensure_desktop_blob_ipc_locked(struct venus_accelerant_state* st,
 
 	pthread_mutex_lock(&st->state_lock);
 	st->desktop_host_ptr = nextBlob.host_ptr;
+	if (!st->needs_fb_copy)
+		st->fb_backing_ptr = nextBlob.host_ptr;
 	st->desktop_resource_id = nextBlob.resource_id;
 	st->desktop_shm_offset = nextBlob.shm_offset;
 	pthread_mutex_unlock(&st->state_lock);
@@ -249,6 +255,134 @@ ensure_capture_blob_ipc_locked(struct venus_accelerant_state* st,
 }
 
 
+/*
+ * Attempt live reconnect to a restarted gpu_microvm while preserving
+ * st->fb_backing_ptr (which app_server holds via get_frame_buffer_config()).
+ * Caller MUST hold ipc_lock and NOT hold state_lock.
+ */
+static bool
+try_reconnect_ipc_locked(struct venus_accelerant_state* st)
+{
+	const char* sock = getenv("RENKU_VENUS_SOCKET");
+	if (sock == NULL || sock[0] != '/')
+		sock = VENUS_CTRL_DEFAULT_SOCKET;
+
+	struct venus_client* nextClient = NULL;
+	if (venus_client_connect_ex(sock, "venus_display.accelerant",
+			VENUS_CHAN_CLASS_KMS_REALTIME, &nextClient) != 0
+		|| nextClient == NULL) {
+		return false;
+	}
+
+	uint32_t nextCtx = 0;
+	struct venus_rsp_kms_get_config nextCfg;
+	memset(&nextCfg, 0, sizeof(nextCfg));
+	if (venus_client_ctx_create(nextClient, VENUS_CAPSET_ID_VENUS,
+			"venus_display.accelerant", &nextCtx) != 0
+		|| venus_client_kms_get_config(nextClient, &nextCfg) != 0) {
+		if (nextCtx != 0)
+			(void)venus_client_ctx_destroy(nextClient, nextCtx);
+		venus_client_disconnect(nextClient);
+		return false;
+	}
+	sanitize_kms_config(&nextCfg);
+	if (nextCfg.output_count == 0) {
+		(void)venus_client_ctx_destroy(nextClient, nextCtx);
+		venus_client_disconnect(nextClient);
+		return false;
+	}
+
+	pthread_mutex_lock(&st->state_lock);
+	uint32_t w = st->width;
+	uint32_t h = st->height;
+	uint32_t stride = st->stride;
+	void* fbBacking = st->fb_backing_ptr;
+	pthread_mutex_unlock(&st->state_lock);
+
+	uint64_t needed = (uint64_t)stride * (uint64_t)h;
+	if (needed == 0 || needed > (64ULL << 20)) {
+		(void)venus_client_ctx_destroy(nextClient, nextCtx);
+		venus_client_disconnect(nextClient);
+		return false;
+	}
+
+	struct venus_blob nextDesktop;
+	memset(&nextDesktop, 0, sizeof(nextDesktop));
+	if (venus_client_blob_create(nextClient, nextCtx, VENUS_BLOB_MEM_GUEST,
+			VENUS_BLOB_FLAG_MAPPABLE, 0, needed, &nextDesktop) != 0
+		|| nextDesktop.host_ptr == NULL) {
+		if (nextDesktop.resource_id != 0)
+			(void)venus_client_blob_destroy(nextClient, nextCtx, &nextDesktop);
+		(void)venus_client_ctx_destroy(nextClient, nextCtx);
+		venus_client_disconnect(nextClient);
+		return false;
+	}
+
+	if (fbBacking != NULL) {
+		(void)venus_copy_fb_dirty_rect(nextDesktop.host_ptr, fbBacking,
+			w, h, stride, 0, 0, w, h);
+	} else {
+		memset(nextDesktop.host_ptr, 0, (size_t)needed);
+	}
+
+	struct venus_blob nextCursor;
+	memset(&nextCursor, 0, sizeof(nextCursor));
+	(void)venus_client_blob_create(nextClient, nextCtx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0,
+		(uint64_t)VENUS_KMS_MAX_CURSOR_DIM * VENUS_KMS_MAX_CURSOR_DIM * 4ULL,
+		&nextCursor);
+
+	/*
+	 * Keep the original client alive in fb_owner_client so app_server's
+	 * cached frame_buffer pointer stays mapped until destroy_state(). Any
+	 * subsequent intermediate client can be disconnected immediately.
+	 */
+	struct venus_client* oldClient = st->client;
+	uint32_t oldCtx = st->ctx_id;
+	struct venus_blob oldCapture = st->capture_blob;
+	struct venus_blob oldCursor = st->cursor_blob;
+	struct venus_blob oldDesktop = st->desktop_blob;
+
+	if (st->fb_owner_client == NULL) {
+		st->fb_owner_client = oldClient;
+	} else if (oldClient != NULL && oldClient != st->fb_owner_client) {
+		if (oldCapture.resource_id != 0)
+			(void)venus_client_blob_destroy(oldClient, oldCtx, &oldCapture);
+		if (oldCursor.resource_id != 0)
+			(void)venus_client_blob_destroy(oldClient, oldCtx, &oldCursor);
+		if (oldDesktop.resource_id != 0)
+			(void)venus_client_blob_destroy(oldClient, oldCtx, &oldDesktop);
+		if (oldCtx != 0)
+			(void)venus_client_ctx_destroy(oldClient, oldCtx);
+		venus_client_disconnect(oldClient);
+	}
+
+	st->client = nextClient;
+	st->ctx_id = nextCtx;
+	st->desktop_blob = nextDesktop;
+	st->cursor_blob = nextCursor;
+	memset(&st->capture_blob, 0, sizeof(st->capture_blob));
+	uint64_t nextHotplug = venus_client_kms_hotplug_seq(nextClient);
+
+	pthread_mutex_lock(&st->state_lock);
+	st->kms_config = nextCfg;
+	st->last_hotplug_seq = nextHotplug;
+	st->desktop_host_ptr = nextDesktop.host_ptr;
+	st->desktop_resource_id = nextDesktop.resource_id;
+	st->desktop_shm_offset = nextDesktop.shm_offset;
+	st->needs_fb_copy = (st->fb_backing_ptr != NULL
+		&& st->fb_backing_ptr != nextDesktop.host_ptr);
+	st->output_index = (nextCfg.primary_output < nextCfg.output_count)
+		? nextCfg.primary_output : 0;
+	st->damage.full_frame = true;
+	pthread_mutex_unlock(&st->state_lock);
+
+	syslog(LOG_INFO, "venus_display.accelerant: reconnected to gpu_microvm (%ux%u)\n",
+		w, h);
+	return true;
+}
+
+
 /* Acquires ipc_lock (and briefly state_lock); never holds state_lock across IPC. */
 static void
 present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
@@ -263,6 +397,9 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 	struct venus_cmd_kms_present_frame cmd;
 	memset(&cmd, 0, sizeof(cmd));
 	uint32_t refresh_mhz = 60000;
+	bool copy_fb = false;
+	void* fb_src = NULL;
+	void* fb_dst = NULL;
 
 	pthread_mutex_lock(&st->state_lock);
 	if (st->suspended || st->desktop_resource_id == 0
@@ -286,6 +423,9 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 	cmd.overlay_count = st->overlay_count;
 	cmd.frame_seq = ++st->frame_seq;
 	refresh_mhz = st->refresh_mhz;
+	copy_fb = st->needs_fb_copy && !overlayOnly;
+	fb_src = st->fb_backing_ptr;
+	fb_dst = st->desktop_host_ptr;
 	if (st->overlay_count > 0) {
 		memcpy(cmd.overlays, st->overlays,
 			st->overlay_count * sizeof(struct venus_kms_overlay_rect));
@@ -296,9 +436,44 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 	}
 	pthread_mutex_unlock(&st->state_lock);
 
+	if (copy_fb) {
+		(void)venus_copy_fb_dirty_rect(fb_dst, fb_src,
+			cmd.desktop_width, cmd.desktop_height, cmd.desktop_stride,
+			dx, dy, dw, dh);
+	}
+
 	struct venus_rsp_kms_present_frame rsp;
 	memset(&rsp, 0, sizeof(rsp));
 	int rc = venus_client_kms_present_frame(st->client, &cmd, &rsp);
+
+	bigtime_t nowUs = system_time();
+	bool tryReconnect = false;
+	pthread_mutex_lock(&st->state_lock);
+	tryReconnect = venus_reconnect_on_present_result(&st->reconnect, rc, nowUs);
+	pthread_mutex_unlock(&st->state_lock);
+
+	if (tryReconnect) {
+		bool ok = try_reconnect_ipc_locked(st);
+		pthread_mutex_lock(&st->state_lock);
+		venus_reconnect_on_attempt_result(&st->reconnect, ok, system_time());
+		if (ok) {
+			cmd.output_id = st->output_index;
+			cmd.desktop_resource_id = st->desktop_resource_id;
+			cmd.desktop_shm_offset = st->desktop_shm_offset;
+			cmd.dirty_x = 0;
+			cmd.dirty_y = 0;
+			cmd.dirty_w = st->width;
+			cmd.dirty_h = st->height;
+			cmd.flags = VENUS_KMS_PRESENT_VSYNC;
+			cmd.overlay_count = 0;
+			cmd.frame_seq = ++st->frame_seq;
+		}
+		pthread_mutex_unlock(&st->state_lock);
+		if (ok) {
+			memset(&rsp, 0, sizeof(rsp));
+			rc = venus_client_kms_present_frame(st->client, &cmd, &rsp);
+		}
+	}
 
 	sem_id retraceSem = -1;
 	if (rc == 0) {
@@ -357,6 +532,14 @@ present_thread_entry(void* arg)
 				st->overlays_dirty, st->overlay_count > 0,
 				&dx, &dy, &dw, &dh, &overlayOnly)) {
 			st->overlays_dirty = false;
+			shouldPresent = true;
+		} else if (!st->suspended && st->reconnect.disconnected
+				&& system_time() >= st->reconnect.next_retry_us) {
+			/* Retry reconnect even on an idle desktop so the display recovers automatically. */
+			dx = 0;
+			dy = 0;
+			dw = st->width;
+			dh = st->height;
 			shouldPresent = true;
 		}
 		pthread_mutex_unlock(&st->state_lock);
@@ -421,10 +604,15 @@ destroy_state(struct venus_accelerant_state* st)
 			delete_sem(retraceSem);
 
 		struct venus_client* client = NULL;
+		struct venus_client* fbOwner = NULL;
 		pthread_mutex_lock(&st->ipc_lock);
 		pthread_mutex_lock(&st->state_lock);
 		client = st->client;
 		st->client = NULL;
+		fbOwner = st->fb_owner_client;
+		st->fb_owner_client = NULL;
+		st->fb_backing_ptr = NULL;
+		st->needs_fb_copy = false;
 		pthread_mutex_unlock(&st->state_lock);
 
 		if (client != NULL) {
@@ -444,6 +632,8 @@ destroy_state(struct venus_accelerant_state* st)
 				(void)venus_client_ctx_destroy(client, st->ctx_id);
 			venus_client_disconnect(client);
 		}
+		if (fbOwner != NULL && fbOwner != client)
+			venus_client_disconnect(fbOwner);
 		pthread_mutex_unlock(&st->ipc_lock);
 	}
 
@@ -493,6 +683,7 @@ venus_init_accelerant(int fd)
 	pthread_mutex_init(&st->state_lock, NULL);
 	venus_damage_init(&st->damage);
 	venus_owner_cache_init(&st->owner_cache);
+	venus_reconnect_init(&st->reconnect);
 
 	status_t status = init_shared_area(st, fd, false);
 	if (status != B_OK)
@@ -928,7 +1119,8 @@ venus_get_frame_buffer_config(frame_buffer_config* config)
 		return B_NOT_ALLOWED;
 
 	pthread_mutex_lock(&st->state_lock);
-	config->frame_buffer = st->desktop_host_ptr;
+	config->frame_buffer = (st->fb_backing_ptr != NULL)
+		? st->fb_backing_ptr : st->desktop_host_ptr;
 	config->frame_buffer_dma = NULL;
 	config->bytes_per_row = st->stride;
 	pthread_mutex_unlock(&st->state_lock);

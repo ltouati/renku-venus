@@ -556,6 +556,111 @@ venus_capture_params_valid(const void* buffer, uint32_t bytes_per_row,
 	return total > 0ULL && total <= VENUS_DISPLAY_CAPTURE_MAX_BYTES;
 }
 
+/* ========================================================================== */
+/* Live gpu_microvm reconnect backoff & dirty-rect shadow copy                */
+/* ========================================================================== */
+
+#define VENUS_RECONNECT_INITIAL_BACKOFF_US	250000U		/* 250 ms */
+#define VENUS_RECONNECT_MAX_BACKOFF_US		2000000U	/* 2 s */
+
+struct venus_reconnect_state {
+	uint32_t	consecutive_failures;
+	uint32_t	backoff_us;
+	int64_t		next_retry_us;
+	bool		disconnected;
+};
+
+static inline void
+venus_reconnect_init(struct venus_reconnect_state* r)
+{
+	if (r == NULL)
+		return;
+	r->consecutive_failures = 0U;
+	r->backoff_us = VENUS_RECONNECT_INITIAL_BACKOFF_US;
+	r->next_retry_us = 0;
+	r->disconnected = false;
+}
+
+static inline bool
+venus_reconnect_on_present_result(struct venus_reconnect_state* r,
+	int rc, int64_t now_us)
+{
+	if (r == NULL)
+		return false;
+	if (rc == 0) {
+		r->consecutive_failures = 0U;
+		r->backoff_us = VENUS_RECONNECT_INITIAL_BACKOFF_US;
+		r->next_retry_us = 0;
+		r->disconnected = false;
+		return false;
+	}
+	r->consecutive_failures++;
+	r->disconnected = true;
+	return now_us >= r->next_retry_us;
+}
+
+static inline void
+venus_reconnect_on_attempt_result(struct venus_reconnect_state* r,
+	bool ok, int64_t now_us)
+{
+	if (r == NULL)
+		return;
+	if (ok) {
+		venus_reconnect_init(r);
+		return;
+	}
+	uint32_t delay = (r->backoff_us >= VENUS_RECONNECT_INITIAL_BACKOFF_US)
+		? r->backoff_us : VENUS_RECONNECT_INITIAL_BACKOFF_US;
+	r->next_retry_us = now_us + (int64_t)delay;
+	uint32_t doubled = delay * 2U;
+	r->backoff_us = (doubled > VENUS_RECONNECT_MAX_BACKOFF_US || doubled < delay)
+		? VENUS_RECONNECT_MAX_BACKOFF_US : doubled;
+}
+
+static inline bool
+venus_copy_fb_dirty_rect(void* dst, const void* src,
+	uint32_t width, uint32_t height, uint32_t stride,
+	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
+{
+	if (dst == NULL || src == NULL || dst == src
+		|| !venus_mode_dims_valid(width, height)) {
+		return false;
+	}
+	uint64_t min_stride = (uint64_t)width * 4ULL;
+	if ((uint64_t)stride < min_stride)
+		return false;
+
+	if (dw == 0U || dh == 0U) {
+		dx = 0U;
+		dy = 0U;
+		dw = width;
+		dh = height;
+	} else {
+		if (dx >= width || dy >= height)
+			return false;
+		if (dw > width - dx)
+			dw = width - dx;
+		if (dh > height - dy)
+			dh = height - dy;
+	}
+
+	uint8_t* dst_bytes = (uint8_t*)dst;
+	const uint8_t* src_bytes = (const uint8_t*)src;
+	if (dx == 0U && dw == width) {
+		size_t off = (size_t)dy * (size_t)stride;
+		size_t total = (size_t)dh * (size_t)stride;
+		memcpy(dst_bytes + off, src_bytes + off, total);
+		return true;
+	}
+	size_t row_bytes = (size_t)dw * 4U;
+	size_t x_off = (size_t)dx * 4U;
+	for (uint32_t y = dy; y < dy + dh; y++) {
+		size_t row_off = (size_t)y * (size_t)stride + x_off;
+		memcpy(dst_bytes + row_off, src_bytes + row_off, row_bytes);
+	}
+	return true;
+}
+
 #ifdef __cplusplus
 }
 #endif
