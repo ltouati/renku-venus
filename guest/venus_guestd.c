@@ -1224,6 +1224,7 @@ struct guestd_state {
 	pthread_mutex_t vk_lock;
 	pthread_mutex_t exact_sync_lock;
 	size_t sync_shadow_total_bytes;
+	size_t last_rhit_idx;
 	int exact_sync_listen_fd;
 	pthread_t exact_sync_thread;
 	bool exact_sync_thread_started;
@@ -2688,8 +2689,17 @@ virgl_cb_write_context_fence(void *cookie, uint32_t vctx,
 
 
 static bool
+guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_filter,
+	uint32_t ctx_filter, bool prefer_to_device,
+	uint64_t size_filter, uint32_t max_dirty_blobs);
+
+static bool
 guestd_sync_exact_host3d_blobs_locked(struct guestd_state *g, uint32_t ch_filter,
-	uint32_t ctx_filter, bool prefer_to_device);
+	uint32_t ctx_filter, bool prefer_to_device)
+{
+	return guestd_sync_exact_host3d_blobs_ex_locked(g, ch_filter, ctx_filter,
+		prefer_to_device, 0ULL, 0U);
+}
 
 static void *
 guestd_exact_sync_thread_main(void *arg)
@@ -2733,11 +2743,36 @@ guestd_exact_sync_thread_main(void *arg)
 				clients[i] = clients[--nclients];
 				continue;
 			}
+			uint32_t r_count_hint = 0, r_size_hint = 0;
+			if (op == 'r') {
+				uint8_t extra[8];
+				size_t got = 0;
+				while (got < sizeof(extra)) {
+					ssize_t er = recv(clients[i], extra + got, sizeof(extra) - got, 0);
+					if (er <= 0) {
+						if (er < 0 && errno == EINTR)
+							continue;
+						break;
+					}
+					got += (size_t)er;
+				}
+				if (got != sizeof(extra)) {
+					close(clients[i]);
+					clients[i] = clients[--nclients];
+					continue;
+				}
+				memcpy(&r_count_hint, extra, 4);
+				memcpy(&r_size_hint, extra + 4, 4);
+			}
 			pthread_mutex_lock(&g->exact_sync_lock);
-			if (op == 'U')
+			if (op == 'U') {
 				(void)guestd_sync_exact_host3d_blobs_locked(g, 0xFFFFFFFFU, 0, true);
-			else if (op == 'R')
+			} else if (op == 'R') {
 				(void)guestd_sync_exact_host3d_blobs_locked(g, 0xFFFFFFFFU, 0, false);
+			} else if (op == 'r') {
+				(void)guestd_sync_exact_host3d_blobs_ex_locked(g, 0xFFFFFFFFU, 0, false,
+					(uint64_t)r_size_hint, r_count_hint);
+			}
 			pthread_mutex_unlock(&g->exact_sync_lock);
 			char ack = 'K';
 			if (send(clients[i], &ack, 1, MSG_NOSIGNAL) != 1) {
@@ -3777,15 +3812,22 @@ guestd_handle_gpu_policy(struct guestd_state *g,
 
 
 static bool
-guestd_sync_exact_host3d_blobs_locked(struct guestd_state *g, uint32_t ch_filter,
-	uint32_t ctx_filter, bool prefer_to_device)
+guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_filter,
+	uint32_t ctx_filter, bool prefer_to_device,
+	uint64_t size_filter, uint32_t max_dirty_blobs)
 {
 	bool any_active = false;
-	for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
+	uint32_t dirty_blobs_found = 0;
+	size_t start_idx = (!prefer_to_device && max_dirty_blobs > 0)
+		? ((g->last_rhit_idx + 1U) % GUESTD_MAX_BLOBS) : 0U;
+	for (size_t step = 0; step < GUESTD_MAX_BLOBS; step++) {
+		size_t i = (start_idx + step) % GUESTD_MAX_BLOBS;
 		struct guest_blob_entry *b = &g->blobs[i];
 		if (!b->in_use || !b->exact_res_id ||
 		    b->virgl_map == NULL || b->shm_offset == 0 ||
 		    b->size == 0 || b->size > b->virgl_map_size)
+			continue;
+		if (size_filter != 0ULL && b->size != size_filter)
 			continue;
 		if (ch_filter != 0xFFFFFFFFU && b->owner_ch != ch_filter)
 			continue;
@@ -3856,6 +3898,7 @@ guestd_sync_exact_host3d_blobs_locked(struct guestd_state *g, uint32_t ch_filter
 			 * first (1 memcmp instead of 2). Only copy pages where the
 			 * guest has NOT concurrently dirtied shm_base (sp == rp).
 			 */
+			bool blob_dirty_r = false;
 			uint64_t off = 0;
 			while (off < b->size) {
 				size_t chunk = (b->size - off < 65536ULL)
@@ -3882,6 +3925,7 @@ guestd_sync_exact_host3d_blobs_locked(struct guestd_state *g, uint32_t ch_filter
 						size_t rlen = (size_t)(run_end - off);
 						memcpy(shm_base + off, gpu_base + off, rlen);
 						memcpy(ref_base + off, gpu_base + off, rlen);
+						blob_dirty_r = true;
 						off = run_end;
 						if (off >= chunk_end)
 							break;
@@ -3889,6 +3933,12 @@ guestd_sync_exact_host3d_blobs_locked(struct guestd_state *g, uint32_t ch_filter
 					}
 					off += len;
 				}
+			}
+			if (blob_dirty_r) {
+				g->last_rhit_idx = i;
+				dirty_blobs_found++;
+				if (max_dirty_blobs > 0 && dirty_blobs_found >= max_dirty_blobs)
+					break;
 			}
 		}
 	}
