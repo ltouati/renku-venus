@@ -28,15 +28,151 @@ concurrency:
 
 env:
   LINUX_VERSION: '7.3.10'
+  LINUX_SHA256: '42d0e97a7573f377b98f372b69a71c4e7551c9694937917134f076d4961030a1'
   FFMPEG_VERSION: '7.1.1'
+  FFMPEG_SHA256: '733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1'
   VIRGLRENDERER_VERSION: '1.2.0'
+  VIRGLRENDERER_SHA256: '8bae92909021ea87e2087ae96df322f90140c414bd5f38810af3f3e5146a567b'
+  HAIKU_BUILDTOOLS_SHA: 'd2090d4abb3dd61bf13465922885409f019b6005'
+  HAIKU_SOURCE_SHA: '63e664ae07c0b684b2344145bd544bd9f2c06e1e'
   HPKG_ARCH: 'x86_64'
   HPKG_VENDORS: 'intel,amd,nvidia,virtio'
 
 jobs:
+  mode-c-host-tests:
+    name: Host ASan/UBSan/TSan & security suite (${{ inputs.mode || 'strict' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install host test & compiler dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc make python3 cpio gzip pkg-config \
+            libvulkan1 mesa-vulkan-drivers libvirglrenderer1 \
+            libavcodec-dev libavutil-dev libswscale-dev libva-dev
+          sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
+
+      - name: Build guest & transport libraries
+        run: |
+          set -euo pipefail
+          make all
+          make -C guest libvenus_vaapi.so
+
+      - name: Run Mode C security CI harness
+        env:
+          CI_MODE: ${{ inputs.mode || 'strict' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/venus-sec-ci-work/mode_c_run
+          ./scripts/venus-security-ci.sh \
+            --mode "${CI_MODE}" \
+            --work-dir /tmp/venus-sec-ci-work/mode_c_run
+
+      - name: Upload Mode C security logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: venus-mode-c-logs-${{ github.run_id }}
+          path: |
+            /tmp/venus-sec-ci-work/mode_c_run/sec_results.log
+            /tmp/venus-sec-ci-work/mode_c_run/mode_c/*.run.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  prepare-toolchain:
+    name: Prepare cached virglrenderer & slim FFmpeg
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Restore cached Venus-enabled virglrenderer
+        id: cache-virglrenderer
+        uses: actions/cache@v4
+        with:
+          path: /tmp/venus-virglrenderer-slim
+          key: venus-virglrenderer-v1-${{ env.VIRGLRENDERER_VERSION }}-u2404-${{ runner.os }}
+
+      - name: Restore cached slim VA-API-only FFmpeg
+        id: cache-slim-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: /tmp/venus-ffmpeg-slim
+          key: venus-ffmpeg-slim-v2-${{ env.FFMPEG_VERSION }}-${{ runner.os }}
+
+      - name: Install toolchain build dependencies (cache miss only)
+        if: >-
+          steps.cache-virglrenderer.outputs.cache-hit != 'true' ||
+          steps.cache-slim-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc make nasm meson ninja-build python3-yaml pkg-config curl \
+            libdrm2 libdrm-dev libepoxy-dev libgbm-dev libvulkan1 libvulkan-dev \
+            libva-dev
+
+      - name: Build Venus-enabled virglrenderer & virgl_render_server
+        if: steps.cache-virglrenderer.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TAR="/tmp/virglrenderer-${VIRGLRENDERER_VERSION}.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+            "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/${VIRGLRENDERER_VERSION}/virglrenderer-${VIRGLRENDERER_VERSION}.tar.gz" \
+            -o "$TAR"
+          echo "${VIRGLRENDERER_SHA256}  ${TAR}" | sha256sum -c -
+          tar -xzf "$TAR" -C /tmp
+          cd "/tmp/virglrenderer-${VIRGLRENDERER_VERSION}"
+          meson setup build \
+            --prefix=/usr \
+            --libdir=lib/x86_64-linux-gnu \
+            --libexecdir=libexec \
+            --buildtype=release \
+            -Dc_args="-march=x86-64 -mno-avx -mno-avx2" \
+            -Dvenus=true \
+            -Dtests=false
+          ninja -C build
+          rm -rf /tmp/venus-virglrenderer-slim
+          DESTDIR=/tmp/venus-virglrenderer-slim ninja -C build install
+          test -x /tmp/venus-virglrenderer-slim/usr/libexec/virgl_render_server
+
+      - name: Build slim VA-API-only FFmpeg (libavcodec/libavutil/libswscale)
+        if: steps.cache-slim-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TAR="/tmp/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+            "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+            -o "$TAR"
+          echo "${FFMPEG_SHA256}  ${TAR}" | sha256sum -c -
+          tar -xf "$TAR" -C /tmp
+          cd "/tmp/ffmpeg-${FFMPEG_VERSION}"
+          ./configure \
+            --prefix=/usr \
+            --libdir=/usr/lib/x86_64-linux-gnu \
+            --extra-cflags="-march=x86-64 -mno-avx -mno-avx2" \
+            --enable-shared --disable-static \
+            --disable-programs --disable-doc --disable-debug \
+            --disable-everything --disable-network --disable-autodetect \
+            --disable-avx --disable-avx2 --disable-avx512 \
+            --disable-avformat --disable-avdevice --disable-avfilter \
+            --disable-swresample --disable-postproc \
+            --enable-vaapi --enable-swscale \
+            --enable-decoder=h264,hevc,vp9,av1,mpeg2video,vc1 \
+            --enable-hwaccel=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi,mpeg2_vaapi,vc1_vaapi \
+            --enable-encoder=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi
+          make -j"$(nproc)"
+          rm -rf /tmp/venus-ffmpeg-slim
+          make DESTDIR=/tmp/venus-ffmpeg-slim install
+
   build-guest:
     name: Build Linux guest kernel, kmod & initramfs (${{ matrix.vendor }})
     runs-on: ubuntu-24.04
+    needs: [ prepare-toolchain ]
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -60,8 +196,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            gcc make nasm meson ninja-build python3-yaml \
-            bc bison flex cpio gzip zstd xz-utils kmod pkg-config \
+            gcc make bc bison flex cpio gzip zstd xz-utils kmod pkg-config \
             libssl-dev libelf-dev curl \
             libdrm2 libdrm-dev libepoxy-dev libgbm-dev libvulkan1 libvulkan-dev \
             mesa-vulkan-drivers \
@@ -72,81 +207,26 @@ jobs:
           fi
 
       - name: Restore cached Venus-enabled virglrenderer
-        id: cache-virglrenderer
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/venus-virglrenderer-slim
           key: venus-virglrenderer-v1-${{ env.VIRGLRENDERER_VERSION }}-u2404-${{ runner.os }}
-
-      - name: Build Venus-enabled virglrenderer & virgl_render_server
-        if: steps.cache-virglrenderer.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/${VIRGLRENDERER_VERSION}/virglrenderer-${VIRGLRENDERER_VERSION}.tar.gz" \
-            -o "/tmp/virglrenderer-${VIRGLRENDERER_VERSION}.tar.gz"
-          tar -xzf "/tmp/virglrenderer-${VIRGLRENDERER_VERSION}.tar.gz" -C /tmp
-          cd "/tmp/virglrenderer-${VIRGLRENDERER_VERSION}"
-          meson setup build \
-            --prefix=/usr \
-            --libdir=lib/x86_64-linux-gnu \
-            --libexecdir=libexec \
-            --buildtype=release \
-            -Dc_args="-march=x86-64 -mno-avx -mno-avx2" \
-            -Dvenus=true \
-            -Dtests=false
-          ninja -C build
-          rm -rf /tmp/venus-virglrenderer-slim
-          DESTDIR=/tmp/venus-virglrenderer-slim ninja -C build install
-          test -x /tmp/venus-virglrenderer-slim/usr/libexec/virgl_render_server
-          ls -lh /tmp/venus-virglrenderer-slim/usr/libexec/virgl_render_server \
-            /tmp/venus-virglrenderer-slim/usr/lib/x86_64-linux-gnu/libvirglrenderer.so*
-
-      - name: Install cached Venus-enabled virglrenderer into /usr
-        run: |
-          set -euo pipefail
-          sudo cp -a /tmp/venus-virglrenderer-slim/usr/. /usr/
-          sudo ldconfig
-          test -x /usr/libexec/virgl_render_server
+          fail-on-cache-miss: true
 
       - name: Restore cached slim VA-API-only FFmpeg
-        id: cache-slim-ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/venus-ffmpeg-slim
           key: venus-ffmpeg-slim-v2-${{ env.FFMPEG_VERSION }}-${{ runner.os }}
+          fail-on-cache-miss: true
 
-      - name: Build slim VA-API-only FFmpeg (libavcodec/libavutil/libswscale)
-        if: steps.cache-slim-ffmpeg.outputs.cache-hit != 'true'
+      - name: Install cached virglrenderer & slim FFmpeg into /usr
         run: |
           set -euo pipefail
-          curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
-            -o "/tmp/ffmpeg-${FFMPEG_VERSION}.tar.xz"
-          tar -xf "/tmp/ffmpeg-${FFMPEG_VERSION}.tar.xz" -C /tmp
-          cd "/tmp/ffmpeg-${FFMPEG_VERSION}"
-          ./configure \
-            --prefix=/usr \
-            --libdir=/usr/lib/x86_64-linux-gnu \
-            --extra-cflags="-march=x86-64 -mno-avx -mno-avx2" \
-            --enable-shared --disable-static \
-            --disable-programs --disable-doc --disable-debug \
-            --disable-everything --disable-network --disable-autodetect \
-            --disable-avx --disable-avx2 --disable-avx512 \
-            --disable-avformat --disable-avdevice --disable-avfilter \
-            --disable-swresample --disable-postproc \
-            --enable-vaapi --enable-swscale \
-            --enable-decoder=h264,hevc,vp9,av1,mpeg2video,vc1 \
-            --enable-hwaccel=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi,mpeg2_vaapi,vc1_vaapi \
-            --enable-encoder=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi
-          make -j"$(nproc)"
-          rm -rf /tmp/venus-ffmpeg-slim
-          make DESTDIR=/tmp/venus-ffmpeg-slim install
-          ls -lh /tmp/venus-ffmpeg-slim/usr/lib/x86_64-linux-gnu/lib*.so*
-
-      - name: Install cached slim VA-API-only FFmpeg into /usr
-        run: |
-          set -euo pipefail
+          sudo cp -a /tmp/venus-virglrenderer-slim/usr/. /usr/
           sudo cp -a /tmp/venus-ffmpeg-slim/usr/. /usr/
           sudo ldconfig
+          test -x /usr/libexec/virgl_render_server
           pkg-config --modversion libavcodec libavutil libswscale libva libva-drm
 
       - name: Restore cached guest kernel & renku_venus.ko (${{ matrix.vendor }})
@@ -164,53 +244,24 @@ jobs:
         run: |
           set -euo pipefail
           MAJOR="${LINUX_VERSION%%.*}"
+          TAR="/tmp/linux-${LINUX_VERSION}.tar.xz"
           SRC_DIR="/tmp/linux-${LINUX_VERSION}"
           OUT_DIR="/tmp/venus-guest-kernel-out"
           mkdir -p "$OUT_DIR"
 
-          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/linux-${LINUX_VERSION}.tar.xz" \
-            -o "/tmp/linux-${LINUX_VERSION}.tar.xz"
-          tar -xf "/tmp/linux-${LINUX_VERSION}.tar.xz" -C /tmp
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 \
+            "https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/linux-${LINUX_VERSION}.tar.xz" \
+            -o "$TAR"
+          echo "${LINUX_SHA256}  ${TAR}" | sha256sum -c -
+          tar -xf "$TAR" -C /tmp
 
           make -C "$SRC_DIR" allnoconfig
           "$SRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$SRC_DIR" \
             "$SRC_DIR/.config" "$GITHUB_WORKSPACE/${KERNEL_CONFIG}"
           make -C "$SRC_DIR" olddefconfig
 
-          # Assert critical hardening and vendor DRM symbols survived olddefconfig
-          grep -qx 'CONFIG_SECCOMP_FILTER=y' "$SRC_DIR/.config"
-          grep -qx 'CONFIG_STRICT_KERNEL_RWX=y' "$SRC_DIR/.config"
-          grep -qx 'CONFIG_MODULES=y' "$SRC_DIR/.config"
-          case "${VENDOR}" in
-            intel)
-              grep -qx 'CONFIG_DRM_I915=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_DRM_XE=m' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_DRM_XE_DISPLAY=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_CMDLINE_BOOL=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_CMDLINE="i915.modeset=1 snd_hda_intel.single_cmd=1 snd_hda_intel.snoop=0"' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_FW_LOADER_COMPRESS=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' "$SRC_DIR/.config"
-              ;;
-            amd)
-              grep -qx 'CONFIG_DRM_AMDGPU=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_DRM_AMD_DC=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_CMDLINE_BOOL=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_CMDLINE="amdgpu.modeset=1"' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_FW_LOADER_COMPRESS=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' "$SRC_DIR/.config"
-              ;;
-            nvidia)
-              grep -qx 'CONFIG_DRM_NOUVEAU=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_CMDLINE_BOOL=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_CMDLINE="nouveau.config=NvGspRm=1"' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_FW_LOADER_COMPRESS=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' "$SRC_DIR/.config"
-              ;;
-            virtio)
-              grep -qx 'CONFIG_DRM_VIRTIO_GPU=y' "$SRC_DIR/.config"
-              grep -qx 'CONFIG_DRM_VIRTIO_GPU_KMS=y' "$SRC_DIR/.config"
-              ;;
-          esac
+          # Single source of truth for hardening & vendor DRM/cmdline checks
+          "$GITHUB_WORKSPACE/scripts/check-guest-kconfig.sh" "${VENDOR}" "$SRC_DIR/.config"
 
           make -C "$SRC_DIR" -j"$(nproc)" bzImage modules
           make -C "$GITHUB_WORKSPACE/guest/kmod" KDIR="$SRC_DIR" all
@@ -292,79 +343,60 @@ jobs:
             /tmp/venus-guest-image/initramfs.cpio.gz
           retention-days: 7
 
-  venus-security:
-    name: Reverse Venus build, ASan/UBSan/TSan & QEMU Mode B2 tests (${{ inputs.mode || 'strict' }})
+  mode-b2-qemu:
+    name: QEMU Mode B2 guest security verification (${{ matrix.vendor }})
     runs-on: ubuntu-24.04
     needs: [ build-guest ]
-    timeout-minutes: 25
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        vendor: [ intel, amd, nvidia, virtio ]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Download guest image artifacts (intel, amd, nvidia, virtio)
+      - name: Download guest image artifact (${{ matrix.vendor }})
         uses: actions/download-artifact@v4
         with:
-          pattern: venus-guest-image-*
-          path: /tmp/venus-guest-images
+          name: venus-guest-image-${{ matrix.vendor }}
+          path: /tmp/venus-guest-image
 
-      - name: Install runtime graphics, QEMU, and compiler dependencies
+      - name: Install QEMU & test dependencies
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            gcc make python3 cpio gzip pkg-config \
-            libvulkan1 mesa-vulkan-drivers libvirglrenderer1 \
-            libavcodec-dev libavutil-dev libswscale-dev libva-dev \
-            qemu-system-x86 ovmf
-          sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
+          sudo apt-get install -y -qq gcc make python3 cpio gzip qemu-system-x86 ovmf
 
-      - name: Build guest & transport libraries
-        run: |
-          make all
-          make -C guest libvenus_vaapi.so
-
-      - name: Run Reverse Venus security CI harness (Mode C + QEMU Mode B2 for intel, amd, nvidia, virtio)
+      - name: Run QEMU Mode B2 security harness (${{ matrix.vendor }})
         env:
           CI_MODE: ${{ inputs.mode || 'strict' }}
         run: |
           set -euo pipefail
-          mkdir -p \
-            /tmp/venus-sec-ci-work/intel \
-            /tmp/venus-sec-ci-work/amd \
-            /tmp/venus-sec-ci-work/nvidia \
-            /tmp/venus-sec-ci-work/virtio
+          mkdir -p /tmp/venus-sec-b2
           ./scripts/venus-security-ci.sh \
             --mode "${CI_MODE}" \
-            --guest-image-dir /tmp/venus-guest-images/venus-guest-image-intel \
-            --work-dir /tmp/venus-sec-ci-work/intel
+            --skip-mode-c \
+            --guest-image-dir /tmp/venus-guest-image \
+            --work-dir /tmp/venus-sec-b2
 
-          for vendor in amd nvidia virtio; do
-            echo "=== Running QEMU Mode B2 verification for ${vendor} guest image ==="
-            ./scripts/venus-security-ci.sh \
-              --mode "${CI_MODE}" \
-              --skip-mode-c \
-              --guest-image-dir "/tmp/venus-guest-images/venus-guest-image-${vendor}" \
-              --work-dir "/tmp/venus-sec-ci-work/${vendor}"
-          done
-
-      - name: Upload security CI logs
+      - name: Upload Mode B2 serial & security logs (${{ matrix.vendor }})
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: venus-security-logs-${{ github.run_id }}
+          name: venus-mode-b2-logs-${{ matrix.vendor }}-${{ github.run_id }}
           path: |
-            /tmp/venus-sec-ci-work/*/sec_results.log
-            /tmp/venus-sec-ci-work/intel/mode_c/*.run.log
-            /tmp/venus-sec-ci-work/*/mode_b2/serial_b2.log
-            /tmp/venus-sec-ci-work/*/mode_b2/serial_b2_sec24.log
+            /tmp/venus-sec-b2/sec_results.log
+            /tmp/venus-sec-b2/mode_b2/serial_b2.log
+            /tmp/venus-sec-b2/mode_b2/serial_b2_sec24.log
           if-no-files-found: ignore
           retention-days: 7
 
   package-hpkg:
     name: Build Haiku .hpkg package
     runs-on: ubuntu-24.04
-    needs: [ build-guest, venus-security ]
+    needs: [ mode-c-host-tests, build-guest, mode-b2-qemu ]
     timeout-minutes: 20
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -433,15 +465,23 @@ jobs:
           path: |
             /tmp/haiku-host-tools
             /tmp/haiku-src/haiku/data/system/data/licenses
-          key: haiku-host-package-tool-renku-reverse-venus-v4-u2404-${{ runner.os }}
+          key: haiku-host-package-tool-v5-${{ env.HAIKU_BUILDTOOLS_SHA }}-${{ env.HAIKU_SOURCE_SHA }}-u2404-${{ runner.os }}
 
-      - name: Build Haiku host 'package' tool
+      - name: Build Haiku host 'package' tool (pinned commits)
         if: steps.cache-haiku-pkg-tool.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          mkdir -p /tmp/haiku-src /tmp/haiku-host-tools/lib
-          git clone --depth=1 https://github.com/haiku/buildtools.git /tmp/haiku-src/buildtools
-          git clone --depth=1 --branch renku-reverse-venus https://github.com/ltouati/Source.git /tmp/haiku-src/haiku
+          mkdir -p /tmp/haiku-src/buildtools /tmp/haiku-src/haiku /tmp/haiku-host-tools/lib
+
+          git -C /tmp/haiku-src/buildtools init -q
+          git -C /tmp/haiku-src/buildtools remote add origin https://github.com/haiku/buildtools.git
+          git -C /tmp/haiku-src/buildtools fetch --depth=1 origin "${HAIKU_BUILDTOOLS_SHA}"
+          git -C /tmp/haiku-src/buildtools checkout -q FETCH_HEAD
+
+          git -C /tmp/haiku-src/haiku init -q
+          git -C /tmp/haiku-src/haiku remote add origin https://github.com/ltouati/Source.git
+          git -C /tmp/haiku-src/haiku fetch --depth=1 origin "${HAIKU_SOURCE_SHA}"
+          git -C /tmp/haiku-src/haiku checkout -q FETCH_HEAD
 
           make -C /tmp/haiku-src/buildtools/jam -j"$(nproc)"
           JAM_BIN="$(find /tmp/haiku-src/buildtools/jam -type f -name jam -perm -u+x | head -n 1)"

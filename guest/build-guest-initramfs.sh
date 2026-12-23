@@ -14,6 +14,7 @@ set -eu
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HW_DRIVERS=0
 VAAPI=0
+FIRMWARE_ONLY=0
 HW_VENDOR=""
 GPU_MODE="auto"
 KMOD_PATHS=""
@@ -27,6 +28,10 @@ while [ $# -gt 0 ]; do
 			;;
 		--vaapi)
 			VAAPI=1
+			shift
+			;;
+		--firmware-only)
+			FIRMWARE_ONLY=1
 			shift
 			;;
 		--vendor)
@@ -84,6 +89,86 @@ OUT_CPIO="${OUT_CPIO:-$SCRIPT_DIR/venus-guest-initramfs.cpio.gz}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 chmod 0755 "$STAGE"
+
+copy_firmware_dir() {
+	fw_sub="$1"
+	fw_src="${VENUS_FW_ROOT:-/lib/firmware}/$fw_sub"
+	fw_dst="$STAGE/lib/firmware/$fw_sub"
+	if [ -d "$fw_src" ]; then
+		echo "Bundling ${fw_sub} firmware from ${fw_src}..."
+		mkdir -p "$fw_dst"
+		cp -a "$fw_src/." "$fw_dst/"
+		find "$fw_dst" -type f -exec chmod 0644 {} +
+	fi
+}
+
+bundle_vendor_firmware() {
+	VENDOR_FW="$1"
+	case "$VENDOR_FW" in
+		intel|all)
+			copy_firmware_dir i915
+			copy_firmware_dir xe
+			;;
+	esac
+	case "$VENDOR_FW" in
+		amd|all)
+			copy_firmware_dir amdgpu
+			;;
+	esac
+	case "$VENDOR_FW" in
+		nvidia|all)
+			# Bundle redistributable linux-firmware NVIDIA GSP-RM blobs (535.113.01)
+			# with symlink deduplication across Turing (tu10x/tu11x), Ampere (ga10x),
+			# and Ada Lovelace (ad10x) so nouveau.config=NvGspRm=1 works out of the box.
+			FW_ROOT="${VENUS_FW_ROOT:-/lib/firmware}"
+			NV_FW_SRC="$FW_ROOT/nvidia"
+			NV_FW_DST="$STAGE/lib/firmware/nvidia"
+			GSP_VER="535.113.01"
+			if [ -d "$NV_FW_SRC/ga102/gsp" ] || [ -d "$NV_FW_SRC/tu102/gsp" ]; then
+				echo "Bundling NVIDIA GSP-RM ${GSP_VER} firmware from ${NV_FW_SRC}..."
+				for fam in tu102 tu116 ga100 ga102 ad102; do
+					[ -d "$NV_FW_SRC/$fam/gsp" ] || continue
+					mkdir -p "$NV_FW_DST/$fam/gsp"
+					for blob in "$NV_FW_SRC/$fam/gsp/"*"-${GSP_VER}.bin" \
+						"$NV_FW_SRC/$fam/gsp/"*"-${GSP_VER}.bin.zst"; do
+						[ -e "$blob" ] || [ -L "$blob" ] || continue
+						cp -P "$blob" "$NV_FW_DST/$fam/gsp/"
+						if [ ! -L "$NV_FW_DST/$fam/gsp/$(basename "$blob")" ]; then
+							chmod 0644 "$NV_FW_DST/$fam/gsp/$(basename "$blob")"
+						fi
+					done
+				done
+				if [ -d "$NV_FW_DST/ga102/gsp" ]; then
+					for sib in ga103 ga104 ga106 ga107; do
+						mkdir -p "$NV_FW_DST/$sib"
+						ln -sfn "../ga102/gsp" "$NV_FW_DST/$sib/gsp"
+					done
+				fi
+				if [ -d "$NV_FW_DST/tu102/gsp" ]; then
+					for sib in tu104 tu106; do
+						mkdir -p "$NV_FW_DST/$sib"
+						ln -sfn "../tu102/gsp" "$NV_FW_DST/$sib/gsp"
+					done
+				fi
+				if [ -d "$NV_FW_DST/tu116/gsp" ]; then
+					mkdir -p "$NV_FW_DST/tu117"
+					ln -sfn "../tu116/gsp" "$NV_FW_DST/tu117/gsp"
+				fi
+				if [ -d "$NV_FW_DST/ad102/gsp" ]; then
+					for sib in ad103 ad104 ad106 ad107; do
+						ln -sfn "ad102" "$NV_FW_DST/$sib"
+					done
+				fi
+			fi
+			;;
+	esac
+}
+
+if [ "$FIRMWARE_ONLY" = "1" ]; then
+	bundle_vendor_firmware "${HW_VENDOR:-all}"
+	(cd "$STAGE" && find . | sort | cpio -o -H newc --quiet | gzip -9) > "$OUT_CPIO"
+	exit 0
+fi
 
 make -C "$SCRIPT_DIR" venus_guestd libvenus_sync_hook.so
 
@@ -147,18 +232,6 @@ copy_icd_glob() {
 	done
 }
 
-copy_firmware_dir() {
-	fw_sub="$1"
-	fw_src="${VENUS_FW_ROOT:-/lib/firmware}/$fw_sub"
-	fw_dst="$STAGE/lib/firmware/$fw_sub"
-	if [ -d "$fw_src" ]; then
-		echo "Bundling ${fw_sub} firmware from ${fw_src}..."
-		mkdir -p "$fw_dst"
-		cp -a "$fw_src/." "$fw_dst/"
-		find "$fw_dst" -type f -exec chmod 0644 {} +
-	fi
-}
-
 if [ "$HW_DRIVERS" = "1" ]; then
 	if [ ! -x "$STAGE/usr/libexec/virgl_render_server" ]; then
 		echo "Error: /usr/libexec/virgl_render_server not found; install Venus-enabled virglrenderer (>= 1.1)" >&2
@@ -178,8 +251,6 @@ if [ "$HW_DRIVERS" = "1" ]; then
 			copy_icd_glob \
 				/usr/share/vulkan/icd.d/intel_icd*.json \
 				/usr/share/vulkan/icd.d/intel_hasvk_icd*.json
-			copy_firmware_dir i915
-			copy_firmware_dir xe
 			;;
 	esac
 	case "$VENDOR_SEL" in
@@ -190,7 +261,6 @@ if [ "$HW_DRIVERS" = "1" ]; then
 				copy_candidate "$candidate"
 			done
 			copy_icd_glob /usr/share/vulkan/icd.d/radeon_icd*.json
-			copy_firmware_dir amdgpu
 			;;
 	esac
 	case "$VENDOR_SEL" in
@@ -201,54 +271,9 @@ if [ "$HW_DRIVERS" = "1" ]; then
 				copy_candidate "$candidate"
 			done
 			copy_icd_glob /usr/share/vulkan/icd.d/nouveau_icd*.json
-
-			# Bundle redistributable linux-firmware NVIDIA GSP-RM blobs (535.113.01)
-			# with symlink deduplication across Turing (tu10x/tu11x), Ampere (ga10x),
-			# and Ada Lovelace (ad10x) so nouveau.config=NvGspRm=1 works out of the box.
-			FW_ROOT="${VENUS_FW_ROOT:-/lib/firmware}"
-			NV_FW_SRC="$FW_ROOT/nvidia"
-			NV_FW_DST="$STAGE/lib/firmware/nvidia"
-			GSP_VER="535.113.01"
-			if [ -d "$NV_FW_SRC/ga102/gsp" ] || [ -d "$NV_FW_SRC/tu102/gsp" ]; then
-				echo "Bundling NVIDIA GSP-RM ${GSP_VER} firmware from ${NV_FW_SRC}..."
-				for fam in tu102 tu116 ga100 ga102 ad102; do
-					[ -d "$NV_FW_SRC/$fam/gsp" ] || continue
-					mkdir -p "$NV_FW_DST/$fam/gsp"
-					for blob in "$NV_FW_SRC/$fam/gsp/"*"-${GSP_VER}.bin" \
-						"$NV_FW_SRC/$fam/gsp/"*"-${GSP_VER}.bin.zst"; do
-						[ -e "$blob" ] || [ -L "$blob" ] || continue
-						cp -P "$blob" "$NV_FW_DST/$fam/gsp/"
-						if [ ! -L "$NV_FW_DST/$fam/gsp/$(basename "$blob")" ]; then
-							chmod 0644 "$NV_FW_DST/$fam/gsp/$(basename "$blob")"
-						fi
-					done
-				done
-				if [ -d "$NV_FW_DST/ga102/gsp" ]; then
-					for sib in ga103 ga104 ga106 ga107; do
-						mkdir -p "$NV_FW_DST/$sib"
-						ln -sfn "../ga102/gsp" "$NV_FW_DST/$sib/gsp"
-					done
-				fi
-				if [ -d "$NV_FW_DST/tu102/gsp" ]; then
-					for sib in tu104 tu106; do
-						mkdir -p "$NV_FW_DST/$sib"
-						ln -sfn "../tu102/gsp" "$NV_FW_DST/$sib/gsp"
-					done
-				fi
-				if [ -d "$NV_FW_DST/tu116/gsp" ]; then
-					mkdir -p "$NV_FW_DST/tu117"
-					ln -sfn "../tu116/gsp" "$NV_FW_DST/tu117/gsp"
-				fi
-				if [ -d "$NV_FW_DST/ad102/gsp" ]; then
-					for sib in ad103 ad104 ad106 ad107; do
-						ln -sfn "ad102" "$NV_FW_DST/$sib"
-					done
-				fi
-			elif [ "$VENDOR_SEL" = "nvidia" ]; then
-				echo "Warning: NVIDIA GSP-RM ${GSP_VER} firmware not found under ${NV_FW_SRC} (install linux-firmware)" >&2
-			fi
 			;;
 	esac
+	bundle_vendor_firmware "$VENDOR_SEL"
 	case "$VENDOR_SEL" in
 		virtio|all)
 			for candidate in \
