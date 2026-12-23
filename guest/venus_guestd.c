@@ -4625,7 +4625,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 							.opaque = g,
 						};
 						imported_shm = guestd_import_bar_slice_blob(&imp_ops,
-							vres, dev_off, cmd.size,
+							ctx != NULL, vres, dev_off, cmd.size,
 							cmd.blob_mem, cmd.blob_id, virgl_blob_flags, &rc);
 					}
 

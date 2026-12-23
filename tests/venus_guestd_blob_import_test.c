@@ -92,33 +92,37 @@ mock_close(void *opaque, int fd)
 static void
 test_wants_dmabuf_predicate(void)
 {
-	/* Venus rings / CS / reply shmem: MAPPABLE only -> must stay FD_TYPE_SHM */
-	CHECK(!guestd_blob_wants_dmabuf_import(VENUS_BLOB_MEM_GUEST, 0,
+	/* Venus rings / CS / reply shmem on a bound context: must stay FD_TYPE_SHM,
+	 * including legacy Mesa builds that set MAPPABLE|SHAREABLE without CROSS_DEVICE. */
+	CHECK(!guestd_blob_wants_dmabuf_import(true, VENUS_BLOB_MEM_GUEST, 0,
 		VENUS_BLOB_FLAG_MAPPABLE),
 		"MAPPABLE-only MEM_GUEST blob_id=0 must stay SHM");
-	CHECK(!guestd_blob_wants_dmabuf_import(VENUS_BLOB_MEM_GUEST, 0, 0),
+	CHECK(!guestd_blob_wants_dmabuf_import(true, VENUS_BLOB_MEM_GUEST, 0, 0),
 		"flagless MEM_GUEST blob_id=0 must stay SHM");
-
-	/* Shareable / cross-device MEM_GUEST blob_id=0 -> must use FD_TYPE_DMABUF */
-	CHECK(guestd_blob_wants_dmabuf_import(VENUS_BLOB_MEM_GUEST, 0,
+	CHECK(!guestd_blob_wants_dmabuf_import(true, VENUS_BLOB_MEM_GUEST, 0,
 		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE),
-		"MAPPABLE|SHAREABLE MEM_GUEST blob_id=0 must use DMABUF");
-	CHECK(guestd_blob_wants_dmabuf_import(VENUS_BLOB_MEM_GUEST, 0,
+		"ctx!=0 MAPPABLE|SHAREABLE ring (legacy Mesa) must stay SHM");
+
+	/* Context-less shareable or any CROSS_DEVICE MEM_GUEST blob_id=0 -> FD_TYPE_DMABUF */
+	CHECK(guestd_blob_wants_dmabuf_import(false, VENUS_BLOB_MEM_GUEST, 0,
+		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE),
+		"ctx=0 MAPPABLE|SHAREABLE MEM_GUEST blob_id=0 must use DMABUF");
+	CHECK(guestd_blob_wants_dmabuf_import(true, VENUS_BLOB_MEM_GUEST, 0,
 		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE |
 		VENUS_BLOB_FLAG_CROSS_DEVICE),
 		"MAPPABLE|SHAREABLE|CROSS_DEVICE MEM_GUEST blob_id=0 must use DMABUF");
-	CHECK(guestd_blob_wants_dmabuf_import(VENUS_BLOB_MEM_GUEST, 0,
+	CHECK(guestd_blob_wants_dmabuf_import(true, VENUS_BLOB_MEM_GUEST, 0,
 		VENUS_BLOB_FLAG_CROSS_DEVICE),
 		"CROSS_DEVICE MEM_GUEST blob_id=0 must use DMABUF");
 
 	/* Non-zero blob_id or HOST3D must NOT trigger MEM_GUEST slice dmabuf path */
-	CHECK(!guestd_blob_wants_dmabuf_import(VENUS_BLOB_MEM_GUEST, 7,
+	CHECK(!guestd_blob_wants_dmabuf_import(false, VENUS_BLOB_MEM_GUEST, 7,
 		VENUS_BLOB_FLAG_SHAREABLE),
 		"blob_id!=0 must not select MEM_GUEST slice dmabuf");
-	CHECK(!guestd_blob_wants_dmabuf_import(VENUS_BLOB_MEM_HOST3D, 0,
+	CHECK(!guestd_blob_wants_dmabuf_import(false, VENUS_BLOB_MEM_HOST3D, 0,
 		VENUS_BLOB_FLAG_SHAREABLE),
 		"HOST3D must not select MEM_GUEST slice dmabuf");
-	CHECK(!guestd_blob_wants_dmabuf_import(VENUS_BLOB_MEM_HOST3D_GUEST, 0,
+	CHECK(!guestd_blob_wants_dmabuf_import(false, VENUS_BLOB_MEM_HOST3D_GUEST, 0,
 		VENUS_BLOB_FLAG_SHAREABLE),
 		"HOST3D_GUEST must not select MEM_GUEST slice dmabuf");
 }
@@ -138,7 +142,7 @@ test_mappable_only_uses_shm(void)
 		.opaque = &m,
 	};
 	int rc = -1;
-	bool ok = guestd_import_bar_slice_blob(&ops, 99, 0x20000ULL, 65536ULL,
+	bool ok = guestd_import_bar_slice_blob(&ops, true, 99, 0x20000ULL, 65536ULL,
 		VENUS_BLOB_MEM_GUEST, 0, VENUS_BLOB_FLAG_MAPPABLE, &rc);
 
 	CHECK(ok && rc == 0, "MAPPABLE-only import should succeed");
@@ -172,7 +176,7 @@ test_shareable_uses_dmabuf(void)
 		.opaque = &m,
 	};
 	int rc = -1;
-	bool ok = guestd_import_bar_slice_blob(&ops, 105, 0x40000ULL, 460800ULL,
+	bool ok = guestd_import_bar_slice_blob(&ops, true, 105, 0x40000ULL, 460800ULL,
 		VENUS_BLOB_MEM_GUEST, 0,
 		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE |
 		VENUS_BLOB_FLAG_CROSS_DEVICE, &rc);
@@ -210,7 +214,7 @@ test_legacy_kmod_einval_falls_back_to_shm(void)
 		.opaque = &m,
 	};
 	int rc = -1;
-	bool ok = guestd_import_bar_slice_blob(&ops, 200, 0x10000ULL, 4096ULL,
+	bool ok = guestd_import_bar_slice_blob(&ops, false, 200, 0x10000ULL, 4096ULL,
 		VENUS_BLOB_MEM_GUEST, 0,
 		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE, &rc);
 
@@ -241,7 +245,7 @@ test_non_einval_export_error_does_not_downgrade(void)
 		.opaque = &m,
 	};
 	int rc = 0;
-	bool ok = guestd_import_bar_slice_blob(&ops, 201, 0x10000ULL, 4096ULL,
+	bool ok = guestd_import_bar_slice_blob(&ops, false, 201, 0x10000ULL, 4096ULL,
 		VENUS_BLOB_MEM_GUEST, 0,
 		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE, &rc);
 
@@ -266,7 +270,7 @@ test_import_failure_closes_exported_fd(void)
 		.opaque = &m,
 	};
 	int rc = 0;
-	bool ok = guestd_import_bar_slice_blob(&ops, 202, 0x10000ULL, 4096ULL,
+	bool ok = guestd_import_bar_slice_blob(&ops, false, 202, 0x10000ULL, 4096ULL,
 		VENUS_BLOB_MEM_GUEST, 0,
 		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE, &rc);
 

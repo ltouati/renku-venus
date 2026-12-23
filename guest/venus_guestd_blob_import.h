@@ -63,21 +63,26 @@ struct guestd_bar_slice_import_ops {
 };
 
 /*
- * Shareable or cross-device VIRTGPU_BLOB_MEM_GUEST (blob_id == 0) blobs
- * (e.g. minigbm / OzoneImageBacking pixel buffers) must be imported into
- * virglrenderer as VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF so virgl_render_server's
- * vkGetMemoryResourcePropertiesMESA and vkAllocateMemory(VkImportMemoryResourceInfoMESA)
- * accept them. Non-shareable MAPPABLE-only blob_id == 0 blobs (Venus command
- * stream rings and reply shmem) must remain VIRGL_RENDERER_BLOB_FD_TYPE_SHM.
+ * Cross-device VIRTGPU_BLOB_MEM_GUEST (blob_id == 0) blobs, or context-less
+ * (ctx_id == 0) shareable blobs (e.g. minigbm / OzoneImageBacking pixel buffers),
+ * must be imported into virglrenderer as VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF so
+ * virgl_render_server's vkGetMemoryResourcePropertiesMESA and
+ * vkAllocateMemory(VkImportMemoryResourceInfoMESA) accept them.
+ *
+ * Bound-context (ctx_id != 0) MAPPABLE or legacy MAPPABLE|SHAREABLE blob_id == 0
+ * blobs without CROSS_DEVICE (Venus command stream rings and reply shmem,
+ * including older Mesa libvulkan_renku_venus.so builds) must remain
+ * VIRGL_RENDERER_BLOB_FD_TYPE_SHM so vkCreateRingMESA succeeds.
  */
 static inline bool
-guestd_blob_wants_dmabuf_import(uint32_t blob_mem, uint64_t blob_id,
-	uint32_t virgl_blob_flags)
+guestd_blob_wants_dmabuf_import(bool has_ctx, uint32_t blob_mem,
+	uint64_t blob_id, uint32_t virgl_blob_flags)
 {
-	return blob_mem == VENUS_BLOB_MEM_GUEST &&
-		blob_id == 0 &&
-		(virgl_blob_flags & (VENUS_BLOB_FLAG_SHAREABLE |
-			VENUS_BLOB_FLAG_CROSS_DEVICE)) != 0;
+	if (blob_mem != VENUS_BLOB_MEM_GUEST || blob_id != 0)
+		return false;
+	if ((virgl_blob_flags & VENUS_BLOB_FLAG_CROSS_DEVICE) != 0)
+		return true;
+	return !has_ctx && (virgl_blob_flags & VENUS_BLOB_FLAG_SHAREABLE) != 0;
 }
 
 /*
@@ -95,12 +100,13 @@ guestd_blob_want_virgl(bool virgl_active, bool has_ctx, bool ctx_use_virgl,
 		return false;
 	if (has_ctx)
 		return ctx_use_virgl;
-	return guestd_blob_wants_dmabuf_import(blob_mem, blob_id, virgl_blob_flags);
+	return guestd_blob_wants_dmabuf_import(false, blob_mem, blob_id,
+		virgl_blob_flags);
 }
 
 static inline bool
 guestd_import_bar_slice_blob(const struct guestd_bar_slice_import_ops *ops,
-	uint32_t vres, uint64_t dev_off, uint64_t size,
+	bool has_ctx, uint32_t vres, uint64_t dev_off, uint64_t size,
 	uint32_t blob_mem, uint64_t blob_id, uint32_t virgl_blob_flags,
 	int *out_rc)
 {
@@ -111,8 +117,8 @@ guestd_import_bar_slice_blob(const struct guestd_bar_slice_import_ops *ops,
 		return false;
 	}
 
-	bool want_dmabuf = guestd_blob_wants_dmabuf_import(blob_mem, blob_id,
-		virgl_blob_flags);
+	bool want_dmabuf = guestd_blob_wants_dmabuf_import(has_ctx, blob_mem,
+		blob_id, virgl_blob_flags);
 	uint32_t fd_type = want_dmabuf
 		? VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF
 		: VIRGL_RENDERER_BLOB_FD_TYPE_SHM;
