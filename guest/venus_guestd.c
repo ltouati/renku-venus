@@ -2933,6 +2933,60 @@ guestd_start_exact_sync_server(struct guestd_state *g)
 }
 
 static bool
+guestd_find_hw_vk_icds(uint32_t vendor_id, char *out, size_t out_len)
+{
+	if (out == NULL || out_len == 0)
+		return false;
+	static const char *const icd_dir = "/usr/share/vulkan/icd.d";
+	const char *vendor_prefix = NULL;
+	switch (vendor_id) {
+	case 0x10de:
+		vendor_prefix = "nouveau_icd";
+		break;
+	case 0x1002:
+		vendor_prefix = "radeon_icd";
+		break;
+	case 0x8086:
+		vendor_prefix = "intel_";
+		break;
+	default:
+		break;
+	}
+
+	DIR *d = opendir(icd_dir);
+	if (d == NULL)
+		return false;
+
+	size_t pos = 0;
+	out[0] = '\0';
+	for (int pass = 0; pass < 2 && pos == 0; pass++) {
+		if (pass == 0 && vendor_prefix == NULL)
+			continue;
+		rewinddir(d);
+		struct dirent *ent;
+		while ((ent = readdir(d)) != NULL) {
+			const char *name = ent->d_name;
+			size_t nlen = strlen(name);
+			if (nlen < 6 || strcmp(name + nlen - 5, ".json") != 0)
+				continue;
+			if (strncmp(name, "lvp_icd", 7) == 0)
+				continue;
+			if (pass == 0 && strncmp(name, vendor_prefix, strlen(vendor_prefix)) != 0)
+				continue;
+			int n = snprintf(out + pos, out_len - pos, "%s%s/%s",
+				pos > 0 ? ":" : "", icd_dir, name);
+			if (n <= 0 || (size_t)n >= out_len - pos) {
+				out[pos] = '\0';
+				break;
+			}
+			pos += (size_t)n;
+		}
+	}
+	closedir(d);
+	return pos > 0;
+}
+
+static bool
 guestd_init_virgl(struct guestd_state *g)
 {
 	struct virgl_funcs *v = &g->virgl;
@@ -2997,7 +3051,21 @@ guestd_init_virgl(struct guestd_state *g)
 			used_hook = true;
 		}
 	}
+	bool pinned_icd = false;
+	if (g->vk_is_hw_gpu
+	    && getenv("VK_ICD_FILENAMES") == NULL
+	    && getenv("VK_DRIVER_FILES") == NULL) {
+		char icd_list[512];
+		if (guestd_find_hw_vk_icds(g->vk_props.vendorID, icd_list, sizeof(icd_list))) {
+			setenv("VK_ICD_FILENAMES", icd_list, 1);
+			pinned_icd = true;
+			fprintf(stderr, "venus_guestd: pinned virgl_render_server VK_ICD_FILENAMES=%s\n",
+				icd_list);
+		}
+	}
 	int init_rc = v->init(g, flags, &cbs);
+	if (pinned_icd)
+		unsetenv("VK_ICD_FILENAMES");
 	if (used_hook)
 		unsetenv("LD_PRELOAD");
 	if (init_rc != 0)

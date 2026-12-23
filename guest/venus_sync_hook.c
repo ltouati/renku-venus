@@ -1069,6 +1069,41 @@ cbc_patch_props2(void *phys, void *pProps)
 	}
 }
 
+struct hook_vk_phys_dev_props2_head {
+	uint32_t sType;
+	void *pNext;
+	uint32_t apiVersion;
+	uint32_t driverVersion;
+	uint32_t vendorID;
+};
+_Static_assert(offsetof(struct hook_vk_phys_dev_props2_head, vendorID) == 24,
+	"VkPhysicalDeviceProperties2.properties.vendorID offset must be 24");
+
+static void
+venus_patch_nvidia_vendor_id_props2(void *pProps)
+{
+	/*
+	 * Mesa >= 26.2 Venus (vn_wsi.c) zeroes out VK_EXT_physical_device_drm
+	 * (drmRenderMajor/Minor = 0:0) and VK_EXT_pci_bus_info whenever
+	 * props->vendorID == 0x10de (NVIDIA) and app_name != "gamescope".
+	 * That breaks Zink's zink_get_display_device() DRM node match on
+	 * /dev/dri/renderD128 ("ZINK: failed to choose pdev").
+	 * Remap 0x10de -> 0x1af4 (VirtIO) for Venus guests while preserving
+	 * deviceName and driverID (NVK).
+	 */
+	if (pProps == NULL)
+		return;
+	const char *keep = getenv("RENKU_VENUS_KEEP_NVIDIA_VENDOR_ID");
+	if (keep != NULL && keep[0] == '1')
+		return;
+	struct hook_vk_phys_dev_props2_head *props =
+		(struct hook_vk_phys_dev_props2_head *)pProps;
+	if (props->sType != 1000059001U) /* VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 */
+		return;
+	if (props->vendorID == 0x10deU)
+		props->vendorID = 0x1af4U;
+}
+
 static void
 hook_vkGetPhysicalDeviceProperties2(void *phys, void *pProps)
 {
@@ -1078,6 +1113,7 @@ hook_vkGetPhysicalDeviceProperties2(void *phys, void *pProps)
 		return;
 	real_fn(phys, pProps);
 	cbc_patch_props2(phys, pProps);
+	venus_patch_nvidia_vendor_id_props2(pProps);
 }
 
 static void
@@ -1089,6 +1125,7 @@ hook_vkGetPhysicalDeviceProperties2KHR(void *phys, void *pProps)
 		return;
 	real_fn(phys, pProps);
 	cbc_patch_props2(phys, pProps);
+	venus_patch_nvidia_vendor_id_props2(pProps);
 }
 
 static int32_t
