@@ -133,6 +133,7 @@ provides {
 
 requires {
 	haiku >= R1~beta1
+	renku_venus
 ${REQUIRES_BLOCK}}
 EOF
 	"$PACKAGE_BIN" create -C "$STAGE" "$PKG_FILE"
@@ -214,6 +215,7 @@ ${PROVIDES_EXTRA}}
 
 ${CONFLICTS_BLOCK}requires {
 	haiku >= R1~beta1
+	renku_venus
 }
 EOF
 
