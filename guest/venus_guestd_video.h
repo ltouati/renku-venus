@@ -891,8 +891,8 @@ guestd_video_update_scanout_vk(struct guestd_state *g,
 
 		struct VkMemoryRequirements bmr;
 		vk->GetBufferMemoryRequirements(g->vk_device, vk_buf, &bmr);
-		uint32_t bmt = vk_find_memory_type(&g->vk_mem_props, bmr.memoryTypeBits,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		uint32_t bmt = vk_find_host_staging_memory_type(&g->vk_mem_props,
+			bmr.memoryTypeBits);
 		if (bmt == UINT32_MAX)
 			goto fail_locked;
 

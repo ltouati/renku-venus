@@ -297,6 +297,14 @@ run_mode_c() {
 		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
 		"$REPO_ROOT/tests/venus_guestd_blob_import_test.c" \
 		-o "$out/venus_guestd_blob_import_test"
+	build_c venus_guestd_vk_mem_test \
+		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
+		"$REPO_ROOT/tests/venus_guestd_vk_mem_test.c" \
+		-o "$out/venus_guestd_vk_mem_test"
+	build_c venus_vmm_pit_test \
+		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
+		"$REPO_ROOT/tests/venus_vmm_pit_test.c" \
+		-o "$out/venus_vmm_pit_test"
 	build_c libvenus_sync_hook_ci \
 		gcc -O2 -Wall -Wextra -Werror -std=c11 -shared -fPIC -fvisibility=hidden \
 		"$REPO_ROOT/guest/venus_sync_hook.c" \
@@ -385,6 +393,12 @@ run_mode_c() {
 	run_c_step venus_guestd_blob_import_test 0 \
 		env ASAN_OPTIONS="$asan_noleak" UBSAN_OPTIONS="$ubsan_opts" \
 		"$out/venus_guestd_blob_import_test"
+	run_c_step venus_guestd_vk_mem_test 0 \
+		env ASAN_OPTIONS="$asan_strict" UBSAN_OPTIONS="$ubsan_opts" \
+		"$out/venus_guestd_vk_mem_test"
+	run_c_step venus_vmm_pit_test 0 \
+		env ASAN_OPTIONS="$asan_strict" UBSAN_OPTIONS="$ubsan_opts" \
+		"$out/venus_vmm_pit_test"
 	run_c_step venus_guest_firmware_test 0 \
 		"$REPO_ROOT/tests/venus_guest_firmware_test.sh"
 	run_c_step venus_sync_hook_border_test 0 \

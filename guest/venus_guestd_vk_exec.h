@@ -2210,15 +2210,8 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 					if (vr == VK_SUCCESS) {
 						struct VkMemoryRequirements mr;
 						vk->GetBufferMemoryRequirements(g->vk_device, s->present_stg_buf, &mr);
-						uint32_t mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
-							VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-							| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-							| VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-						if (mt == UINT32_MAX) {
-							mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
-								VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-								| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-						}
+						uint32_t mt = vk_find_host_staging_memory_type(&g->vk_mem_props,
+							mr.memoryTypeBits);
 						if (mt == UINT32_MAX) {
 							vr = -1;
 						} else {

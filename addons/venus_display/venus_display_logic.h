@@ -352,6 +352,23 @@ venus_present_record(struct venus_present_tracker* tr, uint64_t frame_seq,
 	tr->refresh_interval_us = venus_mode_refresh_interval_us(refresh_mhz);
 }
 
+/*
+ * Compute how many semaphore tokens to release on a vblank so every thread
+ * currently blocked on B_ACCELERANT_RETRACE_SEMAPHORE (e.g. app_server
+ * compositor + BScreen::WaitForRetrace() clients) wakes on the same vblank.
+ */
+static inline int32_t
+venus_retrace_release_count(int32_t sem_count)
+{
+	if (sem_count > 0)
+		return 0;
+	if (sem_count == 0)
+		return 1;
+	if (sem_count <= -1024)
+		return 1024;
+	return -sem_count;
+}
+
 static inline bool
 venus_build_gamma_cmd(uint32_t output_id, const uint16_t* red,
 	const uint16_t* green, const uint16_t* blue, uint32_t entries,

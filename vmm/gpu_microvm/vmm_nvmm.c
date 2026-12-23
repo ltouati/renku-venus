@@ -76,6 +76,8 @@ struct microvm_state {
 	area_id shm_area;
 
 	struct uart16550 uart;
+	struct microvm_pit_ch2 pit_ch2;
+	uint32_t tsc_khz;
 	struct pci_bus pci;
 	struct venus_pci_dev venus_dev;
 	struct microvm_pt_slot pt_slots[MICROVM_MAX_PT_DEVICES];
@@ -146,6 +148,36 @@ vm_monotonic_ms(void)
 	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
 		return 0;
 	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+
+static uint64_t
+vm_monotonic_ns(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+
+static uint32_t
+vm_measure_tsc_khz(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+	uint32_t lo0, hi0, lo1, hi1;
+	uint64_t t0 = vm_monotonic_ns();
+	__asm__ __volatile__("lfence; rdtsc" : "=a"(lo0), "=d"(hi0) :: "memory");
+	struct timespec req = { 0, 10000000L }; /* 10 ms */
+	(void)nanosleep(&req, NULL);
+	__asm__ __volatile__("lfence; rdtsc" : "=a"(lo1), "=d"(hi1) :: "memory");
+	uint64_t t1 = vm_monotonic_ns();
+	uint64_t tsc0 = ((uint64_t)hi0 << 32) | lo0;
+	uint64_t tsc1 = ((uint64_t)hi1 << 32) | lo1;
+	if (tsc1 > tsc0 && t1 > t0)
+		return microvm_tsc_khz_from_delta(tsc1 - tsc0, t1 - t0);
+#endif
+	return 0U;
 }
 
 
@@ -1168,11 +1200,29 @@ vm_io_callback(struct nvmm_io *io)
 		return;
 	}
 
-	/* Benign legacy ports (POST 0x80, speaker 0x61, CMOS 0x70/0x71). */
+	/* 8254 PIT Channel 2 (0x42 data, 0x43 ctrl, 0x61 gate/OUT) for Linux TSC calibration */
+	if (port == 0x42U || port == 0x43U || port == 0x61U) {
+		uint64_t now_ns = vm_monotonic_ns();
+		if (port == 0x42U) {
+			if (io->in)
+				io->data[0] = microvm_pit_ch2_read_data(&vm->pit_ch2, now_ns);
+			else
+				microvm_pit_ch2_write_data(&vm->pit_ch2, io->data[0], now_ns);
+		} else if (port == 0x43U) {
+			if (!io->in)
+				microvm_pit_ch2_write_ctrl(&vm->pit_ch2, io->data[0], now_ns);
+		} else {
+			if (io->in)
+				io->data[0] = microvm_pit_ch2_read_port61(&vm->pit_ch2, now_ns);
+			else
+				microvm_pit_ch2_write_port61(&vm->pit_ch2, io->data[0], now_ns);
+		}
+		return;
+	}
+
+	/* Benign legacy ports (POST 0x80, CMOS 0x70/0x71). */
 	if (io->in) {
-		if (port == 0x61U)
-			io->data[0] = 0x20U;
-		else if (port == 0x71U)
+		if (port == 0x71U)
 			io->data[0] = 0x00U;
 		else
 			memset(io->data, 0xFF, io->size);
@@ -1398,6 +1448,30 @@ setup_vcpu_64bit(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
 }
 
 
+static bool
+handle_vmware_io(struct microvm_state *vm)
+{
+	if (vm->tsc_khz == 0U || !vm->vcpu.exit->u.io.in ||
+	    vm->vcpu.exit->u.io.rep || vm->vcpu.exit->u.io.operand_size != 4U ||
+	    vm->vcpu.exit->u.io.port != MICROVM_VMWARE_PORT)
+		return false;
+	if (nvmm_vcpu_getstate(&vm->mach, &vm->vcpu, NVMM_X64_STATE_GPRS) != 0)
+		return false;
+	uint32_t in_eax = (uint32_t)(vm->vcpu.state->gprs[NVMM_X64_GPR_RAX] & 0xFFFFFFFFULL);
+	uint32_t in_ecx = (uint32_t)(vm->vcpu.state->gprs[NVMM_X64_GPR_RCX] & 0xFFFFFFFFULL);
+	uint32_t out_eax = 0, out_ebx = 0, out_ecx = 0;
+	if (!microvm_vmware_gethz(vm->tsc_khz, in_eax, in_ecx,
+	    &out_eax, &out_ebx, &out_ecx))
+		return false;
+	vm->vcpu.state->gprs[NVMM_X64_GPR_RAX] = out_eax;
+	vm->vcpu.state->gprs[NVMM_X64_GPR_RBX] = out_ebx;
+	vm->vcpu.state->gprs[NVMM_X64_GPR_RCX] = out_ecx;
+	vm->vcpu.state->gprs[NVMM_X64_GPR_RIP] = vm->vcpu.exit->u.io.npc;
+	(void)nvmm_vcpu_setstate(&vm->mach, &vm->vcpu, NVMM_X64_STATE_GPRS);
+	return true;
+}
+
+
 static void
 handle_rdmsr(struct microvm_state *vm)
 {
@@ -1419,7 +1493,8 @@ handle_rdmsr(struct microvm_state *vm)
 			val = vm->vcpu.state->msrs[NVMM_X64_MSR_EFER];
 			break;
 		default:
-			val = 0;
+			if (!microvm_mtrr_msr_read(msr, &val))
+				val = 0;
 			break;
 	}
 
@@ -1613,6 +1688,7 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 
 	/* Initialize virtual devices */
 	uart16550_init(&vm.uart, uart_tx_handler, vm_irq_line_handler, &vm);
+	microvm_pit_ch2_init(&vm.pit_ch2);
 	pci_bus_init(&vm.pci);
 
 	rc = venus_pci_dev_init(&vm.venus_dev, &vm.pci,
@@ -1652,6 +1728,65 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 		&cbs) == -1) {
 		rc = venus_from_errno(errno);
 		goto out;
+	}
+
+	/*
+	 * Advertise MTRRs (CPUID.1:EDX[12]) backed by microvm_mtrr_msr_read()
+	 * (default WB) so Linux PAT keeps WB mappings of BAR2/BAR4 shared memory
+	 * instead of downgrading them to UC-.
+	 */
+	struct nvmm_vcpu_conf_cpuid mtrr_cpuid;
+	memset(&mtrr_cpuid, 0, sizeof(mtrr_cpuid));
+	mtrr_cpuid.mask = 1;
+	mtrr_cpuid.leaf = 0x00000001U;
+	mtrr_cpuid.u.mask.set.edx = (1U << 12);
+	if (nvmm_vcpu_configure(&vm.mach, &vm.vcpu, NVMM_VCPU_CONF_CPUID,
+	    &mtrr_cpuid) != 0)
+		fprintf(stderr, "gpu_microvm: CPUID MTRR configure failed: %s\n",
+			strerror(errno));
+
+	/*
+	 * Expose Hypervisor Timing Leaf (CPUID 0x40000000 + 0x40000010) so Linux
+	 * obtains exact TSC and LAPIC bus (1 GHz) frequencies without noisy
+	 * PIT/PMTIMER calibration loops, switching cleanly to clocksource=tsc
+	 * instead of acpi_pm (port 0x608).
+	 */
+	uint32_t host_tsc_khz = vm_measure_tsc_khz();
+	vm.tsc_khz = host_tsc_khz;
+	if (host_tsc_khz != 0U) {
+		struct nvmm_vcpu_conf_cpuid hv_base;
+		memset(&hv_base, 0, sizeof(hv_base));
+		hv_base.mask = 1;
+		hv_base.leaf = 0x40000000U;
+		hv_base.u.mask.set.eax = 0x40000010U;
+		hv_base.u.mask.set.ebx = 0x61774D56U; /* "VMwa" */
+		hv_base.u.mask.set.ecx = 0x4D566572U; /* "reVM" */
+		hv_base.u.mask.set.edx = 0x65726177U; /* "ware" */
+		hv_base.u.mask.del.eax = ~hv_base.u.mask.set.eax;
+		hv_base.u.mask.del.ebx = ~hv_base.u.mask.set.ebx;
+		hv_base.u.mask.del.ecx = ~hv_base.u.mask.set.ecx;
+		hv_base.u.mask.del.edx = ~hv_base.u.mask.set.edx;
+
+		struct nvmm_vcpu_conf_cpuid hv_tsc;
+		memset(&hv_tsc, 0, sizeof(hv_tsc));
+		hv_tsc.mask = 1;
+		hv_tsc.leaf = 0x40000010U;
+		hv_tsc.u.mask.set.eax = host_tsc_khz;
+		hv_tsc.u.mask.set.ebx = 1000000U; /* 1 GHz vLAPIC bus clock */
+		hv_tsc.u.mask.set.ecx = 0U;
+		hv_tsc.u.mask.set.edx = 0U;
+		hv_tsc.u.mask.del.eax = ~hv_tsc.u.mask.set.eax;
+		hv_tsc.u.mask.del.ebx = ~hv_tsc.u.mask.set.ebx;
+		hv_tsc.u.mask.del.ecx = ~hv_tsc.u.mask.set.ecx;
+		hv_tsc.u.mask.del.edx = ~hv_tsc.u.mask.set.edx;
+
+		if (nvmm_vcpu_configure(&vm.mach, &vm.vcpu,
+			NVMM_VCPU_CONF_CPUID, &hv_base) == 0 &&
+		    nvmm_vcpu_configure(&vm.mach, &vm.vcpu,
+			NVMM_VCPU_CONF_CPUID, &hv_tsc) == 0) {
+			fprintf(stderr, "gpu_microvm: exposed TSC %u kHz (CPUID 0x40000010)\n",
+				host_tsc_khz);
+		}
 	}
 
 	if (setup_vcpu_64bit(&vm.mach, &vm.vcpu, &boot_info) == -1) {
@@ -1794,7 +1929,8 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 				break;
 
 			case NVMM_VCPU_EXIT_IO:
-				if (nvmm_assist_io(&vm.mach, &vm.vcpu) == -1) {
+				if (!handle_vmware_io(&vm) &&
+				    nvmm_assist_io(&vm.mach, &vm.vcpu) == -1) {
 					fprintf(stderr, "gpu_microvm: nvmm_assist_io failed\n");
 					vm.running = false;
 				}

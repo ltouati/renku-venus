@@ -39,6 +39,8 @@ check "intel config has CONFIG_FW_LOADER_COMPRESS=y" \
 	grep -qx 'CONFIG_FW_LOADER_COMPRESS=y' "$INTEL_CFG"
 check "intel config has CONFIG_FW_LOADER_COMPRESS_ZSTD=y" \
 	grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' "$INTEL_CFG"
+check "intel config has CONFIG_HYPERVISOR_GUEST=y" \
+	grep -qx 'CONFIG_HYPERVISOR_GUEST=y' "$INTEL_CFG"
 
 AMD_CFG="$REPO_ROOT/guest/linux_microvm_amd.config"
 check "amd config has CONFIG_CMDLINE_BOOL=y" \
@@ -49,16 +51,20 @@ check "amd config has CONFIG_FW_LOADER_COMPRESS=y" \
 	grep -qx 'CONFIG_FW_LOADER_COMPRESS=y' "$AMD_CFG"
 check "amd config has CONFIG_FW_LOADER_COMPRESS_ZSTD=y" \
 	grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' "$AMD_CFG"
+check "amd config has CONFIG_HYPERVISOR_GUEST=y" \
+	grep -qx 'CONFIG_HYPERVISOR_GUEST=y' "$AMD_CFG"
 
 NV_CFG="$REPO_ROOT/guest/linux_microvm_nvidia.config"
 check "nvidia config has CONFIG_CMDLINE_BOOL=y" \
 	grep -qx 'CONFIG_CMDLINE_BOOL=y' "$NV_CFG"
-check "nvidia config has CONFIG_CMDLINE=\"nouveau.config=NvGspRm=1\"" \
-	grep -qx 'CONFIG_CMDLINE="nouveau.config=NvGspRm=1"' "$NV_CFG"
+check "nvidia config has CONFIG_CMDLINE=\"nouveau.config=NvGspRm=1 nouveau.atomic=1\"" \
+	grep -qx 'CONFIG_CMDLINE="nouveau.config=NvGspRm=1 nouveau.atomic=1"' "$NV_CFG"
 check "nvidia config has CONFIG_FW_LOADER_COMPRESS=y" \
 	grep -qx 'CONFIG_FW_LOADER_COMPRESS=y' "$NV_CFG"
 check "nvidia config has CONFIG_FW_LOADER_COMPRESS_ZSTD=y" \
 	grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' "$NV_CFG"
+check "nvidia config has CONFIG_HYPERVISOR_GUEST=y" \
+	grep -qx 'CONFIG_HYPERVISOR_GUEST=y' "$NV_CFG"
 
 # 2. Synthetic firmware tree tests for build-guest-initramfs.sh
 TMP="$(mktemp -d)"

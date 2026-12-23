@@ -538,8 +538,11 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 
 	if (retraceSem >= 0) {
 		int32 count = 0;
-		if (get_sem_count(retraceSem, &count) == B_OK && count <= 0)
-			release_sem(retraceSem);
+		if (get_sem_count(retraceSem, &count) == B_OK) {
+			int32 toRelease = venus_retrace_release_count(count);
+			if (toRelease > 0)
+				release_sem_etc(retraceSem, toRelease, 0);
+		}
 	}
 }
 

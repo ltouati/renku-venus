@@ -572,6 +572,25 @@ test_live_reconnect_and_fb_dirty_copy(void)
 }
 
 
+static void
+test_retrace_release_count(void)
+{
+	/* Multiple blocked waiters (e.g. app_server compositor + GLTeapot WaitForRetrace)
+	 * must all wake on the same vblank so Limit FPS runs at 100% refresh, not 50%. */
+	CHECK(venus_retrace_release_count(-1) == 1);
+	CHECK(venus_retrace_release_count(-2) == 2);
+	CHECK(venus_retrace_release_count(-5) == 5);
+	/* No waiters yet: arm a single pending vblank token. */
+	CHECK(venus_retrace_release_count(0) == 1);
+	/* Already has a pending token: do not accumulate. */
+	CHECK(venus_retrace_release_count(1) == 0);
+	CHECK(venus_retrace_release_count(4) == 0);
+	/* Overflow-safe cap on pathological negative counts (including INT32_MIN). */
+	CHECK(venus_retrace_release_count(INT32_MIN) == 1024);
+	CHECK(venus_retrace_release_count(-2000) == 1024);
+}
+
+
 int
 main(void)
 {
@@ -584,6 +603,7 @@ main(void)
 	test_async_overlay_present_and_owner_cache();
 	test_underlay_ssbo_cache_and_alpha_scan();
 	test_live_reconnect_and_fb_dirty_copy();
+	test_retrace_release_count();
 
 	printf("%d of %d checks failed\n", s_failures, s_checks);
 	return s_failures == 0 ? 0 : 1;

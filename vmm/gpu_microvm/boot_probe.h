@@ -285,7 +285,7 @@ microvm_profile_default_cmdline(enum microvm_gpu_profile profile)
 		case MICROVM_GPU_NVIDIA:
 			return "console=ttyS0,115200 "
 				"no-kvmclock nopv reboot=k panic=1 pci=conf1 rdinit=/init "
-				"nouveau.config=NvGspRm=1";
+				"nouveau.config=NvGspRm=1 nouveau.atomic=1";
 		default:
 			return NULL;
 	}
@@ -305,7 +305,7 @@ microvm_build_hybrid_cmdline(enum microvm_gpu_profile primary,
 	if (dgpu == MICROVM_GPU_AMD && primary != MICROVM_GPU_AMD)
 		extra_modeset = " amdgpu.modeset=1";
 	else if (dgpu == MICROVM_GPU_NVIDIA && primary != MICROVM_GPU_NVIDIA)
-		extra_modeset = " nouveau.config=NvGspRm=1";
+		extra_modeset = " nouveau.config=NvGspRm=1 nouveau.atomic=1";
 
 	int n;
 	if (dgpu_hda_guest_slot >= 0) {

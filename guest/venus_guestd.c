@@ -925,6 +925,7 @@ struct vk_funcs {
 /* -------------------------------------------------------------------------- */
 
 #include "venus_guestd_blob_import.h"
+#include "venus_guestd_vk_mem.h"
 
 /* Exact virglrenderer 1.2.0 init flags (verified from virglrenderer.h) */
 #define VIRGL_RENDERER_THREAD_SYNC		(1U << 1)
@@ -1081,6 +1082,8 @@ static struct guest_blob_entry *guestd_find_scanout_blob(struct guestd_state *g,
 static uint64_t monotonic_ns(void);
 static uint32_t vk_find_memory_type(const struct VkPhysicalDeviceMemoryProperties *props,
 	uint32_t type_filter, VkFlags required);
+static uint32_t vk_find_host_staging_memory_type(
+	const struct VkPhysicalDeviceMemoryProperties *props, uint32_t type_filter);
 
 #define GUESTD_MAX_PENDING_FENCES	64U
 #define GUESTD_INTERNAL_BARRIER_FENCE_BIT	(1ULL << 63)
@@ -1540,6 +1543,22 @@ vk_find_memory_type(const struct VkPhysicalDeviceMemoryProperties *props,
 	return UINT32_MAX;
 }
 
+static uint32_t
+vk_find_host_staging_memory_type(
+	const struct VkPhysicalDeviceMemoryProperties *props, uint32_t type_filter)
+{
+	if (props == NULL)
+		return UINT32_MAX;
+	struct venus_vk_mem_props vp;
+	memset(&vp, 0, sizeof(vp));
+	vp.memoryTypeCount = props->memoryTypeCount <= 32U ? props->memoryTypeCount : 32U;
+	for (uint32_t i = 0; i < vp.memoryTypeCount; i++) {
+		vp.memoryTypes[i].propertyFlags = props->memoryTypes[i].propertyFlags;
+		vp.memoryTypes[i].heapIndex = props->memoryTypes[i].heapIndex;
+	}
+	return venus_vk_find_host_staging_memory_type(&vp, type_filter);
+}
+
 
 static bool
 guestd_init_vulkan(struct guestd_state *g)
@@ -1751,6 +1770,24 @@ guestd_init_vulkan(struct guestd_state *g)
 	memset(&g->vk_props, 0, sizeof(g->vk_props));
 	vk->GetPhysicalDeviceProperties(g->vk_phys, &g->vk_props);
 	vk->GetPhysicalDeviceMemoryProperties(g->vk_phys, &g->vk_mem_props);
+	{
+		char mline[384];
+		int pos = snprintf(mline, sizeof(mline), "venus_guestd: VkMemoryTypes (%u):",
+			g->vk_mem_props.memoryTypeCount);
+		uint32_t ntypes = g->vk_mem_props.memoryTypeCount;
+		if (ntypes > 32U)
+			ntypes = 32U;
+		for (uint32_t mi = 0; mi < ntypes && pos > 0 && (size_t)pos < sizeof(mline) - 24U; mi++) {
+			int w = snprintf(mline + pos, sizeof(mline) - (size_t)pos,
+				" [%u:h%u=0x%x]", mi,
+				g->vk_mem_props.memoryTypes[mi].heapIndex,
+				g->vk_mem_props.memoryTypes[mi].propertyFlags);
+			if (w <= 0)
+				break;
+			pos += w;
+		}
+		fprintf(stderr, "%s\n", mline);
+	}
 	g->vk_is_hw_gpu = (g->vk_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
 		|| (g->vk_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
 
@@ -2361,9 +2398,8 @@ guestd_vulkan_render_frame(struct guestd_state *g, uint8_t *dst_pixels,
 
 	struct VkMemoryRequirements vbo_req;
 	vk->GetBufferMemoryRequirements(g->vk_device, vbo, &vbo_req);
-	uint32_t host_mem_idx = vk_find_memory_type(&g->vk_mem_props,
-		vbo_req.memoryTypeBits,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	uint32_t host_mem_idx = vk_find_host_staging_memory_type(&g->vk_mem_props,
+		vbo_req.memoryTypeBits);
 	if (host_mem_idx == UINT32_MAX)
 		goto cleanup;
 
@@ -2394,15 +2430,8 @@ guestd_vulkan_render_frame(struct guestd_state *g, uint8_t *dst_pixels,
 
 	struct VkMemoryRequirements buf_req;
 	vk->GetBufferMemoryRequirements(g->vk_device, staging_buf, &buf_req);
-	uint32_t buf_mem_idx = vk_find_memory_type(&g->vk_mem_props,
-		buf_req.memoryTypeBits,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-		| VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-	if (buf_mem_idx == UINT32_MAX) {
-		buf_mem_idx = vk_find_memory_type(&g->vk_mem_props,
-			buf_req.memoryTypeBits,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-	}
+	uint32_t buf_mem_idx = vk_find_host_staging_memory_type(&g->vk_mem_props,
+		buf_req.memoryTypeBits);
 	if (buf_mem_idx == UINT32_MAX)
 		goto cleanup;
 
@@ -3486,8 +3515,8 @@ guestd_blob_import_scanout(struct guestd_state *g, struct guest_blob_entry *b,
 
 		struct VkMemoryRequirements bmr;
 		vk->GetBufferMemoryRequirements(g->vk_device, vk_buf, &bmr);
-		uint32_t bmt = vk_find_memory_type(&g->vk_mem_props, bmr.memoryTypeBits,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		uint32_t bmt = vk_find_host_staging_memory_type(&g->vk_mem_props,
+			bmr.memoryTypeBits);
 		if (bmt == UINT32_MAX)
 			goto fail_locked;
 

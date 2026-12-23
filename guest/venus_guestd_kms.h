@@ -2842,18 +2842,17 @@ kms_ensure_vk_targets(struct guestd_state *g, struct kms_state *k,
 
 		struct VkMemoryRequirements mr;
 		vk->GetBufferMemoryRequirements(g->vk_device, k->stg_buf, &mr);
-		uint32_t mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-			| VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-		if (mt == UINT32_MAX) {
-			mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
-				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-		}
+		uint32_t mt = vk_find_host_staging_memory_type(&g->vk_mem_props,
+			mr.memoryTypeBits);
 		if (mt == UINT32_MAX) {
 			pthread_mutex_unlock(&g->vk_lock);
 			kms_destroy_staging(g, k);
 			return false;
 		}
+		fprintf(stderr, "venus_guestd: KMS staging buf (%llu KiB) using memType=%u (heap=%u flags=0x%x)\n",
+			(unsigned long long)(bytes / 1024ULL), mt,
+			g->vk_mem_props.memoryTypes[mt].heapIndex,
+			g->vk_mem_props.memoryTypes[mt].propertyFlags);
 		struct VkMemoryAllocateInfo mai;
 		memset(&mai, 0, sizeof(mai));
 		mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -3216,10 +3215,14 @@ kms_ensure_underlay_vk(struct guestd_state *g, struct kms_state *k,
 
 		struct VkMemoryRequirements mr;
 		vk->GetBufferMemoryRequirements(g->vk_device, k->underlay_ssbo, &mr);
-		uint32_t mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		uint32_t mt = vk_find_host_staging_memory_type(&g->vk_mem_props,
+			mr.memoryTypeBits);
 		if (mt == UINT32_MAX)
 			goto fail;
+		fprintf(stderr, "venus_guestd: KMS underlay SSBO (%llu KiB) using memType=%u (heap=%u flags=0x%x)\n",
+			(unsigned long long)(needed / 1024ULL), mt,
+			g->vk_mem_props.memoryTypes[mt].heapIndex,
+			g->vk_mem_props.memoryTypes[mt].propertyFlags);
 
 		struct VkMemoryAllocateInfo mai;
 		memset(&mai, 0, sizeof(mai));

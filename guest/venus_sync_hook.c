@@ -24,6 +24,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "venus_guestd_vk_mem.h"
+
 typedef void (*PFN_vkVoidFunction)(void);
 typedef PFN_vkVoidFunction (*PFN_vkGetInstanceProcAddr)(void *instance, const char *pName);
 typedef PFN_vkVoidFunction (*PFN_vkGetDeviceProcAddr)(void *device, const char *pName);
@@ -67,6 +69,8 @@ typedef int32_t (*PFN_vkEnumerateDeviceExtensionProperties)(void *phys,
 	const char *pLayerName, uint32_t *pPropertyCount, void *pProperties);
 typedef void (*PFN_vkGetPhysicalDeviceFeatures2)(void *phys, void *pFeatures);
 typedef void (*PFN_vkGetPhysicalDeviceProperties2)(void *phys, void *pProperties);
+typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties)(void *phys, void *pMemoryProperties);
+typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties2)(void *phys, void *pMemoryProperties);
 typedef int32_t (*PFN_vkCreateDevice)(void *phys, const void *pCreateInfo,
 	const void *pAllocator, void **pDevice);
 typedef void (*PFN_vkDestroyDevice)(void *device, const void *pAllocator);
@@ -267,6 +271,9 @@ static PFN_vkGetPhysicalDeviceFeatures2 g_real_get_phys_feats2 = NULL;
 static PFN_vkGetPhysicalDeviceFeatures2 g_real_get_phys_feats2_khr = NULL;
 static PFN_vkGetPhysicalDeviceProperties2 g_real_get_phys_props2 = NULL;
 static PFN_vkGetPhysicalDeviceProperties2 g_real_get_phys_props2_khr = NULL;
+static PFN_vkGetPhysicalDeviceMemoryProperties g_real_get_phys_mem_props = NULL;
+static PFN_vkGetPhysicalDeviceMemoryProperties2 g_real_get_phys_mem_props2 = NULL;
+static PFN_vkGetPhysicalDeviceMemoryProperties2 g_real_get_phys_mem_props2_khr = NULL;
 static PFN_vkCreateDevice g_real_create_device = NULL;
 static PFN_vkDestroyDevice g_real_destroy_device = NULL;
 static PFN_vkCreateSampler g_real_create_sampler = NULL;
@@ -1379,6 +1386,72 @@ hook_vkGetDeviceProcAddr(void *device, const char *pName)
 	return wrap_device_proc(pName, fn);
 }
 
+struct hook_vk_mem_props2 {
+	uint32_t sType;
+	uint32_t _pad0;
+	void *pNext;
+	struct venus_vk_mem_props memoryProperties;
+};
+
+_Static_assert(offsetof(struct hook_vk_mem_props2, memoryProperties) == 16,
+	"hook_vk_mem_props2 must match VkPhysicalDeviceMemoryProperties2");
+
+static int
+hook_mask_bar1_enabled(void)
+{
+	static int cached = -1;
+	int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (v < 0) {
+		const char *e = getenv("RENKU_VENUS_MASK_BAR1");
+		v = (e != NULL && e[0] == '1') ? 1 : 0;
+		__atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+	}
+	return v;
+}
+
+static void
+hook_vkGetPhysicalDeviceMemoryProperties(void *phys, void *pMemoryProperties)
+{
+	PFN_vkGetPhysicalDeviceMemoryProperties real_fn =
+		__atomic_load_n(&g_real_get_phys_mem_props, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return;
+	real_fn(phys, pMemoryProperties);
+	if (pMemoryProperties != NULL && hook_mask_bar1_enabled())
+		(void)venus_vk_mask_dgpu_bar1_host_visible(
+			(struct venus_vk_mem_props *)pMemoryProperties);
+}
+
+static void
+hook_vkGetPhysicalDeviceMemoryProperties2(void *phys, void *pMemoryProperties)
+{
+	PFN_vkGetPhysicalDeviceMemoryProperties2 real_fn =
+		__atomic_load_n(&g_real_get_phys_mem_props2, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return;
+	real_fn(phys, pMemoryProperties);
+	if (pMemoryProperties != NULL && hook_mask_bar1_enabled()) {
+		struct hook_vk_mem_props2 *mp2 =
+			(struct hook_vk_mem_props2 *)pMemoryProperties;
+		(void)venus_vk_mask_dgpu_bar1_host_visible(&mp2->memoryProperties);
+	}
+}
+
+static void
+hook_vkGetPhysicalDeviceMemoryProperties2KHR(void *phys, void *pMemoryProperties)
+{
+	PFN_vkGetPhysicalDeviceMemoryProperties2 real_fn =
+		__atomic_load_n(&g_real_get_phys_mem_props2_khr, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return;
+	real_fn(phys, pMemoryProperties);
+	if (pMemoryProperties != NULL && hook_mask_bar1_enabled()) {
+		struct hook_vk_mem_props2 *mp2 =
+			(struct hook_vk_mem_props2 *)pMemoryProperties;
+		(void)venus_vk_mask_dgpu_bar1_host_visible(&mp2->memoryProperties);
+	}
+}
+
 __attribute__((visibility("default")))
 PFN_vkVoidFunction
 vkGetInstanceProcAddr(void *instance, const char *pName)
@@ -1421,6 +1494,21 @@ vkGetInstanceProcAddr(void *instance, const char *pName)
 		__atomic_store_n(&g_real_get_phys_props2_khr,
 			(PFN_vkGetPhysicalDeviceProperties2)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceProperties2KHR;
+	}
+	if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties") == 0) {
+		__atomic_store_n(&g_real_get_phys_mem_props,
+			(PFN_vkGetPhysicalDeviceMemoryProperties)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceMemoryProperties;
+	}
+	if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2") == 0) {
+		__atomic_store_n(&g_real_get_phys_mem_props2,
+			(PFN_vkGetPhysicalDeviceMemoryProperties2)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceMemoryProperties2;
+	}
+	if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0) {
+		__atomic_store_n(&g_real_get_phys_mem_props2_khr,
+			(PFN_vkGetPhysicalDeviceMemoryProperties2)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceMemoryProperties2KHR;
 	}
 	if (strcmp(pName, "vkCreateDevice") == 0) {
 		__atomic_store_n(&g_real_create_device,
