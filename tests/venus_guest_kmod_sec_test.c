@@ -25,6 +25,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <linux/types.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -45,6 +46,8 @@ struct renku_venus_export_slice {
 	__u32 flags;
 	__s32 fd;
 };
+
+#define RENKU_VENUS_EXPORT_DMABUF (1U << 0)
 
 #define RENKU_VENUS_IOC_EXPORT_SLICE \
 	_IOWR(RENKU_VENUS_IOC_MAGIC, 1, struct renku_venus_export_slice)
@@ -311,6 +314,16 @@ test_sec_27(const struct run_opts *opts)
 		} else {
 			ro_ioctl_err = errno;
 		}
+		/* Also ensure O_RDONLY cannot escalate via RENKU_VENUS_EXPORT_DMABUF */
+		memset(&req, 0, sizeof(req));
+		req.offset = 0;
+		req.size = 4096;
+		req.flags = RENKU_VENUS_EXPORT_DMABUF;
+		req.fd = -1;
+		if (ioctl(ro_fd, RENKU_VENUS_IOC_EXPORT_SLICE, &req) == 0 && req.fd >= 0) {
+			ro_escalated = true;
+			close(req.fd);
+		}
 		close(ro_fd);
 	}
 
@@ -397,23 +410,74 @@ test_sec_27(const struct run_opts *opts)
 		}
 	}
 
+	bool dmabuf_bad_flags_rejected = false;
+	struct renku_venus_export_slice badreq;
+	memset(&badreq, 0, sizeof(badreq));
+	badreq.offset = 0;
+	badreq.size = 4096;
+	badreq.flags = 0x2U;
+	badreq.fd = -1;
+	errno = 0;
+	if (ioctl(rw_fd, RENKU_VENUS_IOC_EXPORT_SLICE, &badreq) < 0 && errno == EINVAL)
+		dmabuf_bad_flags_rejected = true;
+	else if (badreq.fd >= 0)
+		close(badreq.fd);
+
+	bool dmabuf_ok = false;
+	bool dmabuf_rwx = false;
+	bool dmabuf_private = false;
+	struct renku_venus_export_slice dreq;
+	memset(&dreq, 0, sizeof(dreq));
+	dreq.offset = 0;
+	dreq.size = 4096;
+	dreq.flags = RENKU_VENUS_EXPORT_DMABUF;
+	dreq.fd = -1;
+	if (ioctl(rw_fd, RENKU_VENUS_IOC_EXPORT_SLICE, &dreq) == 0 && dreq.fd >= 0) {
+		off_t dlen = lseek(dreq.fd, 0, SEEK_END);
+		struct dma_buf_sync dsync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW };
+		int sync_rc = ioctl(dreq.fd, DMA_BUF_IOCTL_SYNC, &dsync);
+		uint32_t *dmap = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dreq.fd, 0);
+		if (dmap != MAP_FAILED) {
+			dmap[1] = 0xD4AB0F01U;
+			if (dlen == 4096 && sync_rc == 0 && rw_bar2[1] == 0xD4AB0F01U)
+				dmabuf_ok = true;
+			munmap(dmap, 4096);
+		}
+		void *drwx = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, dreq.fd, 0);
+		if (drwx != MAP_FAILED) {
+			dmabuf_rwx = true;
+			munmap(drwx, 4096);
+		}
+		void *dpriv = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, dreq.fd, 0);
+		if (dpriv != MAP_FAILED) {
+			dmabuf_private = true;
+			munmap(dpriv, 4096);
+		}
+		close(dreq.fd);
+	}
+
 	munmap(rw_bar2, 4096);
 	close(rw_fd);
 
-	int repro_count = (ro_escalated ? 1 : 0) + ((bar2_rwx || slice_rwx) ? 1 : 0)
-		+ ((bar2_private || slice_private) ? 1 : 0) + (!iomem_claimed ? 1 : 0);
+	int repro_count = (ro_escalated ? 1 : 0)
+		+ ((bar2_rwx || slice_rwx || dmabuf_rwx) ? 1 : 0)
+		+ ((bar2_private || slice_private || dmabuf_private) ? 1 : 0)
+		+ (!iomem_claimed ? 1 : 0)
+		+ ((!dmabuf_ok || !dmabuf_bad_flags_rejected) ? 1 : 0);
 	enum sec_status st = (repro_count > 0) ? SEC_REPRODUCED : SEC_HARDENED;
 
 	printf("SEC-27 | STATUS=%s | MODE=%s | DETAIL=ro_to_rw_escalated=%d(ioctl_err=%d,mmap_err=%d) "
-		"bar2_rwx=%d(maps_x=%d,err=%d) slice_rwx=%d(err=%d) "
-		"bar2_map_private=%d(mprotect_rw=%d,err=%d) slice_map_private=%d "
-		"iomem_claimed=%d sysfs_res2_concurrent_mmap=%d(bdf=%s) (%d/4 defects)\n",
+		"bar2_rwx=%d(maps_x=%d,err=%d) slice_rwx=%d(err=%d) dmabuf_rwx=%d "
+		"bar2_map_private=%d(mprotect_rw=%d,err=%d) slice_map_private=%d dmabuf_map_private=%d "
+		"dmabuf_ok=%d dmabuf_bad_flags_rejected=%d "
+		"iomem_claimed=%d sysfs_res2_concurrent_mmap=%d(bdf=%s) (%d/5 defects)\n",
 		status_str(st), opts->mode,
 		ro_escalated ? 1 : 0, ro_ioctl_err, ro_mmap_err,
 		bar2_rwx ? 1 : 0, bar2_rwx_maps ? 1 : 0, bar2_rwx_err,
-		slice_rwx ? 1 : 0, slice_rwx_err,
+		slice_rwx ? 1 : 0, slice_rwx_err, dmabuf_rwx ? 1 : 0,
 		bar2_private ? 1 : 0, bar2_private_mprotect_rw ? 1 : 0, bar2_private_err,
-		slice_private ? 1 : 0,
+		slice_private ? 1 : 0, dmabuf_private ? 1 : 0,
+		dmabuf_ok ? 1 : 0, dmabuf_bad_flags_rejected ? 1 : 0,
 		iomem_claimed ? 1 : 0, sysfs_res2_mmap_ok ? 1 : 0,
 		bdf[0] ? bdf : "none", repro_count);
 	return st;

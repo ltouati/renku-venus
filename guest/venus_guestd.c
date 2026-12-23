@@ -924,6 +924,8 @@ struct vk_funcs {
 /* Optional virglrenderer dynamic ABI (VIRGL_RENDERER_VENUS)                  */
 /* -------------------------------------------------------------------------- */
 
+#include "venus_guestd_blob_import.h"
+
 /* Exact virglrenderer 1.2.0 init flags (verified from virglrenderer.h) */
 #define VIRGL_RENDERER_THREAD_SYNC		(1U << 1)
 #define VIRGL_RENDERER_USE_EXTERNAL_BLOB	(1U << 5)
@@ -931,21 +933,6 @@ struct vk_funcs {
 #define VIRGL_RENDERER_NO_VIRGL			(1U << 7)
 #define VIRGL_RENDERER_ASYNC_FENCE_CB		(1U << 8)
 #define VIRGL_RENDERER_RENDER_SERVER		(1U << 9)
-
-#define VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF	0x0001U
-#define VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE	0x0002U
-#define VIRGL_RENDERER_BLOB_FD_TYPE_SHM		0x0003U
-#define VIRGL_RENDERER_BLOB_MEM_GUEST_VRAM	0x0004U
-
-#define RENKU_VENUS_IOC_MAGIC	'V'
-struct renku_venus_export_slice {
-	uint64_t offset;
-	uint64_t size;
-	uint32_t flags;
-	int32_t fd;
-};
-#define RENKU_VENUS_IOC_EXPORT_SLICE \
-	_IOWR(RENKU_VENUS_IOC_MAGIC, 1, struct renku_venus_export_slice)
 
 struct virgl_renderer_callbacks {
 	int version;
@@ -968,14 +955,6 @@ struct virgl_renderer_resource_create_blob_args {
 	uint64_t size;
 	const struct iovec *iovecs;
 	uint32_t num_iovs;
-};
-
-struct virgl_renderer_resource_import_blob_args {
-	uint32_t res_handle;
-	uint32_t blob_mem;
-	uint32_t fd_type;
-	int fd;
-	uint64_t size;
 };
 
 struct virgl_funcs {
@@ -4112,6 +4091,28 @@ guestd_sync_exact_host3d_blobs(struct guestd_state *g, uint32_t ch_filter,
 	return any;
 }
 
+static int
+guestd_bar_export_slice_ioctl(void *opaque, struct renku_venus_export_slice *req)
+{
+	struct guestd_state *g = (struct guestd_state *)opaque;
+	return ioctl(g->bar2_fd, RENKU_VENUS_IOC_EXPORT_SLICE, req);
+}
+
+static int
+guestd_bar_import_blob_virgl(void *opaque,
+	const struct virgl_renderer_resource_import_blob_args *args)
+{
+	struct guestd_state *g = (struct guestd_state *)opaque;
+	return g->virgl.resource_import_blob(args);
+}
+
+static int
+guestd_bar_close_fd(void *opaque, int fd)
+{
+	(void)opaque;
+	return close(fd);
+}
+
 static void
 handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 	const uint8_t *payload)
@@ -4416,7 +4417,9 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
 				break;
 			}
-			bool want_virgl = (ctx != NULL && ctx->use_virgl && g->virgl.active);
+			bool want_virgl = guestd_blob_want_virgl(g->virgl.active,
+				ctx != NULL, ctx != NULL && ctx->use_virgl,
+				cmd.blob_mem, cmd.blob_id, virgl_blob_flags);
 			if (want_virgl) {
 				uint32_t candidate_vres = exact_res_id
 					? cmd.resource_id
@@ -4491,16 +4494,18 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					uint32_t vres = exact_res_id
 						? cmd.resource_id
 						: guestd_virgl_id(g->active_ch, cmd.resource_id);
-					uint32_t vctx = guestd_virgl_id(g->active_ch, req->ctx_id);
+					uint32_t vctx = (ctx != NULL)
+						? guestd_virgl_id(g->active_ch, req->ctx_id) : 0U;
 					int rc = -1;
 					bool imported_shm = false;
 
 					/*
-					 * Zero-copy path for MEM_GUEST (blob_id == 0) shmem
-					 * rings/replies on PCI WB SHM: export an anon_inode fd
-					 * for the exact BAR2/BAR4 slice and import it as
-					 * VIRGL_RENDERER_BLOB_MEM_GUEST_VRAM + FD_TYPE_SHM so
-					 * virgl_render_server mmaps the exact same host RAM.
+					 * Zero-copy path for MEM_GUEST (blob_id == 0) on PCI WB SHM:
+					 * export an exact BAR2/BAR4 slice via /dev/renku_venus_shm and
+					 * import into virglrenderer as GUEST_VRAM. Shareable/cross-device
+					 * pixel buffers request a kernel dma-buf (FD_TYPE_DMABUF) so
+					 * virgl_render_server Vulkan/Zink vkAllocateMemory succeeds;
+					 * MAPPABLE-only Venus rings/CS stay FD_TYPE_SHM.
 					 */
 					if (!detached &&
 					    cmd.blob_id == 0 &&
@@ -4516,27 +4521,15 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 							: (g->ch0_size
 								+ g->channels[g->active_ch].bar4_offset
 								+ cmd.shm_offset);
-						struct renku_venus_export_slice sreq;
-						memset(&sreq, 0, sizeof(sreq));
-						sreq.offset = dev_off;
-						sreq.size = cmd.size;
-						sreq.fd = -1;
-						if (ioctl(g->bar2_fd, RENKU_VENUS_IOC_EXPORT_SLICE,
-								&sreq) == 0 && sreq.fd >= 0) {
-							struct virgl_renderer_resource_import_blob_args iargs;
-							memset(&iargs, 0, sizeof(iargs));
-							iargs.res_handle = vres;
-							iargs.blob_mem = VIRGL_RENDERER_BLOB_MEM_GUEST_VRAM;
-							iargs.fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM;
-							iargs.fd = sreq.fd;
-							iargs.size = cmd.size;
-							rc = g->virgl.resource_import_blob(&iargs);
-							if (rc == 0) {
-								imported_shm = true;
-							} else {
-								close(sreq.fd);
-							}
-						}
+						struct guestd_bar_slice_import_ops imp_ops = {
+							.export_slice = guestd_bar_export_slice_ioctl,
+							.import_blob = guestd_bar_import_blob_virgl,
+							.close_fd = guestd_bar_close_fd,
+							.opaque = g,
+						};
+						imported_shm = guestd_import_bar_slice_blob(&imp_ops,
+							vres, dev_off, cmd.size,
+							cmd.blob_mem, cmd.blob_id, virgl_blob_flags, &rc);
 					}
 
 					if (!imported_shm &&
@@ -4568,9 +4561,11 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					if (rc != 0) {
 						status = (rc < 0) ? rc : VENUS_ERR_IO;
 					} else {
-						g->virgl.ctx_attach_resource((int)vctx, (int)vres);
-						if (cmd.blob_id == 0) {
-							guestd_virgl_sync_ctx_attach(g, ctx, vctx);
+						if (ctx != NULL) {
+							g->virgl.ctx_attach_resource((int)vctx, (int)vres);
+							if (cmd.blob_id == 0) {
+								guestd_virgl_sync_ctx_attach(g, ctx, vctx);
+							}
 						}
 						if (!imported_shm &&
 						    (cmd.blob_mem == VENUS_BLOB_MEM_HOST3D ||

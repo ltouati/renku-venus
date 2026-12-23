@@ -16,10 +16,14 @@
 
 #include <linux/anon_inodes.h>
 #include <linux/atomic.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/interrupt.h>
+#include <linux/io.h>
 #include <linux/ioctl.h>
+#include <linux/iosys-map.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -28,6 +32,7 @@
 #include <linux/pci.h>
 #include <linux/pgtable.h>
 #include <linux/poll.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
@@ -39,11 +44,13 @@
 
 #define RENKU_VENUS_IOC_MAGIC	'V'
 
+#define RENKU_VENUS_EXPORT_DMABUF	(1U << 0)
+
 struct renku_venus_export_slice {
 	__u64 offset;	/* byte offset in /dev/renku_venus_shm (BAR2 or BAR2+BAR4) */
 	__u64 size;	/* page-aligned byte length (> 0) */
-	__u32 flags;	/* reserved, must be 0 */
-	__s32 fd;	/* out: anon_inode O_RDWR|O_CLOEXEC fd */
+	__u32 flags;	/* 0 = anon_inode SHM slice; RENKU_VENUS_EXPORT_DMABUF = kernel dma-buf */
+	__s32 fd;	/* out: O_RDWR|O_CLOEXEC fd */
 };
 
 #define RENKU_VENUS_IOC_EXPORT_SLICE \
@@ -298,9 +305,9 @@ renku_venus_slice_llseek(struct file *filp, loff_t offset, int whence)
 }
 
 static int
-renku_venus_slice_mmap(struct file *filp, struct vm_area_struct *vma)
+renku_venus_map_slice_vma(struct renku_venus_slice *slice,
+	struct vm_area_struct *vma)
 {
-	struct renku_venus_slice *slice = filp->private_data;
 	struct renku_venus_dev *vdev;
 	unsigned long req_size;
 	unsigned long pgoff_bytes;
@@ -343,11 +350,161 @@ renku_venus_slice_mmap(struct file *filp, struct vm_area_struct *vma)
 	return rc;
 }
 
+static int
+renku_venus_slice_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	return renku_venus_map_slice_vma(filp->private_data, vma);
+}
+
 static const struct file_operations renku_venus_slice_fops = {
 	.owner = THIS_MODULE,
 	.release = renku_venus_slice_release,
 	.llseek = renku_venus_slice_llseek,
 	.mmap = renku_venus_slice_mmap,
+};
+
+static int
+renku_venus_dmabuf_attach(struct dma_buf *dmabuf,
+	struct dma_buf_attachment *attach)
+{
+	struct renku_venus_slice *slice = dmabuf->priv;
+
+	(void)attach;
+	if (slice == NULL || slice->vdev == NULL ||
+	    atomic_read(&slice->vdev->removed) != 0)
+		return -ENODEV;
+	return 0;
+}
+
+static struct sg_table *
+renku_venus_dmabuf_map(struct dma_buf_attachment *attach,
+	enum dma_data_direction dir)
+{
+	struct renku_venus_slice *slice = attach->dmabuf->priv;
+	struct sg_table *sgt;
+	dma_addr_t addr;
+	int ret;
+
+	if (slice == NULL || slice->vdev == NULL)
+		return ERR_PTR(-ENODEV);
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (sgt == NULL)
+		return ERR_PTR(-ENOMEM);
+
+	ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
+	if (ret != 0) {
+		kfree(sgt);
+		return ERR_PTR(ret);
+	}
+
+	mutex_lock(&g_venus_lock);
+	if (atomic_read(&slice->vdev->removed) != 0) {
+		mutex_unlock(&g_venus_lock);
+		sg_free_table(sgt);
+		kfree(sgt);
+		return ERR_PTR(-ENODEV);
+	}
+	addr = dma_map_resource(attach->dev, slice->phys_base, slice->size,
+		dir, DMA_ATTR_SKIP_CPU_SYNC);
+	mutex_unlock(&g_venus_lock);
+	if (dma_mapping_error(attach->dev, addr)) {
+		sg_free_table(sgt);
+		kfree(sgt);
+		return ERR_PTR(-EIO);
+	}
+
+	sg_set_page(sgt->sgl, NULL, (unsigned int)slice->size, 0);
+	sg_dma_address(sgt->sgl) = addr;
+	sg_dma_len(sgt->sgl) = (unsigned int)slice->size;
+	return sgt;
+}
+
+static void
+renku_venus_dmabuf_unmap(struct dma_buf_attachment *attach,
+	struct sg_table *sgt, enum dma_data_direction dir)
+{
+	if (sgt->nents > 0) {
+		dma_unmap_resource(attach->dev, sg_dma_address(sgt->sgl),
+			sg_dma_len(sgt->sgl), dir, DMA_ATTR_SKIP_CPU_SYNC);
+	}
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static void
+renku_venus_dmabuf_release(struct dma_buf *dmabuf)
+{
+	struct renku_venus_slice *slice = dmabuf->priv;
+
+	if (slice != NULL) {
+		kref_put(&slice->vdev->refcount, renku_venus_dev_release);
+		kfree(slice);
+	}
+}
+
+static int
+renku_venus_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
+{
+	return renku_venus_map_slice_vma(dmabuf->priv, vma);
+}
+
+static int
+renku_venus_dmabuf_vmap(struct dma_buf *dmabuf, struct iosys_map *map)
+{
+	struct renku_venus_slice *slice = dmabuf->priv;
+	void *vaddr;
+
+	if (slice == NULL || slice->vdev == NULL)
+		return -ENODEV;
+
+	mutex_lock(&g_venus_lock);
+	if (atomic_read(&slice->vdev->removed) != 0) {
+		mutex_unlock(&g_venus_lock);
+		return -ENODEV;
+	}
+	vaddr = memremap(slice->phys_base, slice->size, MEMREMAP_WB);
+	mutex_unlock(&g_venus_lock);
+	if (vaddr == NULL)
+		return -ENOMEM;
+
+	iosys_map_set_vaddr(map, vaddr);
+	return 0;
+}
+
+static void
+renku_venus_dmabuf_vunmap(struct dma_buf *dmabuf, struct iosys_map *map)
+{
+	(void)dmabuf;
+	if (!iosys_map_is_null(map)) {
+		memunmap(map->vaddr);
+		iosys_map_clear(map);
+	}
+}
+
+static int
+renku_venus_dmabuf_cpu_access(struct dma_buf *dmabuf,
+	enum dma_data_direction dir)
+{
+	struct renku_venus_slice *slice = dmabuf->priv;
+
+	(void)dir;
+	if (slice == NULL || slice->vdev == NULL ||
+	    atomic_read(&slice->vdev->removed) != 0)
+		return -ENODEV;
+	return 0;
+}
+
+static const struct dma_buf_ops renku_venus_dmabuf_ops = {
+	.attach = renku_venus_dmabuf_attach,
+	.map_dma_buf = renku_venus_dmabuf_map,
+	.unmap_dma_buf = renku_venus_dmabuf_unmap,
+	.release = renku_venus_dmabuf_release,
+	.mmap = renku_venus_dmabuf_mmap,
+	.vmap = renku_venus_dmabuf_vmap,
+	.vunmap = renku_venus_dmabuf_vunmap,
+	.begin_cpu_access = renku_venus_dmabuf_cpu_access,
+	.end_cpu_access = renku_venus_dmabuf_cpu_access,
 };
 
 static long
@@ -357,6 +514,7 @@ renku_venus_shm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	struct renku_venus_dev *vdev;
 	struct renku_venus_export_slice req;
 	struct renku_venus_slice *slice;
+	struct file *file;
 	phys_addr_t phys_base;
 	int fd;
 
@@ -368,7 +526,7 @@ renku_venus_shm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return -ENODEV;
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)) != 0)
 		return -EFAULT;
-	if (req.flags != 0 || req.size == 0 ||
+	if ((req.flags & ~RENKU_VENUS_EXPORT_DMABUF) != 0 || req.size == 0 ||
 	    (req.offset & (PAGE_SIZE - 1)) != 0 ||
 	    (req.size & (PAGE_SIZE - 1)) != 0 ||
 	    req.size > RENKU_VENUS_MAX_SHM)
@@ -410,13 +568,39 @@ renku_venus_shm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	slice->phys_base = phys_base;
 	slice->size = (size_t)req.size;
 
-	struct file *file;
-
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0) {
 		kref_put(&vdev->refcount, renku_venus_dev_release);
 		kfree(slice);
 		return fd;
+	}
+
+	if ((req.flags & RENKU_VENUS_EXPORT_DMABUF) != 0) {
+		DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
+		struct dma_buf *dmabuf;
+
+		exp_info.ops = &renku_venus_dmabuf_ops;
+		exp_info.size = slice->size;
+		exp_info.flags = O_RDWR | O_CLOEXEC;
+		exp_info.priv = slice;
+
+		dmabuf = dma_buf_export(&exp_info);
+		if (IS_ERR(dmabuf)) {
+			put_unused_fd(fd);
+			kref_put(&vdev->refcount, renku_venus_dev_release);
+			kfree(slice);
+			return PTR_ERR(dmabuf);
+		}
+
+		req.fd = fd;
+		if (copy_to_user((void __user *)arg, &req, sizeof(req)) != 0) {
+			put_unused_fd(fd);
+			dma_buf_put(dmabuf);
+			return -EFAULT;
+		}
+
+		fd_install(fd, dmabuf->file);
+		return 0;
 	}
 
 	file = anon_inode_getfile("renku_venus_slice", &renku_venus_slice_fops,
@@ -638,6 +822,7 @@ static struct pci_driver renku_venus_driver = {
 
 module_pci_driver(renku_venus_driver);
 
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_AUTHOR("RenkuOS Contributors");
 MODULE_DESCRIPTION("RenkuOS Reverse-Venus PCI BAR2 Write-Back SHM driver");
 MODULE_LICENSE("Dual MIT/GPL");

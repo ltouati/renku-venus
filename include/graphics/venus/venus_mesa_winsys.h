@@ -166,7 +166,7 @@ renku_vn_winsys_shmem_create(struct renku_vn_winsys *ws, size_t size,
 	memset(out_shmem, 0, sizeof(*out_shmem));
 	int rc = venus_client_blob_create(ws->client, ws->ctx_id,
 		VENUS_BLOB_MEM_GUEST,
-		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE,
+		VENUS_BLOB_FLAG_MAPPABLE,
 		0, (uint64_t)size, &out_shmem->blob);
 	if (rc != 0)
 		return rc;
