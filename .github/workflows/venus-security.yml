@@ -196,7 +196,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            gcc gcc-14 make bc bison flex cpio gzip zstd xz-utils kmod pkg-config \
+            gcc make bc bison flex cpio gzip zstd xz-utils kmod pkg-config \
             libssl-dev libelf-dev curl \
             libdrm2 libdrm-dev libepoxy-dev libgbm-dev libvulkan1 libvulkan-dev \
             mesa-vulkan-drivers \
@@ -234,7 +234,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/venus-guest-kernel-out
-          key: venus-guest-kernel-v3-gcc14-${{ matrix.vendor }}-${{ env.LINUX_VERSION }}-${{ hashFiles(matrix.config, 'guest/kmod/renku_venus.c', 'guest/kmod/Makefile') }}
+          key: venus-guest-kernel-v4-nobmi2-${{ matrix.vendor }}-${{ env.LINUX_VERSION }}-${{ hashFiles(matrix.config, 'guest/kmod/renku_venus.c', 'guest/kmod/Makefile') }}
 
       - name: Build minimal Linux bzImage & renku_venus.ko (${{ matrix.vendor }})
         if: steps.cache-guest-kernel.outputs.cache-hit != 'true'
@@ -255,18 +255,19 @@ jobs:
           echo "${LINUX_SHA256}  ${TAR}" | sha256sum -c -
           tar -xf "$TAR" -C /tmp
 
-          make -C "$SRC_DIR" CC=gcc-14 allnoconfig
+          make -C "$SRC_DIR" allnoconfig
           "$SRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$SRC_DIR" \
             "$SRC_DIR/.config" "$GITHUB_WORKSPACE/${KERNEL_CONFIG}"
-          make -C "$SRC_DIR" CC=gcc-14 olddefconfig
+          make -C "$SRC_DIR" olddefconfig
 
           # Single source of truth for hardening & vendor DRM/cmdline checks
           "$GITHUB_WORKSPACE/scripts/check-guest-kconfig.sh" "${VENDOR}" "$SRC_DIR/.config"
 
-          make -C "$SRC_DIR" CC=gcc-14 -j"$(nproc)" bzImage modules
-          # Guard against GCC <14 bug where __attribute__((optimize(...))) in lib/zstd
-          # resets -mstack-protector-guard=global back to %gs:0x28 on CONFIG_SMP=n
-          # (where MSR_GS_BASE=0), causing an instant NULL-deref panic on .zst firmware load.
+          # Disable lib/zstd __attribute__((target("bmi2"))) dynamic dispatch:
+          # GCC (11-15) resets -mstack-protector-guard=global back to %gs:0x28
+          # inside target("bmi2") functions, which faults at CR2=0x28 on CONFIG_SMP=n
+          # (where MSR_GS_BASE=0) as soon as .zst GPU firmware is decompressed.
+          make -C "$SRC_DIR" KCFLAGS="-DDYNAMIC_BMI2=0" -j"$(nproc)" bzImage modules
           python3 - "$SRC_DIR/vmlinux" << 'PY'
           import sys
           raw = open(sys.argv[1], "rb").read()
@@ -275,7 +276,7 @@ jobs:
               sys.exit(f"FAIL: found {cnt} 'mov %gs:0x28, %rax' instruction(s) in CONFIG_SMP=n vmlinux!")
           print("OK: zero %gs:0x28 stack-protector instructions in CONFIG_SMP=n vmlinux")
           PY
-          make -C "$GITHUB_WORKSPACE/guest/kmod" KDIR="$SRC_DIR" CC=gcc-14 all
+          make -C "$GITHUB_WORKSPACE/guest/kmod" KDIR="$SRC_DIR" all
 
           cp "$SRC_DIR/arch/x86/boot/bzImage" "$OUT_DIR/bzImage"
           cp "$GITHUB_WORKSPACE/guest/kmod/renku_venus.ko" "$OUT_DIR/renku_venus.ko"
