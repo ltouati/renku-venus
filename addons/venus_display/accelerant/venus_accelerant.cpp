@@ -52,6 +52,13 @@ struct venus_accelerant_state {
 	struct venus_blob					desktop_blob;
 	struct venus_blob					cursor_blob;
 	struct venus_blob					capture_blob;
+	uint32_t							cursor_pixels[VENUS_KMS_MAX_CURSOR_DIM
+											* VENUS_KMS_MAX_CURSOR_DIM];
+	bool								has_cursor_pixels;
+	bool								has_gamma_lut;
+	struct venus_cmd_kms_set_color		saved_gamma_cmd;
+	bool								has_ctm;
+	struct venus_cmd_kms_set_color		saved_ctm_cmd;
 
 	/* Protected by state_lock */
 	uint32_t							output_index;
@@ -255,6 +262,9 @@ ensure_capture_blob_ipc_locked(struct venus_accelerant_state* st,
 }
 
 
+static void push_cursor_ipc_locked(struct venus_accelerant_state* st,
+	bool force);
+
 /*
  * Attempt live reconnect to a restarted gpu_microvm while preserving
  * st->fb_backing_ptr (which app_server holds via get_frame_buffer_config()).
@@ -331,6 +341,15 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 		VENUS_BLOB_FLAG_MAPPABLE, 0,
 		(uint64_t)VENUS_KMS_MAX_CURSOR_DIM * VENUS_KMS_MAX_CURSOR_DIM * 4ULL,
 		&nextCursor);
+	if (nextCursor.host_ptr != NULL
+		&& nextCursor.size >= sizeof(st->cursor_pixels)) {
+		if (st->has_cursor_pixels) {
+			memcpy(nextCursor.host_ptr, st->cursor_pixels,
+				sizeof(st->cursor_pixels));
+		} else {
+			memset(nextCursor.host_ptr, 0, sizeof(st->cursor_pixels));
+		}
+	}
 
 	/*
 	 * Keep the original client alive in fb_owner_client so app_server's
@@ -374,6 +393,9 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 		&& st->fb_backing_ptr != nextDesktop.host_ptr);
 	st->output_index = (nextCfg.primary_output < nextCfg.output_count)
 		? nextCfg.primary_output : 0;
+	st->overlay_count = 0;
+	st->overlays_dirty = false;
+	venus_owner_cache_init(&st->owner_cache);
 	st->damage.full_frame = true;
 	uint32_t outIdx = st->output_index;
 	uint32_t dpms = st->dpms_mode;
@@ -394,6 +416,17 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 	if (mcmd.brightness_milli == 0)
 		mcmd.brightness_milli = 1000U;
 	(void)venus_client_kms_set_mode(nextClient, &mcmd);
+
+	/* Re-apply active color calibration (gamma LUT / CTM) and hardware cursor. */
+	if (st->has_gamma_lut) {
+		st->saved_gamma_cmd.output_id = outIdx;
+		(void)venus_client_kms_set_color(nextClient, &st->saved_gamma_cmd);
+	}
+	if (st->has_ctm) {
+		st->saved_ctm_cmd.output_id = outIdx;
+		(void)venus_client_kms_set_color(nextClient, &st->saved_ctm_cmd);
+	}
+	push_cursor_ipc_locked(st, true);
 
 	syslog(LOG_INFO, "venus_display.accelerant: reconnected to gpu_microvm (%ux%u)\n",
 		w, h);
@@ -532,9 +565,8 @@ present_thread_entry(void* arg)
 		bigtime_t timeout;
 		pthread_mutex_lock(&st->state_lock);
 		bool complete = st->damage.reporting_complete;
-		timeout = complete
-			? 100000LL
-			: venus_mode_refresh_interval_us(st->refresh_mhz);
+		timeout = venus_reconnect_poll_timeout_us(&st->reconnect, complete,
+			st->refresh_mhz);
 		pthread_mutex_unlock(&st->state_lock);
 
 		status_t semErr = acquire_sem_etc(presentSem, 1, B_RELATIVE_TIMEOUT,
@@ -562,8 +594,36 @@ present_thread_entry(void* arg)
 		}
 		pthread_mutex_unlock(&st->state_lock);
 
-		if (shouldPresent)
+		if (shouldPresent) {
 			present_once(st, dx, dy, dw, dh, overlayOnly);
+		} else {
+			/*
+			 * On an idle desktop (zero 2D/overlay damage), probe the control
+			 * socket so a gpu_microvm crash/restart is detected within 100 ms
+			 * instead of leaving the screen black until a window redraws.
+			 */
+			bool deadPipe = false;
+			uint32_t w = 0, h = 0;
+			pthread_mutex_lock(&st->ipc_lock);
+			if (st->client != NULL) {
+				pthread_mutex_lock(&st->state_lock);
+				bool suspended = st->suspended;
+				bool disconnected = st->reconnect.disconnected;
+				uint64_t lastSeq = st->last_hotplug_seq;
+				w = st->width;
+				h = st->height;
+				pthread_mutex_unlock(&st->state_lock);
+				if (!suspended && !disconnected) {
+					int prc = venus_client_kms_wait_hotplug(st->client,
+						lastSeq, 1, NULL);
+					if (prc == VENUS_ERR_PIPE)
+						deadPipe = true;
+				}
+			}
+			pthread_mutex_unlock(&st->ipc_lock);
+			if (deadPipe && w > 0 && h > 0)
+				present_once(st, 0, 0, w, h, false);
+		}
 	}
 
 	return B_OK;
@@ -1349,7 +1409,7 @@ venus_get_brightness(float* brightness)
 
 /* Caller MUST hold ipc_lock and NOT hold state_lock. */
 static void
-push_cursor_ipc_locked(struct venus_accelerant_state* st)
+push_cursor_ipc_locked(struct venus_accelerant_state* st, bool force)
 {
 	if (st->client == NULL || st->cursor_blob.resource_id == 0)
 		return;
@@ -1357,6 +1417,10 @@ push_cursor_ipc_locked(struct venus_accelerant_state* st)
 	memset(&cmd, 0, sizeof(cmd));
 
 	pthread_mutex_lock(&st->state_lock);
+	if (!force && venus_reconnect_should_skip_ipc(&st->reconnect)) {
+		pthread_mutex_unlock(&st->state_lock);
+		return;
+	}
 	cmd.output_id = st->output_index;
 	cmd.visible = st->cursor_visible ? 1U : 0U;
 	cmd.x = st->cursor_x;
@@ -1369,7 +1433,16 @@ push_cursor_ipc_locked(struct venus_accelerant_state* st)
 
 	cmd.cursor_resource_id = st->cursor_blob.resource_id;
 	cmd.cursor_shm_offset = st->cursor_blob.shm_offset;
-	(void)venus_client_kms_set_cursor(st->client, &cmd);
+	int rc = venus_client_kms_set_cursor(st->client, &cmd);
+	if (rc != 0 && !force) {
+		sem_id wakeSem = -1;
+		pthread_mutex_lock(&st->state_lock);
+		(void)venus_reconnect_on_present_result(&st->reconnect, rc,
+			system_time());
+		wakeSem = st->present_sem;
+		pthread_mutex_unlock(&st->state_lock);
+		wake_present_thread(wakeSem);
+	}
 }
 
 
@@ -1405,6 +1478,9 @@ venus_set_cursor_shape(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 		}
 	}
 
+	memcpy(st->cursor_pixels, dst, sizeof(st->cursor_pixels));
+	st->has_cursor_pixels = true;
+
 	pthread_mutex_lock(&st->state_lock);
 	st->cursor_w = width;
 	st->cursor_h = height;
@@ -1412,7 +1488,7 @@ venus_set_cursor_shape(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 	st->cursor_hot_y = hotY;
 	pthread_mutex_unlock(&st->state_lock);
 
-	push_cursor_ipc_locked(st);
+	push_cursor_ipc_locked(st, false);
 	pthread_mutex_unlock(&st->ipc_lock);
 	return B_OK;
 }
@@ -1444,6 +1520,8 @@ venus_set_cursor_bitmap(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 		memcpy(dst + y * rowBytes, bitmapData + y * (size_t)bytesPerRow,
 			rowBytes);
 	}
+	memcpy(st->cursor_pixels, dst, sizeof(st->cursor_pixels));
+	st->has_cursor_pixels = true;
 
 	pthread_mutex_lock(&st->state_lock);
 	st->cursor_w = width;
@@ -1452,7 +1530,7 @@ venus_set_cursor_bitmap(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 	st->cursor_hot_y = hotY;
 	pthread_mutex_unlock(&st->state_lock);
 
-	push_cursor_ipc_locked(st);
+	push_cursor_ipc_locked(st, false);
 	pthread_mutex_unlock(&st->ipc_lock);
 	return B_OK;
 }
@@ -1469,7 +1547,7 @@ venus_move_cursor(uint16 x, uint16 y)
 	st->cursor_x = x;
 	st->cursor_y = y;
 	pthread_mutex_unlock(&st->state_lock);
-	push_cursor_ipc_locked(st);
+	push_cursor_ipc_locked(st, false);
 	pthread_mutex_unlock(&st->ipc_lock);
 }
 
@@ -1484,7 +1562,7 @@ venus_show_cursor(bool isVisible)
 	pthread_mutex_lock(&st->state_lock);
 	st->cursor_visible = isVisible;
 	pthread_mutex_unlock(&st->state_lock);
-	push_cursor_ipc_locked(st);
+	push_cursor_ipc_locked(st, false);
 	pthread_mutex_unlock(&st->ipc_lock);
 }
 
@@ -1605,6 +1683,8 @@ venus_set_gamma_lut(const uint16* red, const uint16* green, const uint16* blue,
 		return B_BAD_VALUE;
 
 	pthread_mutex_lock(&st->ipc_lock);
+	st->saved_gamma_cmd = cmd;
+	st->has_gamma_lut = true;
 	int rc = (st->client != NULL)
 		? venus_client_kms_set_color(st->client, &cmd) : -1;
 	pthread_mutex_unlock(&st->ipc_lock);
@@ -1628,6 +1708,8 @@ venus_set_color_transform(const float* matrix)
 		return B_BAD_VALUE;
 
 	pthread_mutex_lock(&st->ipc_lock);
+	st->saved_ctm_cmd = cmd;
+	st->has_ctm = true;
 	int rc = (st->client != NULL)
 		? venus_client_kms_set_color(st->client, &cmd) : -1;
 	pthread_mutex_unlock(&st->ipc_lock);

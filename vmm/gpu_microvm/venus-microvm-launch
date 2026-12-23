@@ -272,13 +272,15 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 	fi
 	exec 3>&-
 
-	if [ "$BACKOFF_SEC" -gt 0 ]; then
+	# Respawn immediately on the first unexpected crash after healthy uptime;
+	# apply exponential backoff on repeated crashes inside the crash window.
+	if [ "$CRASH_COUNT" -gt 1 ] && [ "$BACKOFF_SEC" -gt 0 ]; then
 		sleep "$BACKOFF_SEC"
-	fi
-	if [ "$BACKOFF_SEC" -lt "$BACKOFF_MAX" ]; then
-		BACKOFF_SEC=$((BACKOFF_SEC * 2))
-		if [ "$BACKOFF_SEC" -gt "$BACKOFF_MAX" ]; then
-			BACKOFF_SEC="$BACKOFF_MAX"
+		if [ "$BACKOFF_SEC" -lt "$BACKOFF_MAX" ]; then
+			BACKOFF_SEC=$((BACKOFF_SEC * 2))
+			if [ "$BACKOFF_SEC" -gt "$BACKOFF_MAX" ]; then
+				BACKOFF_SEC="$BACKOFF_MAX"
+			fi
 		fi
 	fi
 done

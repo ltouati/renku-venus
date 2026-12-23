@@ -560,8 +560,9 @@ venus_capture_params_valid(const void* buffer, uint32_t bytes_per_row,
 /* Live gpu_microvm reconnect backoff & dirty-rect shadow copy                */
 /* ========================================================================== */
 
-#define VENUS_RECONNECT_INITIAL_BACKOFF_US	250000U		/* 250 ms */
-#define VENUS_RECONNECT_MAX_BACKOFF_US		2000000U	/* 2 s */
+#define VENUS_RECONNECT_INITIAL_BACKOFF_US	100000U		/* 100 ms */
+#define VENUS_RECONNECT_MAX_BACKOFF_US		500000U		/* 500 ms */
+#define VENUS_RECONNECT_POLL_TIMEOUT_US		50000LL		/* 50 ms */
 
 struct venus_reconnect_state {
 	uint32_t	consecutive_failures;
@@ -569,6 +570,23 @@ struct venus_reconnect_state {
 	int64_t		next_retry_us;
 	bool		disconnected;
 };
+
+static inline bool
+venus_reconnect_should_skip_ipc(const struct venus_reconnect_state* r)
+{
+	return r != NULL && r->disconnected;
+}
+
+static inline int64_t
+venus_reconnect_poll_timeout_us(const struct venus_reconnect_state* r,
+	bool reporting_complete, uint32_t refresh_mhz)
+{
+	if (r != NULL && r->disconnected)
+		return VENUS_RECONNECT_POLL_TIMEOUT_US;
+	return reporting_complete
+		? 100000LL
+		: venus_mode_refresh_interval_us(refresh_mhz);
+}
 
 static inline void
 venus_reconnect_init(struct venus_reconnect_state* r)

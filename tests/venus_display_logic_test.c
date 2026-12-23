@@ -521,25 +521,30 @@ test_live_reconnect_and_fb_dirty_copy(void)
 	/* First failure immediately allows a reconnect attempt */
 	CHECK(venus_reconnect_on_present_result(&r, -1, 1000000));
 	CHECK(r.disconnected && r.consecutive_failures == 1U);
+	CHECK(venus_reconnect_should_skip_ipc(&r));
+	CHECK(venus_reconnect_poll_timeout_us(&r, true, 60000U) == 50000LL);
 
-	/* Failed reconnect sets 250ms backoff and blocks early retries */
+	/* Failed reconnect sets 100ms initial backoff and blocks early retries */
 	venus_reconnect_on_attempt_result(&r, false, 1000000);
-	CHECK(r.next_retry_us == 1250000);
-	CHECK(r.backoff_us == 500000U);
-	CHECK(!venus_reconnect_on_present_result(&r, -1, 1200000));
-	CHECK(venus_reconnect_on_present_result(&r, -1, 1250000));
+	CHECK(r.next_retry_us == 1100000);
+	CHECK(r.backoff_us == 200000U);
+	CHECK(!venus_reconnect_on_present_result(&r, -1, 1050000));
+	CHECK(venus_reconnect_on_present_result(&r, -1, 1100000));
 
-	/* Repeated failures double backoff and cap at 2s */
-	venus_reconnect_on_attempt_result(&r, false, 1250000);
-	CHECK(r.backoff_us == 1000000U);
-	venus_reconnect_on_attempt_result(&r, false, 2000000);
+	/* Repeated failures double backoff and cap at 500ms */
+	venus_reconnect_on_attempt_result(&r, false, 1100000);
+	CHECK(r.backoff_us == 400000U);
+	venus_reconnect_on_attempt_result(&r, false, 1300000);
 	CHECK(r.backoff_us == VENUS_RECONNECT_MAX_BACKOFF_US);
-	venus_reconnect_on_attempt_result(&r, false, 5000000);
+	CHECK(VENUS_RECONNECT_MAX_BACKOFF_US == 500000U);
+	venus_reconnect_on_attempt_result(&r, false, 1800000);
 	CHECK(r.backoff_us == VENUS_RECONNECT_MAX_BACKOFF_US);
 
 	/* Successful reconnect resets backoff and disconnected flag */
-	venus_reconnect_on_attempt_result(&r, true, 7000000);
+	venus_reconnect_on_attempt_result(&r, true, 2300000);
 	CHECK(!r.disconnected && r.consecutive_failures == 0U);
+	CHECK(!venus_reconnect_should_skip_ipc(&r));
+	CHECK(venus_reconnect_poll_timeout_us(&r, true, 60000U) == 100000LL);
 	CHECK(r.backoff_us == VENUS_RECONNECT_INITIAL_BACKOFF_US);
 
 	/* Dirty-rect copy: partial sub-rect copies only targeted pixels */
