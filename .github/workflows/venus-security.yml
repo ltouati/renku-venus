@@ -67,6 +67,9 @@ jobs:
             mesa-vulkan-drivers \
             libva-dev intel-media-va-driver i965-va-driver mesa-va-drivers
           sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
+          if [ "${{ matrix.vendor }}" != "virtio" ]; then
+            sudo apt-get install -y -qq linux-firmware
+          fi
 
       - name: Restore cached Venus-enabled virglrenderer
         id: cache-virglrenderer
@@ -183,13 +186,25 @@ jobs:
               grep -qx 'CONFIG_DRM_I915=y' "$SRC_DIR/.config"
               grep -qx 'CONFIG_DRM_XE=m' "$SRC_DIR/.config"
               grep -qx 'CONFIG_DRM_XE_DISPLAY=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_CMDLINE_BOOL=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_CMDLINE="i915.modeset=1 snd_hda_intel.single_cmd=1 snd_hda_intel.snoop=0"' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_FW_LOADER_COMPRESS=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' "$SRC_DIR/.config"
               ;;
             amd)
               grep -qx 'CONFIG_DRM_AMDGPU=y' "$SRC_DIR/.config"
               grep -qx 'CONFIG_DRM_AMD_DC=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_CMDLINE_BOOL=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_CMDLINE="amdgpu.modeset=1"' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_FW_LOADER_COMPRESS=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' "$SRC_DIR/.config"
               ;;
             nvidia)
               grep -qx 'CONFIG_DRM_NOUVEAU=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_CMDLINE_BOOL=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_CMDLINE="nouveau.config=NvGspRm=1"' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_FW_LOADER_COMPRESS=y' "$SRC_DIR/.config"
+              grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' "$SRC_DIR/.config"
               ;;
             virtio)
               grep -qx 'CONFIG_DRM_VIRTIO_GPU=y' "$SRC_DIR/.config"

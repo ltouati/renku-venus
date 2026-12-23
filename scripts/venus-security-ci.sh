@@ -288,6 +288,15 @@ run_mode_c() {
 		"$REPO_ROOT/tests/venus_multictx_border_test.c" \
 		"$REPO_ROOT/lib/venus/venus_client.c" \
 		-o "$out/venus_multictx_border_test" -lpthread -lm
+	build_c venus_video_worker_respawn_test \
+		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
+		"$REPO_ROOT/tests/venus_video_worker_respawn_test.c" \
+		"$REPO_ROOT/lib/venus/venus_client.c" \
+		-o "$out/venus_video_worker_respawn_test" -lpthread -lm
+	build_c venus_guestd_blob_import_test \
+		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
+		"$REPO_ROOT/tests/venus_guestd_blob_import_test.c" \
+		-o "$out/venus_guestd_blob_import_test"
 	build_c libvenus_sync_hook_ci \
 		gcc -O2 -Wall -Wextra -Werror -std=c11 -shared -fPIC -fvisibility=hidden \
 		"$REPO_ROOT/guest/venus_sync_hook.c" \
@@ -369,6 +378,15 @@ run_mode_c() {
 	run_c_step venus_multictx_border_test 0 \
 		env VK_DRIVER_FILES="$lvp_icd" ASAN_OPTIONS="$asan_noleak" UBSAN_OPTIONS="$ubsan_opts" \
 		"$out/venus_multictx_border_test" "$out/venus_guestd_asan"
+	run_c_step venus_video_worker_respawn_test 0 \
+		env VK_DRIVER_FILES="$lvp_icd" ASAN_OPTIONS="$asan_noleak" UBSAN_OPTIONS="$ubsan_opts" \
+		"$out/venus_video_worker_respawn_test" "$out/venus_guestd_asan" \
+		"$out/libvenus_test_vaapi_shim.so"
+	run_c_step venus_guestd_blob_import_test 0 \
+		env ASAN_OPTIONS="$asan_noleak" UBSAN_OPTIONS="$ubsan_opts" \
+		"$out/venus_guestd_blob_import_test"
+	run_c_step venus_guest_firmware_test 0 \
+		"$REPO_ROOT/tests/venus_guest_firmware_test.sh"
 	run_c_step venus_sync_hook_border_test 0 \
 		env LD_PRELOAD="$out/libvenus_sync_hook.so" \
 		"$out/venus_sync_hook_border_test"

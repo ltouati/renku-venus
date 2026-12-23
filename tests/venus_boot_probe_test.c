@@ -111,7 +111,7 @@ test_discrete_and_unsupported(void)
 	CHECK(microvm_probe_select(&state) == MICROVM_GPU_NVIDIA);
 	CHECK(strcmp(microvm_profile_name(MICROVM_GPU_NVIDIA), "nvidia") == 0);
 	CHECK(strstr(microvm_profile_default_cmdline(MICROVM_GPU_NVIDIA),
-		"nvidia-drm.modeset=1") != NULL);
+		"nouveau.config=NvGspRm=1") != NULL);
 	CHECK(microvm_probe_find_companion_audio(&state, MICROVM_GPU_NVIDIA, &audio));
 	CHECK(audio.address.bus == 3 && audio.address.dev == 0
 		&& audio.address.func == 1 && audio.device_id == 0x228e);
@@ -419,7 +419,7 @@ test_hybrid_policy_and_ac(void)
 	CHECK(microvm_build_hybrid_cmdline(MICROVM_GPU_INTEL, MICROVM_GPU_NVIDIA,
 		4, 5, hcmd, sizeof(hcmd)));
 	CHECK(strstr(hcmd, "i915.modeset=1") != NULL);
-	CHECK(strstr(hcmd, "nvidia-drm.modeset=1") != NULL);
+	CHECK(strstr(hcmd, "nouveau.config=NvGspRm=1") != NULL);
 	CHECK(strstr(hcmd, "renku.dgpu_bdf=0000:00:04.0") != NULL);
 	CHECK(strstr(hcmd, "renku.dgpu_hda_bdf=0000:00:05.0") != NULL);
 
