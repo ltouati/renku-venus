@@ -799,8 +799,13 @@ venus_vaapi_session_create(void *ctx, uint32_t codec, uint32_t width,
 		s->use_vaapi = true;
 	}
 
-	if (avcodec_open2(s->avctx, dec, NULL) < 0)
+	int open_rc = avcodec_open2(s->avctx, dec, NULL);
+	if (open_rc < 0) {
+		fprintf(stderr, "venus_vaapi: avcodec_open2(codec=%u %ux%u) failed rc=%d\n",
+			codec, width, height, open_rc);
+		fflush(stderr);
 		goto fail;
+	}
 
 	if (out_hw_active != NULL)
 		*out_hw_active = s->use_vaapi ? 1U : 0U;
@@ -981,6 +986,9 @@ venus_vaapi_session_decode(void *ctx, void *sess, const uint8_t *pkt_data,
 
 	if (!have_frame && send_rc < 0 && send_rc != AVERROR(EAGAIN) && send_rc != AVERROR_EOF) {
 		/* Malformed packet: report protocol error safely without crashing */
+		fprintf(stderr, "venus_vaapi: avcodec_send_packet(pkt=%u) failed rc=%d\n",
+			pkt_size, send_rc);
+		fflush(stderr);
 		out_info->decode_status = VENUS_VIDEO_STATUS_NEED_MORE_DATA;
 		return VENUS_ERR_PROTO;
 	}
@@ -994,8 +1002,11 @@ venus_vaapi_session_decode(void *ctx, void *sess, const uint8_t *pkt_data,
 		out_info->decode_status = VENUS_VIDEO_STATUS_EOF;
 		return 0;
 	}
-	if (rcv_rc < 0)
+	if (rcv_rc < 0) {
+		fprintf(stderr, "venus_vaapi: avcodec_receive_frame failed rc=%d\n", rcv_rc);
+		fflush(stderr);
 		return VENUS_ERR_PROTO;
+	}
 
 	uint32_t max_w = (s->owner != NULL && s->owner->caps.max_width > 0)
 		? s->owner->caps.max_width : VENUS_VIDEO_MAX_DIMENSION;
@@ -1054,8 +1065,13 @@ venus_vaapi_session_decode(void *ctx, void *sess, const uint8_t *pkt_data,
 
 	const AVFrame *src = s->hw_frame;
 	if (s->hw_frame->format == AV_PIX_FMT_VAAPI) {
-		if (av_hwframe_transfer_data(s->sw_frame, s->hw_frame, 0) < 0)
+		int xfer_rc = av_hwframe_transfer_data(s->sw_frame, s->hw_frame, 0);
+		if (xfer_rc < 0) {
+			fprintf(stderr, "venus_vaapi: av_hwframe_transfer_data(%dx%d) failed rc=%d\n",
+				s->hw_frame->width, s->hw_frame->height, xfer_rc);
+			fflush(stderr);
 			return VENUS_ERR_IO;
+		}
 		s->sw_frame->pts = s->hw_frame->pts;
 		s->sw_frame->best_effort_timestamp = s->hw_frame->best_effort_timestamp;
 		s->sw_frame->flags = s->hw_frame->flags;

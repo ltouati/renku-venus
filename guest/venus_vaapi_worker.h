@@ -230,6 +230,12 @@ vaapi_worker_apply_sandbox(void)
 	rl.rlim_cur = 0;
 	rl.rlim_max = 0;
 	(void)setrlimit(RLIMIT_CORE, &rl);
+
+	/* Allow up to 256 MiB for memfd/log writes and ignore SIGXFSZ so oversized
+	 * writes return -EFBIG instead of terminating the worker with signal=25. */
+	(void)signal(SIGXFSZ, SIG_IGN);
+	rl.rlim_cur = 256ULL * 1024ULL * 1024ULL;
+	rl.rlim_max = 256ULL * 1024ULL * 1024ULL;
 	(void)setrlimit(RLIMIT_FSIZE, &rl);
 
 	/* Keep enough FDs for DRM + VA-API surfaces + transient IPC memfds */
@@ -238,9 +244,12 @@ vaapi_worker_apply_sandbox(void)
 	(void)setrlimit(RLIMIT_NOFILE, &rl);
 
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
-	/* Cap virtual address space (skipped under ASan/TSan shadow maps) */
-	rl.rlim_cur = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-	rl.rlim_max = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+	/* Cap virtual address space (skipped under ASan/TSan shadow maps).
+	 * Allow 8 GiB VA headroom so VA-API GTT/surface mappings and post-seccomp
+	 * fork-respawned workers inheriting venus_guestd's VMA footprint never
+	 * fail mmap() with ENOMEM. */
+	rl.rlim_cur = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+	rl.rlim_max = 8ULL * 1024ULL * 1024ULL * 1024ULL;
 	(void)setrlimit(RLIMIT_AS, &rl);
 #endif
 

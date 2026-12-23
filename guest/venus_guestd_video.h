@@ -32,6 +32,8 @@
 #define GUESTD_MAX_VIDEO_ENC_PER_CHAN	4U
 #define GUESTD_VIDEO_SCANOUT_SLOTS	2U
 #define GUESTD_VIDEO_RPC_TIMEOUT_MS	5000
+#define GUESTD_VIDEO_MAX_RESPAWNS	5U
+#define GUESTD_VIDEO_RESPAWN_WINDOW_NS	(60ULL * 1000000000ULL)
 
 struct guest_video_scanout_slot {
 	uint32_t token;
@@ -90,8 +92,12 @@ struct guest_video_enc_session {
 
 struct guest_video_state {
 	bool initialized;
+	bool ever_ready;
 	bool worker_alive;
 	bool enc_supported;
+	bool respawn_exhausted_logged;
+	uint32_t respawn_count;
+	uint64_t respawn_window_ns;
 	pid_t worker_pid;
 	int worker_fd;
 	struct venus_vaapi_caps caps;
@@ -256,13 +262,52 @@ guestd_video_release_all_scanouts(struct guestd_state *g,
 }
 
 static void
-guestd_video_kill_worker(struct guestd_state *g)
+guestd_video_unmap_parent_shm(struct guestd_state *g)
+{
+	if (g == NULL)
+		return;
+	if (g->bar0 != NULL) {
+		(void)munmap((void *)g->bar0, VENUS_BAR0_SIZE);
+		g->bar0 = NULL;
+	}
+	for (uint32_t ch = 0; ch < VENUS_MAX_CHANNELS; ch++) {
+		struct guestd_channel *c = &g->channels[ch];
+		if (c->shm_base != NULL && c->shm_size > 0) {
+			if (c->shm_base == g->ch0_base)
+				g->ch0_base = NULL;
+			(void)munmap(c->shm_base, (size_t)c->shm_size);
+			c->shm_base = NULL;
+			c->shm_size = 0;
+		}
+	}
+	if (g->ch0_base != NULL && g->ch0_size > 0) {
+		(void)munmap(g->ch0_base, (size_t)g->ch0_size);
+		g->ch0_base = NULL;
+		g->ch0_size = 0;
+	}
+	g->shm_base = NULL;
+	g->shm_size = 0;
+}
+
+static void
+guestd_video_kill_worker_reason(struct guestd_state *g, const char *reason,
+	uint32_t op, int rpc_rc)
 {
 	if (g->video == NULL)
 		return;
 	struct guest_video_state *v = g->video;
+	pid_t old_pid = v->worker_pid;
+	int st = 0;
+	bool reaped = false;
+	bool was_dead_before_kill = false;
+
+	if (old_pid > 0 && waitpid(old_pid, &st, WNOHANG) == old_pid) {
+		reaped = true;
+		was_dead_before_kill = true;
+	}
+
 	if (v->worker_fd >= 0) {
-		if (v->worker_alive) {
+		if (v->worker_alive && !reaped) {
 			struct vaapi_ipc_req req;
 			memset(&req, 0, sizeof(req));
 			req.magic = VAAPI_IPC_MAGIC;
@@ -272,22 +317,42 @@ guestd_video_kill_worker(struct guestd_state *g)
 		close(v->worker_fd);
 		v->worker_fd = -1;
 	}
-	if (v->worker_pid > 0) {
-		int st = 0;
-		bool reaped = false;
-		for (int i = 0; i < 20; i++) {
-			if (waitpid(v->worker_pid, &st, WNOHANG) == v->worker_pid) {
-				reaped = true;
-				break;
+	if (old_pid > 0) {
+		if (!reaped) {
+			for (int i = 0; i < 20; i++) {
+				if (waitpid(old_pid, &st, WNOHANG) == old_pid) {
+					reaped = true;
+					break;
+				}
+				usleep(5000);
 			}
-			usleep(5000);
 		}
 		if (!reaped) {
-			kill(v->worker_pid, SIGKILL);
-			(void)waitpid(v->worker_pid, &st, 0);
+			kill(old_pid, SIGKILL);
+			if (waitpid(old_pid, &st, 0) == old_pid)
+				reaped = true;
 		}
 		v->worker_pid = -1;
 	}
+
+	if (reason != NULL) {
+		if (reaped && WIFSIGNALED(st)) {
+			fprintf(stderr,
+				"venus_guestd: video worker pid=%d died (%s op=%u rc=%d signal=%d%s)\n",
+				(int)old_pid, reason, op, rpc_rc, WTERMSIG(st),
+				was_dead_before_kill ? "" : " forced");
+		} else if (reaped && WIFEXITED(st)) {
+			fprintf(stderr,
+				"venus_guestd: video worker pid=%d died (%s op=%u rc=%d exit=%d)\n",
+				(int)old_pid, reason, op, rpc_rc, WEXITSTATUS(st));
+		} else {
+			fprintf(stderr,
+				"venus_guestd: video worker pid=%d died (%s op=%u rc=%d status=0x%x)\n",
+				(int)old_pid, reason, op, rpc_rc, st);
+		}
+		fflush(stderr);
+	}
+
 	v->worker_alive = false;
 	g->vk_has_video_decode = false;
 	g->vk_has_video_encode = false;
@@ -310,6 +375,12 @@ guestd_video_kill_worker(struct guestd_state *g)
 	}
 }
 
+static void
+guestd_video_kill_worker(struct guestd_state *g)
+{
+	guestd_video_kill_worker_reason(g, NULL, 0, 0);
+}
+
 static int
 guestd_video_rpc(struct guestd_state *g, const struct vaapi_ipc_req *req,
 	const int *send_fds, size_t send_fd_count,
@@ -320,9 +391,10 @@ guestd_video_rpc(struct guestd_state *g, const struct vaapi_ipc_req *req,
 	if (g->video == NULL || !g->video->worker_alive || g->video->worker_fd < 0)
 		return VENUS_ERR_NOTSUP;
 
-	if (vaapi_ipc_send_msg(g->video->worker_fd, req, sizeof(*req),
-	    send_fds, send_fd_count) != 0) {
-		guestd_video_kill_worker(g);
+	int send_rc = vaapi_ipc_send_msg(g->video->worker_fd, req, sizeof(*req),
+		send_fds, send_fd_count);
+	if (send_rc != 0) {
+		guestd_video_kill_worker_reason(g, "ipc-send-failed", req->op, send_rc);
 		return VENUS_ERR_IO;
 	}
 
@@ -333,7 +405,10 @@ guestd_video_rpc(struct guestd_state *g, const struct vaapi_ipc_req *req,
 	if (rc != 0 || rsp->magic != VAAPI_IPC_MAGIC) {
 		if (rx_fds[0] >= 0)
 			close(rx_fds[0]);
-		guestd_video_kill_worker(g);
+		guestd_video_kill_worker_reason(g,
+			(rc == -ETIMEDOUT) ? "ipc-timeout" :
+			(rc == -EPIPE) ? "ipc-eof" : "ipc-recv-failed",
+			req->op, rc);
 		return VENUS_ERR_IO;
 	}
 	if (out_dmabuf_fd != NULL && rx_fd_count > 0) {
@@ -345,23 +420,11 @@ guestd_video_rpc(struct guestd_state *g, const struct vaapi_ipc_req *req,
 }
 
 static bool
-guestd_video_init(struct guestd_state *g)
+guestd_video_spawn_worker(struct guestd_state *g, bool is_respawn)
 {
-	if (g->video == NULL) {
-		g->video = calloc(1, sizeof(*g->video));
-		if (g->video == NULL)
-			return false;
-		g->video->worker_pid = -1;
-		g->video->worker_fd = -1;
-		for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++) {
-			g->video->enc_sessions[i].in_memfd = -1;
-			g->video->enc_sessions[i].out_memfd = -1;
-		}
-	}
 	struct guest_video_state *v = g->video;
-	if (v->initialized)
-		return v->worker_alive;
-	v->initialized = true;
+	if (v == NULL)
+		return false;
 
 	/* Only allow VENUS_VAAPI_HELPER and SW fallback in --loopback test mode */
 	const char *env_lib = g->loopback ? getenv("VENUS_VAAPI_HELPER") : NULL;
@@ -410,6 +473,14 @@ guestd_video_init(struct guestd_state *g)
 		}
 		argv[n++] = NULL;
 		execv("/proc/self/exe", (char *const *)argv);
+		/* Post-seccomp respawn: execve is blocked by guestd seccomp-BPF.
+		 * Unmap all parent BAR/SHM mappings and enter the sandboxed worker
+		 * main loop directly (which closes all stray FDs and stacks the
+		 * tighter VA-API worker seccomp allowlist). */
+		if (is_respawn) {
+			guestd_video_unmap_parent_shm(g);
+			_exit(venus_vaapi_worker_main(sv[1], allow_sw, env_lib));
+		}
 		_exit(127);
 	}
 
@@ -430,7 +501,7 @@ guestd_video_init(struct guestd_state *g)
 	    init_rsp.caps.abi_version != VENUS_VAAPI_ABI_VERSION ||
 	    (init_rsp.caps.codec_mask == 0 &&
 	     (init_rsp.enc_supported == 0 || init_rsp.enc_caps.codec_mask == 0))) {
-		guestd_video_kill_worker(g);
+		guestd_video_kill_worker_reason(g, "init-failed", VAAPI_IPC_INIT_CAPS, rrc);
 		return false;
 	}
 
@@ -455,6 +526,7 @@ guestd_video_init(struct guestd_state *g)
 	}
 
 	v->worker_alive = true;
+	v->ever_ready = true;
 	if (v->caps.hw_backend != 0)
 		g->vk_has_video_decode = true;
 	if (v->enc_supported && (v->enc_caps.hw_backend != 0 || g->loopback)) {
@@ -463,11 +535,71 @@ guestd_video_init(struct guestd_state *g)
 			g->vk_has_kms_capture = true;
 	}
 
-	fprintf(stderr, "venus_guestd: out-of-process video worker active (pid=%d backend=%u driver='%s' dec=0x%x enc=0x%x drm_mod=%d)\n",
+	fprintf(stderr, "venus_guestd: out-of-process video worker %s (pid=%d backend=%u driver='%s' dec=0x%x enc=0x%x drm_mod=%d)\n",
+		is_respawn ? "respawned" : "active",
 		(int)v->worker_pid, v->caps.hw_backend, v->caps.driver_name,
 		v->caps.codec_mask, v->enc_supported ? v->enc_caps.codec_mask : 0U,
 		g->vk_has_drm_modifier ? 1 : 0);
+	fflush(stderr);
 	return true;
+}
+
+static bool
+guestd_video_init(struct guestd_state *g)
+{
+	if (g->video == NULL) {
+		g->video = calloc(1, sizeof(*g->video));
+		if (g->video == NULL)
+			return false;
+		g->video->worker_pid = -1;
+		g->video->worker_fd = -1;
+		for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++) {
+			g->video->enc_sessions[i].in_memfd = -1;
+			g->video->enc_sessions[i].out_memfd = -1;
+		}
+	}
+	struct guest_video_state *v = g->video;
+	if (v->initialized)
+		return v->worker_alive;
+	v->initialized = true;
+	return guestd_video_spawn_worker(g, false);
+}
+
+static bool
+guestd_video_ensure_worker(struct guestd_state *g)
+{
+	if (g == NULL || g->video == NULL)
+		return false;
+	struct guest_video_state *v = g->video;
+	if (v->worker_alive)
+		return true;
+	if (!v->ever_ready)
+		return false;
+
+	uint64_t now = monotonic_ns();
+	if (v->respawn_window_ns == 0 ||
+	    now - v->respawn_window_ns >= GUESTD_VIDEO_RESPAWN_WINDOW_NS) {
+		v->respawn_window_ns = now;
+		v->respawn_count = 0;
+		v->respawn_exhausted_logged = false;
+	}
+	if (v->respawn_count >= GUESTD_VIDEO_MAX_RESPAWNS) {
+		if (!v->respawn_exhausted_logged) {
+			fprintf(stderr,
+				"venus_guestd: video worker respawn limit (%u/%us) reached; disabling video\n",
+				GUESTD_VIDEO_MAX_RESPAWNS,
+				(unsigned)(GUESTD_VIDEO_RESPAWN_WINDOW_NS / 1000000000ULL));
+			fflush(stderr);
+			v->respawn_exhausted_logged = true;
+		}
+		return false;
+	}
+
+	v->respawn_count++;
+	fprintf(stderr, "venus_guestd: respawning video worker (attempt %u/%u)\n",
+		v->respawn_count, GUESTD_VIDEO_MAX_RESPAWNS);
+	fflush(stderr);
+	return guestd_video_spawn_worker(g, true);
 }
 
 static bool
@@ -936,7 +1068,7 @@ guestd_handle_video_query_caps(struct guestd_state *g,
 	rsp_hdr.request_id = req->request_id;
 	rsp_hdr.ctx_id = req->ctx_id;
 
-	if (g->video != NULL && g->video->worker_alive) {
+	if (guestd_video_ensure_worker(g)) {
 		rsp.hw_backend = g->video->caps.hw_backend;
 		rsp.codec_mask = g->video->caps.codec_mask;
 		rsp.max_width = g->video->caps.max_width;
@@ -967,7 +1099,7 @@ guestd_handle_video_session_create(struct guestd_state *g,
 		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 		return;
 	}
-	if (g->video == NULL || !g->video->worker_alive) {
+	if (!guestd_video_ensure_worker(g)) {
 		rsp_hdr.status = VENUS_ERR_NOTSUP;
 		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 		return;
@@ -1048,6 +1180,11 @@ guestd_handle_video_session_create(struct guestd_state *g,
 	if (ed_fd >= 0)
 		close(ed_fd);
 	if (rpc_rc != 0 || wrsp.status != VENUS_OK || wrsp.sess_id == 0) {
+		fprintf(stderr,
+			"venus_guestd: video session_create(codec=%u %ux%u pixfmt=%u ed=%u) failed rpc_rc=%d status=%d\n",
+			cmd.codec, cmd.width, cmd.height, cmd.out_pixfmt,
+			cmd.extradata_size, rpc_rc, wrsp.status);
+		fflush(stderr);
 		rsp_hdr.status = (rpc_rc != 0) ? rpc_rc
 			: (wrsp.status != 0 ? wrsp.status : VENUS_ERR_NOTSUP);
 		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
@@ -1240,6 +1377,11 @@ guestd_handle_video_decode(struct guestd_state *g,
 		close(in_fd);
 
 	if (rpc_rc != 0 || wrsp.status != 0) {
+		fprintf(stderr,
+			"venus_guestd: video decode(sid=%u pkt=%u out=%zu pixfmt=%u flags=0x%x) failed rpc_rc=%d status=%d\n",
+			cmd.session_id, cmd.bitstream_size, out_cap, pixfmt,
+			cmd.flags, rpc_rc, wrsp.status);
+		fflush(stderr);
 		if (dmabuf_fd >= 0)
 			close(dmabuf_fd);
 		if (out_map != NULL)
@@ -1502,6 +1644,12 @@ guestd_handle_video_enc_session_create(struct guestd_state *g,
 
 	int rpc_rc = guestd_video_rpc(g, &wreq, NULL, 0, &wrsp, NULL);
 	if (rpc_rc != 0 || wrsp.status != VENUS_OK || wrsp.sess_id == 0) {
+		fprintf(stderr,
+			"venus_guestd: video enc_session_create(codec=%u %ux%u->%ux%u pixfmt=%u) failed rpc_rc=%d status=%d\n",
+			cmd.codec, cmd.src_width, cmd.src_height,
+			cmd.enc_width, cmd.enc_height, cmd.in_pixfmt,
+			rpc_rc, wrsp.status);
+		fflush(stderr);
 		rsp_hdr.status = (rpc_rc != 0) ? rpc_rc
 			: (wrsp.status != 0 ? wrsp.status : VENUS_ERR_NOTSUP);
 		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));

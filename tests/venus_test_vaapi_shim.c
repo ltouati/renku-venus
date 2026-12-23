@@ -22,6 +22,7 @@
 #include "venus_vaapi_abi.h"
 
 #define TEST_VAAPI_CRASH_PTS	(-0x51A50001LL)
+#define TEST_VAAPI_STDERR_PTS	(-0x51A50002LL)
 
 struct venus_test_vaapi_ctx {
 	uint32_t initialized;
@@ -103,6 +104,12 @@ venus_vaapi_session_decode(void *ctx, void *sess_ptr, const uint8_t *pkt_data,
 	if ((flags & VENUS_VIDEO_DECODE_FLAG_RESET) != 0) {
 		out_info->decode_status = VENUS_VIDEO_STATUS_NEED_MORE_DATA;
 		return 0;
+	}
+	if (pts == TEST_VAAPI_CRASH_PTS)
+		_exit(99);
+	if (pts == TEST_VAAPI_STDERR_PTS) {
+		fprintf(stderr, "venus_test_vaapi_shim: stderr write probe\n");
+		fflush(stderr);
 	}
 	if (pkt_data == NULL || pkt_size == 0) {
 		out_info->decode_status = VENUS_VIDEO_STATUS_EOF;
@@ -250,6 +257,10 @@ test_shim_emit_packet(struct venus_test_vaapi_enc_sess *s,
 {
 	if (pts == TEST_VAAPI_CRASH_PTS)
 		_exit(99);
+	if (pts == TEST_VAAPI_STDERR_PTS) {
+		fprintf(stderr, "venus_test_vaapi_shim: stderr write probe\n");
+		fflush(stderr);
+	}
 
 	bool is_idr = s->force_next_idr || (s->frame_no == 0) ||
 		((flags & VENUS_VIDEO_ENC_FLAG_FORCE_IDR) != 0) ||
