@@ -78,6 +78,12 @@ int venus_client_blob_create_with_id(struct venus_client *client,
 int venus_client_blob_destroy(struct venus_client *client, uint32_t ctx_id,
 	struct venus_blob *blob);
 
+int venus_client_blob_attach(struct venus_client *client, uint32_t ctx_id,
+	uint32_t resource_id);
+
+int venus_client_blob_detach(struct venus_client *client, uint32_t ctx_id,
+	uint32_t resource_id);
+
 int venus_client_blob_sync(struct venus_client *client, uint32_t ctx_id,
 	const struct venus_blob *blob, uint32_t direction,
 	uint64_t offset, uint64_t size);

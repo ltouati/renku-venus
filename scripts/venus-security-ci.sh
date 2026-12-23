@@ -283,6 +283,24 @@ run_mode_c() {
 		"$REPO_ROOT/tests/venus_perf_concurrency_test.c" \
 		"$REPO_ROOT/lib/venus/venus_client.c" \
 		-o "$out/venus_perf_concurrency_test" -ldl -lpthread -lm
+	build_c venus_multictx_border_test \
+		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
+		"$REPO_ROOT/tests/venus_multictx_border_test.c" \
+		"$REPO_ROOT/lib/venus/venus_client.c" \
+		-o "$out/venus_multictx_border_test" -lpthread -lm
+	build_c libvenus_sync_hook_ci \
+		gcc -O2 -Wall -Wextra -Werror -std=c11 -shared -fPIC -fvisibility=hidden \
+		"$REPO_ROOT/guest/venus_sync_hook.c" \
+		-o "$out/libvenus_sync_hook.so" -ldl -lpthread
+	build_c libmock_vk_cbc \
+		gcc -O1 -g -std=c11 -D_GNU_SOURCE -DMOCK_ICD_ONLY -shared -fPIC $warn \
+		"$REPO_ROOT/tests/venus_sync_hook_border_test.c" \
+		-o "$out/libmock_vk_cbc.so"
+	build_c venus_sync_hook_border_test \
+		gcc -O1 -g -std=c11 -D_GNU_SOURCE $warn \
+		"$REPO_ROOT/tests/venus_sync_hook_border_test.c" \
+		-L"$out" -lmock_vk_cbc -Wl,-rpath,"$out" \
+		-o "$out/venus_sync_hook_border_test" -ldl
 
 	# 3. Permanent defensive security validation suites
 	build_c venus_vmm_host_sec_test \
@@ -348,6 +366,12 @@ run_mode_c() {
 		env VK_DRIVER_FILES="$lvp_icd" ASAN_OPTIONS="$asan_noleak" UBSAN_OPTIONS="$ubsan_opts" \
 		"$out/venus_perf_concurrency_test" --guestd "$out/venus_guestd_asan" \
 		--vaapi-helper "$out/libvenus_test_vaapi_shim.so"
+	run_c_step venus_multictx_border_test 0 \
+		env VK_DRIVER_FILES="$lvp_icd" ASAN_OPTIONS="$asan_noleak" UBSAN_OPTIONS="$ubsan_opts" \
+		"$out/venus_multictx_border_test" "$out/venus_guestd_asan"
+	run_c_step venus_sync_hook_border_test 0 \
+		env LD_PRELOAD="$out/libvenus_sync_hook.so" \
+		"$out/venus_sync_hook_border_test"
 
 	# Security suites (run with --audit so every SEC-XX emits a structured verdict)
 	run_c_step venus_vmm_host_sec_test 1 \

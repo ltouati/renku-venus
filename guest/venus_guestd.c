@@ -1103,6 +1103,14 @@ static uint64_t monotonic_ns(void);
 static uint32_t vk_find_memory_type(const struct VkPhysicalDeviceMemoryProperties *props,
 	uint32_t type_filter, VkFlags required);
 
+#define GUESTD_MAX_PENDING_FENCES	64U
+#define GUESTD_INTERNAL_BARRIER_FENCE_BIT	(1ULL << 63)
+
+struct guestd_pending_fence {
+	uint64_t fence_id;
+	uint32_t ctx_id;
+};
+
 struct guestd_channel {
 	bool active;
 	bool faulted;			/* SEC-25/SEC-26: quarantined on protocol/ring fault */
@@ -1121,6 +1129,9 @@ struct guestd_channel {
 	struct venus_ring_view g2h;
 	struct rvk_exec_state *rvk;
 	uint64_t highest_completed_fence;
+	uint64_t max_signaled_fence;
+	struct guestd_pending_fence pending_fences[GUESTD_MAX_PENDING_FENCES];
+	uint32_t pending_fence_count;
 	int shm_fd;			/* Loopback private SHM fd, or -1 */
 	int client_fd;			/* Loopback attached socket fd, or -1 */
 	pthread_mutex_t g2h_lock;	/* Serializes G2H pushes (e.g. ch0 KMS worker) */
@@ -1234,6 +1245,10 @@ struct guestd_state {
 	struct guest_ctx_entry contexts[GUESTD_MAX_CONTEXTS];
 	struct guest_blob_entry blobs[GUESTD_MAX_BLOBS];
 	uint64_t highest_completed_fence;
+	uint32_t internal_barrier_vctx;
+	uint64_t internal_barrier_fence;
+	uint64_t internal_barrier_seq;
+	bool internal_barrier_done;
 
 	/* Hybrid Multi-GPU PRIME Offload & Battery-Aware dGPU Policy */
 	bool hybrid_has_igpu;
@@ -1423,13 +1438,94 @@ guestd_push_g2h(struct guestd_state *g, const struct venus_msg_header *hdr,
 
 
 static void
+guestd_track_pending_fence(struct guestd_state *g, uint32_t ctx_id,
+	uint64_t fence_id)
+{
+	if (fence_id == 0 || g->active_ch >= VENUS_MAX_CHANNELS)
+		return;
+	struct guestd_channel *c = &g->channels[g->active_ch];
+	for (uint32_t i = 0; i < c->pending_fence_count; i++) {
+		if (c->pending_fences[i].fence_id == fence_id)
+			return;
+	}
+	if (c->pending_fence_count < GUESTD_MAX_PENDING_FENCES) {
+		c->pending_fences[c->pending_fence_count].fence_id = fence_id;
+		c->pending_fences[c->pending_fence_count].ctx_id = ctx_id;
+		c->pending_fence_count++;
+	}
+}
+
+
+static void
+guestd_untrack_pending_fence(struct guestd_state *g, uint64_t fence_id)
+{
+	if (fence_id == 0 || g->active_ch >= VENUS_MAX_CHANNELS)
+		return;
+	struct guestd_channel *c = &g->channels[g->active_ch];
+	for (uint32_t i = 0; i < c->pending_fence_count; i++) {
+		if (c->pending_fences[i].fence_id == fence_id) {
+			c->pending_fences[i] =
+				c->pending_fences[c->pending_fence_count - 1U];
+			c->pending_fence_count--;
+			return;
+		}
+	}
+}
+
+
+static void
+guestd_advance_fence_watermark(struct guestd_state *g)
+{
+	if (g->active_ch >= VENUS_MAX_CHANNELS)
+		return;
+	struct guestd_channel *c = &g->channels[g->active_ch];
+	uint64_t watermark = c->max_signaled_fence;
+	for (uint32_t i = 0; i < c->pending_fence_count; i++) {
+		uint64_t p = c->pending_fences[i].fence_id;
+		if (p > 0 && p - 1ULL < watermark)
+			watermark = p - 1ULL;
+	}
+	if (watermark > g->highest_completed_fence) {
+		g->highest_completed_fence = watermark;
+		venus_atomic_store_rel(&g->hdr->completed_fence, watermark);
+	}
+}
+
+
+static void
+guestd_purge_ctx_pending_fences(struct guestd_state *g, uint32_t ctx_id)
+{
+	if (ctx_id == 0 || g->active_ch >= VENUS_MAX_CHANNELS)
+		return;
+	struct guestd_channel *c = &g->channels[g->active_ch];
+	uint32_t i = 0;
+	while (i < c->pending_fence_count) {
+		if (c->pending_fences[i].ctx_id == ctx_id) {
+			c->pending_fences[i] =
+				c->pending_fences[c->pending_fence_count - 1U];
+			c->pending_fence_count--;
+		} else {
+			i++;
+		}
+	}
+	guestd_advance_fence_watermark(g);
+}
+
+
+static void
 guestd_signal_fence(struct guestd_state *g, uint32_t ctx_id,
 	uint32_t ring_idx, uint64_t fence_id)
 {
 	if (fence_id == 0)
 		return;
 
-	if (fence_id > g->highest_completed_fence) {
+	if (g->active_ch < VENUS_MAX_CHANNELS) {
+		struct guestd_channel *c = &g->channels[g->active_ch];
+		guestd_untrack_pending_fence(g, fence_id);
+		if (fence_id > c->max_signaled_fence)
+			c->max_signaled_fence = fence_id;
+		guestd_advance_fence_watermark(g);
+	} else if (fence_id > g->highest_completed_fence) {
 		g->highest_completed_fence = fence_id;
 		venus_atomic_store_rel(&g->hdr->completed_fence, fence_id);
 	}
@@ -2667,6 +2763,13 @@ virgl_cb_write_context_fence(void *cookie, uint32_t vctx,
 	uint32_t ring_idx, uint64_t fence_id)
 {
 	struct guestd_state *g = (struct guestd_state *)cookie;
+	if ((fence_id & GUESTD_INTERNAL_BARRIER_FENCE_BIT) != 0ULL) {
+		if (vctx == g->internal_barrier_vctx &&
+		    fence_id == g->internal_barrier_fence) {
+			g->internal_barrier_done = true;
+		}
+		return;
+	}
 	uint32_t ch = (vctx >> 24) & 0xFFU;
 	uint32_t local_ctx = vctx & 0x00FFFFFFU;
 
@@ -2974,6 +3077,46 @@ static uint32_t
 guestd_virgl_id(uint32_t ch, uint32_t local_id)
 {
 	return ((ch & 0xFFU) << 24) | (local_id & 0x00FFFFFFU);
+}
+
+
+static void
+guestd_virgl_sync_ctx_attach(struct guestd_state *g,
+	const struct guest_ctx_entry *ctx, uint32_t vctx)
+{
+	if (!g->virgl.active || g->virgl.context_create_fence == NULL)
+		return;
+	uint64_t seq = (++g->internal_barrier_seq) & ~GUESTD_INTERNAL_BARRIER_FENCE_BIT;
+	if (seq == 0ULL)
+		seq = 1ULL;
+	uint64_t bf = GUESTD_INTERNAL_BARRIER_FENCE_BIT | seq;
+	g->internal_barrier_vctx = vctx;
+	g->internal_barrier_fence = bf;
+	g->internal_barrier_done = false;
+	int frc = g->virgl.context_create_fence(vctx, 0, 0, bf);
+	if (frc == 0) {
+		uint64_t deadline = monotonic_ns() + 2000ULL * 1000000ULL;
+		while (!g->internal_barrier_done) {
+			if (g->virgl.context_poll != NULL)
+				g->virgl.context_poll(vctx);
+			g->virgl.poll();
+			if (g->internal_barrier_done)
+				break;
+			if (monotonic_ns() >= deadline)
+				break;
+			if (ctx != NULL && ctx->virgl_poll_fd >= 0) {
+				struct pollfd pfd;
+				pfd.fd = ctx->virgl_poll_fd;
+				pfd.events = POLLIN;
+				pfd.revents = 0;
+				(void)poll(&pfd, 1, 2);
+			} else {
+				usleep(200);
+			}
+		}
+	}
+	g->internal_barrier_vctx = 0;
+	g->internal_barrier_fence = 0;
 }
 
 
@@ -3551,6 +3694,8 @@ guestd_teardown_channel(struct guestd_state *g, uint32_t ch)
 		c->g2h_head_shadow = 0;
 		c->flags = 0;
 		c->highest_completed_fence = 0;
+		c->max_signaled_fence = 0;
+		c->pending_fence_count = 0;
 	}
 	if (g->active_ch == ch && ch > 0)
 		guestd_select_channel(g, 0);
@@ -4211,6 +4356,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 							g->virgl.context_destroy(
 								guestd_virgl_id(g->active_ch, cmd.ctx_id));
 						}
+						guestd_purge_ctx_pending_fences(g, cmd.ctx_id);
 						g->contexts[i].virgl_poll_fd = -1;
 						g->contexts[i].use_virgl = false;
 						g->contexts[i].in_use = false;
@@ -4270,11 +4416,16 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
 				break;
 			}
-			if (exact_res_id) {
+			bool want_virgl = (ctx != NULL && ctx->use_virgl && g->virgl.active);
+			if (want_virgl) {
+				uint32_t candidate_vres = exact_res_id
+					? cmd.resource_id
+					: guestd_virgl_id(g->active_ch, cmd.resource_id);
 				bool vres_conflict = false;
 				for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
 					if (g->blobs[i].in_use &&
-					    guestd_blob_virgl_id(&g->blobs[i]) == cmd.resource_id) {
+					    g->blobs[i].use_virgl &&
+					    guestd_blob_virgl_id(&g->blobs[i]) == candidate_vres) {
 						vres_conflict = true;
 						break;
 					}
@@ -4321,7 +4472,6 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			} else if (slot == NULL) {
 				status = VENUS_ERR_NOSPC;
 			} else {
-				bool want_virgl = (ctx != NULL && ctx->use_virgl && g->virgl.active);
 				memset(slot, 0, sizeof(*slot));
 				slot->owner_ch = g->active_ch;
 				slot->exact_res_id = exact_res_id;
@@ -4389,7 +4539,18 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 						}
 					}
 
-					if (!imported_shm) {
+					if (!imported_shm &&
+					    !detached &&
+					    cmd.blob_id == 0 &&
+					    g->bar2_has_irq && g->bar2_fd >= 0 &&
+					    g->virgl.resource_import_blob != NULL) {
+						fprintf(stderr,
+							"venus_guestd: shmem import failed for vctx=0x%x vres=%u off=0x%llx sz=%llu\n",
+							vctx, vres,
+							(unsigned long long)cmd.shm_offset,
+							(unsigned long long)cmd.size);
+						rc = VENUS_ERR_IO;
+					} else if (!imported_shm) {
 						struct virgl_renderer_resource_create_blob_args args;
 						memset(&args, 0, sizeof(args));
 						args.res_handle = vres;
@@ -4408,6 +4569,9 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 						status = (rc < 0) ? rc : VENUS_ERR_IO;
 					} else {
 						g->virgl.ctx_attach_resource((int)vctx, (int)vres);
+						if (cmd.blob_id == 0) {
+							guestd_virgl_sync_ctx_attach(g, ctx, vctx);
+						}
 						if (!imported_shm &&
 						    (cmd.blob_mem == VENUS_BLOB_MEM_HOST3D ||
 						     cmd.blob_mem == VENUS_BLOB_MEM_HOST3D_GUEST) &&
@@ -4492,6 +4656,35 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				break;
 			}
 			guestd_destroy_blob_entry(g, b);
+			send_generic_reply(g, req, VENUS_OK);
+			break;
+		}
+
+		case VENUS_CMD_BLOB_ATTACH:
+		case VENUS_CMD_BLOB_DETACH: {
+			struct venus_cmd_blob_op cmd;
+			if (req->payload_size < sizeof(cmd)) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+
+			struct guest_ctx_entry *ctx = find_ctx(g, req->ctx_id);
+			struct guest_blob_entry *b = find_blob(g, cmd.resource_id);
+			if (ctx == NULL || b == NULL) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
+			if (ctx->use_virgl && b->use_virgl && g->virgl.active) {
+				uint32_t vctx = guestd_virgl_id(g->active_ch, req->ctx_id);
+				uint32_t vres = guestd_blob_virgl_id(b);
+				if (req->opcode == VENUS_CMD_BLOB_ATTACH) {
+					g->virgl.ctx_attach_resource((int)vctx, (int)vres);
+					guestd_virgl_sync_ctx_attach(g, ctx, vctx);
+				} else {
+					g->virgl.ctx_detach_resource((int)vctx, (int)vres);
+				}
+			}
 			send_generic_reply(g, req, VENUS_OK);
 			break;
 		}
@@ -4767,7 +4960,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					break;
 				}
 			}
-			if (cmd.cs_size == 0 && (cmd.fence_id == 0 || cmd.inline_size != 0)) {
+			if ((cmd.fence_id & GUESTD_INTERNAL_BARRIER_FENCE_BIT) != 0ULL ||
+			    (cmd.cs_size == 0 && (cmd.fence_id == 0 || cmd.inline_size != 0))) {
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
 				break;
 			}
@@ -4834,10 +5028,13 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 						status = (rc < 0) ? rc : VENUS_ERR_IO;
 				}
 				if (status == VENUS_OK && cmd.fence_id != 0) {
+					guestd_track_pending_fence(g, req->ctx_id, cmd.fence_id);
 					int frc = g->virgl.context_create_fence(
 						vctx, 0, cmd.ring_idx, cmd.fence_id);
-					if (frc != 0)
+					if (frc != 0) {
+						guestd_untrack_pending_fence(g, cmd.fence_id);
 						status = (frc < 0) ? frc : VENUS_ERR_IO;
+					}
 				}
 				if (status == VENUS_OK) {
 					if (g->virgl.context_poll != NULL)
@@ -5485,6 +5682,8 @@ guestd_sync_pci_channels(struct guestd_state *g)
 			c->shm_layout = slayout;
 			c->hdr = shdr;
 			c->highest_completed_fence = 0;
+			c->max_signaled_fence = 0;
+			c->pending_fence_count = 0;
 			venus_ring_bind_h2g_layout(c->hdr, &c->shm_layout, false, &c->h2g);
 			venus_ring_bind_g2h_layout(c->hdr, &c->shm_layout, false, &c->g2h);
 			c->g2h_head_shadow = venus_atomic_load_rlx(c->g2h.head);
@@ -5786,6 +5985,8 @@ loopback_handle_attach(struct guestd_state *g, uint32_t idx,
 	c->shm_fd = sfd;
 	c->client_fd = conn->fd;
 	c->highest_completed_fence = 0;
+	c->max_signaled_fence = 0;
+	c->pending_fence_count = 0;
 	venus_ring_bind_h2g_layout(c->hdr, &c->shm_layout, false, &c->h2g);
 	venus_ring_bind_g2h_layout(c->hdr, &c->shm_layout, false, &c->g2h);
 	c->g2h_head_shadow = venus_atomic_load_rlx(c->g2h.head);

@@ -44,6 +44,7 @@
 #define VENUS_BAR4_DIRECT_MAX_BO	(16ULL << 20)
 #define VENUS_BAR4_HEADROOM_MIN		(48ULL << 20)
 #define VENUS_SHADOW_POOL_SIZE		(256ULL << 20)
+#define VENUS_CLIENT_OOO_FENCES		64U
 
 struct venus_client {
 	int ctrl_fd;
@@ -73,6 +74,8 @@ struct venus_client {
 	uint32_t next_ctx_id;
 	uint32_t next_resource_id;
 	uint64_t highest_fence;
+	uint64_t ooo_fences[VENUS_CLIENT_OOO_FENCES];
+	uint32_t ooo_fence_next;
 	VENUS_ATOMIC(uint64_t) last_hotplug_seq;
 	uint64_t bounce_offset;
 	uint64_t bounce_size;
@@ -145,6 +148,33 @@ static void
 venus_client_unlock(struct venus_client *c)
 {
 	pthread_mutex_unlock(&c->lock);
+}
+
+
+static void
+venus_client_record_fence_event_locked(struct venus_client *c, uint64_t fence_id)
+{
+	if (fence_id == 0 || fence_id <= c->highest_fence)
+		return;
+	for (uint32_t i = 0; i < VENUS_CLIENT_OOO_FENCES; i++) {
+		if (c->ooo_fences[i] == fence_id)
+			return;
+	}
+	c->ooo_fences[c->ooo_fence_next] = fence_id;
+	c->ooo_fence_next = (c->ooo_fence_next + 1U) % VENUS_CLIENT_OOO_FENCES;
+}
+
+
+static bool
+venus_client_fence_signaled_locked(const struct venus_client *c, uint64_t fence_id)
+{
+	if (fence_id == 0 || fence_id <= c->highest_fence)
+		return true;
+	for (uint32_t i = 0; i < VENUS_CLIENT_OOO_FENCES; i++) {
+		if (c->ooo_fences[i] == fence_id)
+			return true;
+	}
+	return false;
 }
 
 
@@ -470,8 +500,7 @@ venus_wait_reply_locked(struct venus_client *c, uint64_t request_id,
 			    hdr.payload_size >= sizeof(struct venus_evt_fence_signal)) {
 				struct venus_evt_fence_signal evt;
 				memcpy(&evt, scratch, sizeof(evt));
-				if (evt.fence_id > c->highest_fence)
-					c->highest_fence = evt.fence_id;
+				venus_client_record_fence_event_locked(c, evt.fence_id);
 			} else if (hdr.opcode == VENUS_EVT_KMS_HOTPLUG &&
 			    hdr.payload_size >= sizeof(struct venus_evt_kms_hotplug)) {
 				struct venus_evt_kms_hotplug evt;
@@ -1342,6 +1371,57 @@ venus_client_blob_destroy(struct venus_client *c, uint32_t ctx_id,
 }
 
 
+static int
+venus_client_blob_ctx_op(struct venus_client *c, uint32_t opcode,
+	uint32_t ctx_id, uint32_t resource_id)
+{
+	struct venus_msg_header hdr;
+	struct venus_cmd_blob_op cmd;
+	int rc;
+
+	if (c == NULL || ctx_id == 0 || resource_id == 0)
+		return VENUS_ERR_INVALID;
+
+	venus_client_lock(c);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = opcode;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = venus_alloc_request_id(c);
+	hdr.ctx_id = ctx_id;
+
+	cmd.resource_id = resource_id;
+	cmd.reserved = 0;
+
+	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+	venus_client_unlock(c);
+	return rc;
+}
+
+
+int
+venus_client_blob_attach(struct venus_client *c, uint32_t ctx_id,
+	uint32_t resource_id)
+{
+	return venus_client_blob_ctx_op(c, VENUS_CMD_BLOB_ATTACH, ctx_id,
+		resource_id);
+}
+
+
+int
+venus_client_blob_detach(struct venus_client *c, uint32_t ctx_id,
+	uint32_t resource_id)
+{
+	return venus_client_blob_ctx_op(c, VENUS_CMD_BLOB_DETACH, ctx_id,
+		resource_id);
+}
+
+
 int
 venus_client_blob_sync_range(struct venus_client *c, uint32_t ctx_id,
 	const struct venus_blob *blob, uint32_t direction,
@@ -1654,7 +1734,7 @@ venus_client_wait_fence(struct venus_client *c, uint64_t fence_id,
 		uint64_t shared_done = venus_atomic_load_acq(&c->hdr->completed_fence);
 		if (shared_done > c->highest_fence)
 			c->highest_fence = shared_done;
-		if (c->highest_fence >= fence_id) {
+		if (venus_client_fence_signaled_locked(c, fence_id)) {
 			venus_client_unlock(c);
 			return VENUS_OK;
 		}
@@ -1668,9 +1748,8 @@ venus_client_wait_fence(struct venus_client *c, uint64_t fence_id,
 			    hdr.payload_size >= sizeof(struct venus_evt_fence_signal)) {
 				struct venus_evt_fence_signal evt;
 				memcpy(&evt, scratch, sizeof(evt));
-				if (evt.fence_id > c->highest_fence)
-					c->highest_fence = evt.fence_id;
-				if (c->highest_fence >= fence_id) {
+				venus_client_record_fence_event_locked(c, evt.fence_id);
+				if (venus_client_fence_signaled_locked(c, fence_id)) {
 					venus_client_unlock(c);
 					return VENUS_OK;
 				}
@@ -2159,8 +2238,7 @@ venus_client_kms_wait_hotplug(struct venus_client *c, uint64_t after_seq,
 					    hdr.payload_size >= sizeof(struct venus_evt_fence_signal)) {
 						struct venus_evt_fence_signal evt;
 						memcpy(&evt, scratch, sizeof(evt));
-						if (evt.fence_id > c->highest_fence)
-							c->highest_fence = evt.fence_id;
+						venus_client_record_fence_event_locked(c, evt.fence_id);
 					} else if (hdr.opcode == VENUS_EVT_GUEST_SHUTDOWN) {
 						venus_client_unlock(c);
 						return VENUS_ERR_PIPE;

@@ -63,8 +63,112 @@ typedef void (*PFN_vkCmdCopyBufferToImage)(void *cmdBuf, uint64_t src, uint64_t 
 typedef void (*PFN_vkCmdCopyBufferToImage2)(void *cmdBuf, const void *pCopyInfo);
 typedef void (*PFN_vkCmdDispatch)(void *cmdBuf, uint32_t x, uint32_t y, uint32_t z);
 typedef void (*PFN_vkCmdDispatchIndirect)(void *cmdBuf, uint64_t buf, uint64_t off);
+typedef int32_t (*PFN_vkEnumerateDeviceExtensionProperties)(void *phys,
+	const char *pLayerName, uint32_t *pPropertyCount, void *pProperties);
+typedef void (*PFN_vkGetPhysicalDeviceFeatures2)(void *phys, void *pFeatures);
+typedef void (*PFN_vkGetPhysicalDeviceProperties2)(void *phys, void *pProperties);
+typedef int32_t (*PFN_vkCreateDevice)(void *phys, const void *pCreateInfo,
+	const void *pAllocator, void **pDevice);
+typedef void (*PFN_vkDestroyDevice)(void *device, const void *pAllocator);
+typedef int32_t (*PFN_vkCreateSampler)(void *device, const void *pCreateInfo,
+	const void *pAllocator, uint64_t *pSampler);
 typedef int (*PFN_poll)(struct pollfd *fds, nfds_t nfds, int timeout);
 typedef int (*PFN_close)(int fd);
+
+/* VK_EXT_custom_border_color ABI constants & minimal structs (x86_64) */
+#define HOOK_VK_SUCCESS						0
+#define HOOK_VK_INCOMPLETE					5
+#define HOOK_VK_STYPE_SAMPLER_CUSTOM_BORDER_COLOR_EXT		1000287000U
+#define HOOK_VK_STYPE_PHYS_DEV_CUSTOM_BORDER_COLOR_PROPS_EXT	1000287001U
+#define HOOK_VK_STYPE_PHYS_DEV_CUSTOM_BORDER_COLOR_FEATS_EXT	1000287002U
+#define HOOK_VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK		0U
+#define HOOK_VK_BORDER_COLOR_INT_TRANSPARENT_BLACK		1U
+#define HOOK_VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK			2U
+#define HOOK_VK_BORDER_COLOR_INT_OPAQUE_BLACK			3U
+#define HOOK_VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE			4U
+#define HOOK_VK_BORDER_COLOR_INT_OPAQUE_WHITE			5U
+#define HOOK_VK_BORDER_COLOR_FLOAT_CUSTOM_EXT			1000287003U
+#define HOOK_VK_BORDER_COLOR_INT_CUSTOM_EXT			1000287004U
+#define HOOK_VK_EXT_CBC_NAME					"VK_EXT_custom_border_color"
+#define HOOK_VK_EXT_CBC_SPEC_VERSION				12U
+
+struct hook_vk_base_struct {
+	uint32_t sType;
+	uint32_t _pad0;
+	void *pNext;
+};
+
+struct hook_vk_ext_props {
+	char extensionName[256];
+	uint32_t specVersion;
+};
+
+struct hook_vk_cbc_features {
+	uint32_t sType;
+	uint32_t _pad0;
+	void *pNext;
+	uint32_t customBorderColors;
+	uint32_t customBorderColorWithoutFormat;
+};
+
+struct hook_vk_cbc_props {
+	uint32_t sType;
+	uint32_t _pad0;
+	void *pNext;
+	uint32_t maxCustomBorderColorSamplers;
+	uint32_t _pad1;
+};
+
+struct hook_vk_device_create_info {
+	uint32_t sType;
+	uint32_t _pad0;
+	const void *pNext;
+	uint32_t flags;
+	uint32_t queueCreateInfoCount;
+	const void *pQueueCreateInfos;
+	uint32_t enabledLayerCount;
+	uint32_t _pad1;
+	const char *const *ppEnabledLayerNames;
+	uint32_t enabledExtensionCount;
+	uint32_t _pad2;
+	const char *const *ppEnabledExtensionNames;
+	const void *pEnabledFeatures;
+};
+
+struct hook_vk_sampler_cbc_info {
+	uint32_t sType;
+	uint32_t _pad0;
+	const void *pNext;
+	union {
+		float float32[4];
+		int32_t int32[4];
+		uint32_t uint32[4];
+	} customBorderColor;
+	uint32_t format;
+	uint32_t _pad1;
+};
+
+struct hook_vk_sampler_create_info {
+	uint32_t sType;
+	uint32_t _pad0;
+	const void *pNext;
+	uint32_t flags;
+	uint32_t magFilter;
+	uint32_t minFilter;
+	uint32_t mipmapMode;
+	uint32_t addressModeU;
+	uint32_t addressModeV;
+	uint32_t addressModeW;
+	float mipLodBias;
+	uint32_t anisotropyEnable;
+	float maxAnisotropy;
+	uint32_t compareEnable;
+	uint32_t compareOp;
+	float minLod;
+	float maxLod;
+	uint32_t borderColor;
+	uint32_t unnormalizedCoordinates;
+};
 
 /* Minimal ABI-exact Vulkan 1.0/1.3 struct layouts for x86_64 */
 struct hook_vk_mem_alloc_info {
@@ -158,6 +262,19 @@ static PFN_vkCmdCopyBufferToImage g_real_cmd_copy_buf_to_img = NULL;
 static PFN_vkCmdCopyBufferToImage2 g_real_cmd_copy_buf_to_img2 = NULL;
 static PFN_vkCmdDispatch g_real_cmd_dispatch = NULL;
 static PFN_vkCmdDispatchIndirect g_real_cmd_dispatch_ind = NULL;
+static PFN_vkEnumerateDeviceExtensionProperties g_real_enum_dev_exts = NULL;
+static PFN_vkGetPhysicalDeviceFeatures2 g_real_get_phys_feats2 = NULL;
+static PFN_vkGetPhysicalDeviceFeatures2 g_real_get_phys_feats2_khr = NULL;
+static PFN_vkGetPhysicalDeviceProperties2 g_real_get_phys_props2 = NULL;
+static PFN_vkGetPhysicalDeviceProperties2 g_real_get_phys_props2_khr = NULL;
+static PFN_vkCreateDevice g_real_create_device = NULL;
+static PFN_vkDestroyDevice g_real_destroy_device = NULL;
+static PFN_vkCreateSampler g_real_create_sampler = NULL;
+
+#define HOOK_CBC_SLOTS 32U
+static pthread_mutex_t g_cbc_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { void *phys; uint8_t native; uint8_t known; } g_cbc_phys[HOOK_CBC_SLOTS];
+static struct { void *dev; uint8_t shimmed; } g_cbc_devs[HOOK_CBC_SLOTS];
 static uint32_t g_pending_readback = 0;
 static uint64_t g_pending_readback_size = 0;
 static uint32_t g_pending_gpu_read = 1;
@@ -745,6 +862,382 @@ close(int fd)
 	return real_fn(fd);
 }
 
+/* -------------------------------------------------------------------------- */
+/* VK_EXT_custom_border_color fallback shim (Intel Haswell hasvk / Mesa Zink) */
+/* -------------------------------------------------------------------------- */
+
+static int
+cbc_shim_disabled(void)
+{
+	const char *env = getenv("RENKU_VENUS_NO_SHIM_BORDER_COLOR");
+	return (env != NULL && env[0] == '1' && env[1] == '\0');
+}
+
+static int
+cbc_phys_has_native(void *phys)
+{
+	if (phys == NULL)
+		return 1;
+	pthread_mutex_lock(&g_cbc_lock);
+	for (size_t i = 0; i < HOOK_CBC_SLOTS; i++) {
+		if (g_cbc_phys[i].known && g_cbc_phys[i].phys == phys) {
+			int native = (int)g_cbc_phys[i].native;
+			pthread_mutex_unlock(&g_cbc_lock);
+			return native;
+		}
+	}
+	pthread_mutex_unlock(&g_cbc_lock);
+
+	PFN_vkEnumerateDeviceExtensionProperties real_fn =
+		__atomic_load_n(&g_real_enum_dev_exts, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return 1;
+
+	uint32_t count = 0;
+	int native = 0;
+	if (real_fn(phys, NULL, &count, NULL) == HOOK_VK_SUCCESS && count > 0 && count <= 4096U) {
+		struct hook_vk_ext_props *props =
+			(struct hook_vk_ext_props *)calloc(count, sizeof(*props));
+		if (props != NULL) {
+			uint32_t got = count;
+			int32_t rc = real_fn(phys, NULL, &got, props);
+			if (rc == HOOK_VK_SUCCESS || rc == HOOK_VK_INCOMPLETE) {
+				for (uint32_t i = 0; i < got; i++) {
+					if (strncmp(props[i].extensionName, HOOK_VK_EXT_CBC_NAME,
+							sizeof(props[i].extensionName)) == 0) {
+						native = 1;
+						break;
+					}
+				}
+			}
+			free(props);
+		}
+	}
+
+	pthread_mutex_lock(&g_cbc_lock);
+	size_t slot = HOOK_CBC_SLOTS;
+	for (size_t i = 0; i < HOOK_CBC_SLOTS; i++) {
+		if (g_cbc_phys[i].known && g_cbc_phys[i].phys == phys) {
+			slot = i;
+			break;
+		}
+		if (!g_cbc_phys[i].known && slot == HOOK_CBC_SLOTS)
+			slot = i;
+	}
+	if (slot == HOOK_CBC_SLOTS)
+		slot = 0;
+	g_cbc_phys[slot].phys = phys;
+	g_cbc_phys[slot].native = (uint8_t)native;
+	g_cbc_phys[slot].known = 1U;
+	pthread_mutex_unlock(&g_cbc_lock);
+	return native;
+}
+
+static void
+cbc_dev_set_shimmed(void *dev, uint8_t shimmed)
+{
+	if (dev == NULL)
+		return;
+	pthread_mutex_lock(&g_cbc_lock);
+	size_t slot = HOOK_CBC_SLOTS;
+	for (size_t i = 0; i < HOOK_CBC_SLOTS; i++) {
+		if (g_cbc_devs[i].dev == dev) {
+			slot = i;
+			break;
+		}
+		if (g_cbc_devs[i].dev == NULL && slot == HOOK_CBC_SLOTS)
+			slot = i;
+	}
+	if (slot == HOOK_CBC_SLOTS)
+		slot = 0;
+	g_cbc_devs[slot].dev = shimmed ? dev : NULL;
+	g_cbc_devs[slot].shimmed = shimmed;
+	pthread_mutex_unlock(&g_cbc_lock);
+}
+
+static int
+cbc_dev_is_shimmed(void *dev)
+{
+	if (dev == NULL)
+		return 0;
+	int res = 0;
+	pthread_mutex_lock(&g_cbc_lock);
+	for (size_t i = 0; i < HOOK_CBC_SLOTS; i++) {
+		if (g_cbc_devs[i].dev == dev) {
+			res = (int)g_cbc_devs[i].shimmed;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_cbc_lock);
+	return res;
+}
+
+static int32_t
+hook_vkEnumerateDeviceExtensionProperties(void *phys, const char *pLayerName,
+	uint32_t *pPropertyCount, void *pProperties)
+{
+	PFN_vkEnumerateDeviceExtensionProperties real_fn =
+		__atomic_load_n(&g_real_enum_dev_exts, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return -1;
+	if (pLayerName != NULL || pPropertyCount == NULL ||
+	    cbc_shim_disabled() || cbc_phys_has_native(phys)) {
+		return real_fn(phys, pLayerName, pPropertyCount, pProperties);
+	}
+	if (pProperties == NULL) {
+		int32_t r = real_fn(phys, NULL, pPropertyCount, NULL);
+		if (r == HOOK_VK_SUCCESS)
+			*pPropertyCount += 1U;
+		return r;
+	}
+	uint32_t cap = *pPropertyCount;
+	int32_t r = real_fn(phys, NULL, pPropertyCount, pProperties);
+	if (r != HOOK_VK_SUCCESS)
+		return r;
+	if (*pPropertyCount < cap) {
+		struct hook_vk_ext_props *out = (struct hook_vk_ext_props *)pProperties;
+		struct hook_vk_ext_props *dst = &out[*pPropertyCount];
+		memset(dst, 0, sizeof(*dst));
+		memcpy(dst->extensionName, HOOK_VK_EXT_CBC_NAME, sizeof(HOOK_VK_EXT_CBC_NAME));
+		dst->specVersion = HOOK_VK_EXT_CBC_SPEC_VERSION;
+		*pPropertyCount += 1U;
+		return HOOK_VK_SUCCESS;
+	}
+	return HOOK_VK_INCOMPLETE;
+}
+
+static void
+cbc_patch_features2(void *phys, void *pFeatures)
+{
+	if (pFeatures == NULL || cbc_shim_disabled() || cbc_phys_has_native(phys))
+		return;
+	struct hook_vk_base_struct *cur =
+		(struct hook_vk_base_struct *)((struct hook_vk_base_struct *)pFeatures)->pNext;
+	while (cur != NULL) {
+		if (cur->sType == HOOK_VK_STYPE_PHYS_DEV_CUSTOM_BORDER_COLOR_FEATS_EXT) {
+			struct hook_vk_cbc_features *f = (struct hook_vk_cbc_features *)cur;
+			f->customBorderColors = 1U;
+			f->customBorderColorWithoutFormat = 1U;
+		}
+		cur = (struct hook_vk_base_struct *)cur->pNext;
+	}
+}
+
+static void
+hook_vkGetPhysicalDeviceFeatures2(void *phys, void *pFeatures)
+{
+	PFN_vkGetPhysicalDeviceFeatures2 real_fn =
+		__atomic_load_n(&g_real_get_phys_feats2, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return;
+	real_fn(phys, pFeatures);
+	cbc_patch_features2(phys, pFeatures);
+}
+
+static void
+hook_vkGetPhysicalDeviceFeatures2KHR(void *phys, void *pFeatures)
+{
+	PFN_vkGetPhysicalDeviceFeatures2 real_fn =
+		__atomic_load_n(&g_real_get_phys_feats2_khr, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return;
+	real_fn(phys, pFeatures);
+	cbc_patch_features2(phys, pFeatures);
+}
+
+static void
+cbc_patch_props2(void *phys, void *pProps)
+{
+	if (pProps == NULL || cbc_shim_disabled() || cbc_phys_has_native(phys))
+		return;
+	struct hook_vk_base_struct *cur =
+		(struct hook_vk_base_struct *)((struct hook_vk_base_struct *)pProps)->pNext;
+	while (cur != NULL) {
+		if (cur->sType == HOOK_VK_STYPE_PHYS_DEV_CUSTOM_BORDER_COLOR_PROPS_EXT) {
+			struct hook_vk_cbc_props *p = (struct hook_vk_cbc_props *)cur;
+			if (p->maxCustomBorderColorSamplers == 0U)
+				p->maxCustomBorderColorSamplers = 4096U;
+		}
+		cur = (struct hook_vk_base_struct *)cur->pNext;
+	}
+}
+
+static void
+hook_vkGetPhysicalDeviceProperties2(void *phys, void *pProps)
+{
+	PFN_vkGetPhysicalDeviceProperties2 real_fn =
+		__atomic_load_n(&g_real_get_phys_props2, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return;
+	real_fn(phys, pProps);
+	cbc_patch_props2(phys, pProps);
+}
+
+static void
+hook_vkGetPhysicalDeviceProperties2KHR(void *phys, void *pProps)
+{
+	PFN_vkGetPhysicalDeviceProperties2 real_fn =
+		__atomic_load_n(&g_real_get_phys_props2_khr, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return;
+	real_fn(phys, pProps);
+	cbc_patch_props2(phys, pProps);
+}
+
+static int32_t
+hook_vkCreateDevice(void *phys, const void *pCreateInfo, const void *pAllocator, void **pDevice)
+{
+	PFN_vkCreateDevice real_fn = __atomic_load_n(&g_real_create_device, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return -1;
+	if (pCreateInfo == NULL || cbc_shim_disabled() || cbc_phys_has_native(phys))
+		return real_fn(phys, pCreateInfo, pAllocator, pDevice);
+
+	const struct hook_vk_device_create_info *ci =
+		(const struct hook_vk_device_create_info *)pCreateInfo;
+	int has_ext = 0;
+	for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
+		if (ci->ppEnabledExtensionNames != NULL &&
+		    ci->ppEnabledExtensionNames[i] != NULL &&
+		    strcmp(ci->ppEnabledExtensionNames[i], HOOK_VK_EXT_CBC_NAME) == 0) {
+			has_ext = 1;
+			break;
+		}
+	}
+
+	struct hook_vk_base_struct *prev_node = NULL;
+	struct hook_vk_base_struct *cbc_node = NULL;
+	for (struct hook_vk_base_struct *n = (struct hook_vk_base_struct *)(uintptr_t)ci->pNext;
+	     n != NULL; prev_node = n, n = (struct hook_vk_base_struct *)n->pNext) {
+		if (n->sType == HOOK_VK_STYPE_PHYS_DEV_CUSTOM_BORDER_COLOR_FEATS_EXT) {
+			cbc_node = n;
+			break;
+		}
+	}
+
+	if (!has_ext && cbc_node == NULL)
+		return real_fn(phys, pCreateInfo, pAllocator, pDevice);
+
+	struct hook_vk_device_create_info ci_copy = *ci;
+	const char **filtered_exts = NULL;
+	if (has_ext && ci->enabledExtensionCount > 0) {
+		filtered_exts = (const char **)calloc(ci->enabledExtensionCount, sizeof(*filtered_exts));
+		if (filtered_exts != NULL) {
+			uint32_t out_n = 0;
+			for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
+				if (ci->ppEnabledExtensionNames[i] != NULL &&
+				    strcmp(ci->ppEnabledExtensionNames[i], HOOK_VK_EXT_CBC_NAME) == 0)
+					continue;
+				filtered_exts[out_n++] = ci->ppEnabledExtensionNames[i];
+			}
+			ci_copy.enabledExtensionCount = out_n;
+			ci_copy.ppEnabledExtensionNames = filtered_exts;
+		}
+	}
+
+	void *saved_next = NULL;
+	if (cbc_node != NULL) {
+		if (prev_node == NULL) {
+			ci_copy.pNext = cbc_node->pNext;
+		} else {
+			saved_next = prev_node->pNext;
+			prev_node->pNext = cbc_node->pNext;
+		}
+	}
+
+	int32_t r = real_fn(phys, &ci_copy, pAllocator, pDevice);
+
+	if (cbc_node != NULL && prev_node != NULL)
+		prev_node->pNext = saved_next;
+	free(filtered_exts);
+
+	if (r == HOOK_VK_SUCCESS && pDevice != NULL && *pDevice != NULL)
+		cbc_dev_set_shimmed(*pDevice, 1U);
+	return r;
+}
+
+static void
+hook_vkDestroyDevice(void *device, const void *pAllocator)
+{
+	PFN_vkDestroyDevice real_fn = __atomic_load_n(&g_real_destroy_device, __ATOMIC_ACQUIRE);
+	cbc_dev_set_shimmed(device, 0U);
+	if (real_fn != NULL)
+		real_fn(device, pAllocator);
+}
+
+static uint32_t
+cbc_lower_border_color(uint32_t border_color, const struct hook_vk_sampler_cbc_info *cbc)
+{
+	if (border_color == HOOK_VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
+		if (cbc == NULL)
+			return HOOK_VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+		if (cbc->customBorderColor.float32[3] < 0.5f)
+			return HOOK_VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+		if (cbc->customBorderColor.float32[0] >= 0.5f ||
+		    cbc->customBorderColor.float32[1] >= 0.5f ||
+		    cbc->customBorderColor.float32[2] >= 0.5f)
+			return HOOK_VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+		return HOOK_VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+	}
+	if (cbc == NULL)
+		return HOOK_VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+	if (cbc->customBorderColor.uint32[3] == 0U)
+		return HOOK_VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+	if (cbc->customBorderColor.uint32[0] != 0U ||
+	    cbc->customBorderColor.uint32[1] != 0U ||
+	    cbc->customBorderColor.uint32[2] != 0U)
+		return HOOK_VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+	return HOOK_VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+}
+
+static int32_t
+hook_vkCreateSampler(void *device, const void *pCreateInfo, const void *pAllocator,
+	uint64_t *pSampler)
+{
+	PFN_vkCreateSampler real_fn = __atomic_load_n(&g_real_create_sampler, __ATOMIC_ACQUIRE);
+	if (real_fn == NULL)
+		return -1;
+	if (pCreateInfo == NULL || !cbc_dev_is_shimmed(device))
+		return real_fn(device, pCreateInfo, pAllocator, pSampler);
+
+	const struct hook_vk_sampler_create_info *sci =
+		(const struct hook_vk_sampler_create_info *)pCreateInfo;
+	if (sci->borderColor != HOOK_VK_BORDER_COLOR_FLOAT_CUSTOM_EXT &&
+	    sci->borderColor != HOOK_VK_BORDER_COLOR_INT_CUSTOM_EXT) {
+		return real_fn(device, pCreateInfo, pAllocator, pSampler);
+	}
+
+	struct hook_vk_sampler_create_info sci_copy = *sci;
+	struct hook_vk_base_struct *prev_node = NULL;
+	struct hook_vk_base_struct *cbc_node = NULL;
+	for (struct hook_vk_base_struct *n = (struct hook_vk_base_struct *)(uintptr_t)sci->pNext;
+	     n != NULL; prev_node = n, n = (struct hook_vk_base_struct *)n->pNext) {
+		if (n->sType == HOOK_VK_STYPE_SAMPLER_CUSTOM_BORDER_COLOR_EXT) {
+			cbc_node = n;
+			break;
+		}
+	}
+
+	sci_copy.borderColor = cbc_lower_border_color(sci->borderColor,
+		(const struct hook_vk_sampler_cbc_info *)cbc_node);
+
+	void *saved_next = NULL;
+	if (cbc_node != NULL) {
+		if (prev_node == NULL) {
+			sci_copy.pNext = cbc_node->pNext;
+		} else {
+			saved_next = prev_node->pNext;
+			prev_node->pNext = cbc_node->pNext;
+		}
+	}
+
+	int32_t r = real_fn(device, &sci_copy, pAllocator, pSampler);
+
+	if (cbc_node != NULL && prev_node != NULL)
+		prev_node->pNext = saved_next;
+	return r;
+}
+
 static PFN_vkVoidFunction
 wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 {
@@ -865,6 +1358,14 @@ wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 		__atomic_store_n(&g_real_cmd_dispatch_ind, (PFN_vkCmdDispatchIndirect)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkCmdDispatchIndirect;
 	}
+	if (strcmp(pName, "vkDestroyDevice") == 0) {
+		__atomic_store_n(&g_real_destroy_device, (PFN_vkDestroyDevice)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkDestroyDevice;
+	}
+	if (strcmp(pName, "vkCreateSampler") == 0) {
+		__atomic_store_n(&g_real_create_sampler, (PFN_vkCreateSampler)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkCreateSampler;
+	}
 	return fn;
 }
 
@@ -895,6 +1396,36 @@ vkGetInstanceProcAddr(void *instance, const char *pName)
 	if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
 		__atomic_store_n(&g_real_gdpa, (PFN_vkGetDeviceProcAddr)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkGetDeviceProcAddr;
+	}
+	if (strcmp(pName, "vkEnumerateDeviceExtensionProperties") == 0) {
+		__atomic_store_n(&g_real_enum_dev_exts,
+			(PFN_vkEnumerateDeviceExtensionProperties)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkEnumerateDeviceExtensionProperties;
+	}
+	if (strcmp(pName, "vkGetPhysicalDeviceFeatures2") == 0) {
+		__atomic_store_n(&g_real_get_phys_feats2,
+			(PFN_vkGetPhysicalDeviceFeatures2)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceFeatures2;
+	}
+	if (strcmp(pName, "vkGetPhysicalDeviceFeatures2KHR") == 0) {
+		__atomic_store_n(&g_real_get_phys_feats2_khr,
+			(PFN_vkGetPhysicalDeviceFeatures2)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceFeatures2KHR;
+	}
+	if (strcmp(pName, "vkGetPhysicalDeviceProperties2") == 0) {
+		__atomic_store_n(&g_real_get_phys_props2,
+			(PFN_vkGetPhysicalDeviceProperties2)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceProperties2;
+	}
+	if (strcmp(pName, "vkGetPhysicalDeviceProperties2KHR") == 0) {
+		__atomic_store_n(&g_real_get_phys_props2_khr,
+			(PFN_vkGetPhysicalDeviceProperties2)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceProperties2KHR;
+	}
+	if (strcmp(pName, "vkCreateDevice") == 0) {
+		__atomic_store_n(&g_real_create_device,
+			(PFN_vkCreateDevice)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkCreateDevice;
 	}
 	return wrap_device_proc(pName, fn);
 }
