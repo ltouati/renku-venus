@@ -4114,8 +4114,12 @@ guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_fil
 							run_end += nlen;
 						}
 						size_t rlen = (size_t)(run_end - off);
-						memcpy(gpu_base + off, shm_base + off, rlen);
+						/* Single-snapshot copy via private ref_base so a concurrent
+						 * guest write to shm_base can never land in ref_base without
+						 * also being written to gpu_base (which would cause the next
+						 * memcmp(shm, ref)==0 to skip uploading the new pixels). */
 						memcpy(ref_base + off, shm_base + off, rlen);
+						memcpy(gpu_base + off, ref_base + off, rlen);
 						off = run_end;
 						if (off >= chunk_end)
 							break;
@@ -4156,8 +4160,10 @@ guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_fil
 							run_end += nlen;
 						}
 						size_t rlen = (size_t)(run_end - off);
-						memcpy(shm_base + off, gpu_base + off, rlen);
+						/* Single-snapshot copy via private ref_base (avoids double
+						 * reads from WC gpu_base and keeps ref_base == shm_base). */
 						memcpy(ref_base + off, gpu_base + off, rlen);
+						memcpy(shm_base + off, ref_base + off, rlen);
 						blob_dirty_r = true;
 						off = run_end;
 						if (off >= chunk_end)
