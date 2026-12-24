@@ -5,18 +5,26 @@
 #ifndef _GPU_MICROVM_BOOT_PROBE_H_
 #define _GPU_MICROVM_BOOT_PROBE_H_
 
-#include "vmm_nvmm.h"
-
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define MICROVM_MAX_PT_DEVICES 4U
 #define MICROVM_GUEST_DIR "/boot/system/data/venus"
 #define MICROVM_PROBE_MAX_DISPLAYS 4U
 #define MICROVM_PROBE_MAX_HDA 8U
+
+struct microvm_pt_bdf {
+	uint16_t segment;
+	uint8_t bus;
+	uint8_t dev;
+	uint8_t func;
+};
 
 struct microvm_pci_function {
 	struct microvm_pt_bdf address;

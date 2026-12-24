@@ -7,9 +7,7 @@ if $(TARGET_ARCH) = x86_64 {
 
 	SimpleTest venus_transport_test :
 		venus_transport_test.c
-		linux_boot.c
 		pci_bus.c
-		uart16550.c
 		venus_pci_dev.c
 		: libvenus_transport.so libnetwork.so
 	;
@@ -21,7 +19,6 @@ if $(TARGET_ARCH) = x86_64 {
 
 	SimpleTest venus_kms_m4_test :
 		venus_kms_m4_test.c
-		linux_boot.c
 		: libvulkan_renku_venus.so libvenus_transport.so
 	;
 
@@ -39,30 +36,10 @@ if $(TARGET_ARCH) = x86_64 {
 
 	SimpleTest venus_vmm_host_sec_test :
 		venus_vmm_host_sec_test.c
-		linux_boot.c
 		pci_bus.c
-		uart16550.c
 		venus_pci_dev.c
 		: libvulkan_renku_venus.so libvenus_transport.so libnetwork.so
 	;
-
-	{
-		UseHeaders [ FDirName $(HAIKU_TOP) headers compatibility bsd ] : true ;
-		UseHeaders [ FDirName $(HAIKU_TOP) headers libs nvmm ] : true ;
-		UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm ] : true ;
-		UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm driver include ] : true ;
-		UsePrivateHeaders graphics system ;
-		UsePrivateSystemHeaders ;
-
-		SimpleTest venus_vmm_nvmm_sec_test :
-			venus_vmm_nvmm_sec_test.c
-			linux_boot.c
-			pci_bus.c
-			uart16550.c
-			venus_pci_dev.c
-			: libnvmm.so libvenus_transport.so libbsd.so libnetwork.so
-		;
-	}
 
 	{
 		UseBuildFeatureHeaders ffmpeg ;

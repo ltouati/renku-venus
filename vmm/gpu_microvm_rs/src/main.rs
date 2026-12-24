@@ -699,4 +699,44 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_load_and_patch_acpi_vfct_table() {
+        let dir = std::env::temp_dir().join(format!("gpu-microvm-vfct-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let vfct_path = dir.join("VFCT");
+        let mut raw = vec![0u8; 256];
+        raw[0..4].copy_from_slice(b"VFCT");
+        raw[4..8].copy_from_slice(&256u32.to_le_bytes());
+        raw[8] = 1;
+        raw[52..56].copy_from_slice(&0x4Cu32.to_le_bytes());
+        raw[0x4C..0x50].copy_from_slice(&0x11u32.to_le_bytes()); // host bus 0x11
+        fs::write(&vfct_path, &raw).unwrap();
+
+        let mut cli = MicrovmCli::default();
+        cli.acpi_tables.push(vfct_path);
+        cli.vfct_bdf = Some(PciBdf::new(0, 0, 2, 0).unwrap());
+
+        let tables = load_and_patch_acpi_tables(&cli).expect("load and patch VFCT");
+        assert_eq!(tables.len(), 1);
+        let patched = &tables[0];
+        assert_eq!(&patched[0..4], b"VFCT");
+        assert_eq!(u32::from_le_bytes(patched[0x4C..0x50].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(patched[0x50..0x54].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(patched[0x54..0x58].try_into().unwrap()), 0);
+        // Valid ACPI checksum sums to 0 mod 256
+        assert_eq!(patched.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sec62_bar2_shm_cap_does_not_overlap_pci_mmio_hole() {
+        const {
+            assert!(cli::MAX_SHM_MIB <= 256);
+            assert!(venus_bridge::VENUS_BAR2_GPA + (cli::MAX_SHM_MIB << 20) <= 0xE000_0000);
+        }
+    }
 }

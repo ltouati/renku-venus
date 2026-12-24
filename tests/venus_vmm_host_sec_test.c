@@ -53,11 +53,8 @@
 #include <graphics/venus/venus_vk_wire.h>
 
 #include "boot_probe.h"
-#include "linux_boot.h"
 #include "pci_bus.h"
-#include "uart16550.h"
 #include "venus_pci_dev.h"
-#include "vmm_nvmm.h"
 
 /* -------------------------------------------------------------------------- */
 /* Harness State & Reporting                                                  */
@@ -1935,49 +1932,7 @@ test_sec_43(void)
 	}
 }
 
-/* -------------------------------------------------------------------------- */
-/* SEC-45: UART16550 Raw ANSI Escape Pass-Through & Unbounded Volume          */
-/* -------------------------------------------------------------------------- */
-
-struct sec45_tx_cap {
-	size_t total_bytes;
-	size_t esc_bytes;
-};
-
-static void
-sec45_tx_cb(void *opaque, uint8_t ch)
-{
-	struct sec45_tx_cap *cap = (struct sec45_tx_cap *)opaque;
-	cap->total_bytes++;
-	if (ch == 0x1B || ch == 0x07)
-		cap->esc_bytes++;
-}
-
-static void
-test_sec_45(void)
-{
-	struct uart16550 uart;
-	struct sec45_tx_cap cap = { 0, 0 };
-	uart16550_init(&uart, sec45_tx_cb, NULL, &cap);
-
-	/* Write 1 MiB of ANSI/OSC escape sequence "\x1b]0;pwned\x07" to COM1 THR */
-	const char *osc = "\x1b]0;pwned\x07";
-	size_t osc_len = strlen(osc);
-	size_t target = 1U << 20;
-	for (size_t i = 0; i < target; i++)
-		uart16550_write(&uart, 0, (uint8_t)osc[i % osc_len]);
-
-	if (cap.total_bytes == target && cap.esc_bytes > 0) {
-		char detail[256];
-		snprintf(detail, sizeof(detail),
-			"uart16550 passed %zu/%zu raw bytes including %zu ESC/BEL bytes with zero sanitization or rate/size cap",
-			cap.total_bytes, target, cap.esc_bytes);
-		report_result("SEC-45", SEC_REPRODUCED, detail);
-	} else {
-		report_result("SEC-45", SEC_HARDENED,
-			"UART output sanitized or rate-capped");
-	}
-}
+/* SEC-45: retired with legacy C uart16550.c (UART lives in renku-virtualization). */
 
 /* -------------------------------------------------------------------------- */
 /* SEC-53: venus_client_get_capset() Unzeroed Output & Truncated data_size    */
@@ -2383,79 +2338,30 @@ test_sec_60(void)
 static void
 test_sec_62(void)
 {
-	/* Subtest A: Max allowed BAR2 SHM (MICROVM_MAX_SHM_MB) fits aligned at BAR2 without overlapping 0xE0000000 */
+	/* Subtest A: Max allowed BAR2 SHM (256 MiB) fits aligned at BAR2 without overlapping 0xE0000000 */
 	struct pci_bus bus;
 	pci_bus_init(&bus);
 	struct pci_device *pdev = pci_bus_add_device(&bus, 1, 0, 0x1AF4, 0x1050,
 		0x038000, 1, 0x1AF4, 0x1050, 11, 1);
-	uint64_t max_shm_bytes = MICROVM_MAX_SHM_MB << 20;
+	const uint64_t max_shm_mb = 256ULL;
+	uint64_t max_shm_bytes = max_shm_mb << 20;
 	int bar_max_rc = pci_device_set_bar(pdev, 2, VENUS_DEFAULT_BAR2_GPA,
 		max_shm_bytes, true, true);
 	pci_bus_destroy(&bus);
-	bool bar_max_broken = (MICROVM_MAX_SHM_MB > 256ULL || bar_max_rc != 0 ||
+	bool bar_max_broken = (bar_max_rc != 0 ||
 		VENUS_DEFAULT_BAR2_GPA + max_shm_bytes > 0xE0000000ULL);
-
-	/* Subtest B: linux_boot_prepare() additive wrap at line 309 -> must return VENUS_ERR_NOMEM */
-	bool boot_overflow_crashed = false;
-	int boot_sig = 0;
-	{
-		pid_t pid = fork();
-		if (pid == 0) {
-			/* Map a 64 MiB sparse guest RAM region */
-			const uint64_t ram_size = 64ULL << 20;
-			uint8_t *ram = (uint8_t *)mmap(NULL, (size_t)ram_size,
-				PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-			if (ram == MAP_FAILED)
-				_exit(20);
-			uint8_t fake_bz[4096];
-			memset(fake_bz, 0, sizeof(fake_bz));
-			/* Linux boot header magic "HdrS" at 0x202, version 0x020F at 0x206, setup_sects=4 at 0x1F1 */
-			fake_bz[0x1F1] = 4;
-			fake_bz[0x202] = 'H';
-			fake_bz[0x203] = 'd';
-			fake_bz[0x204] = 'r';
-			fake_bz[0x205] = 'S';
-			fake_bz[0x206] = 0x0F;
-			fake_bz[0x207] = 0x02;
-
-			/* kernel_file_off = (4+1)*512 = 0xA00. Make MICROVM_KERNEL_GPA (0x100000) + payload wrap to 0x1000! */
-			size_t wrapped_sz = (size_t)0ULL - 0x100000ULL + 0xA00ULL + 0x1000ULL;
-			struct linux_boot_info bi;
-			int rc = linux_boot_prepare(ram, ram_size, 1, fake_bz, wrapped_sz,
-				NULL, 0, NULL, &bi);
-			munmap(ram, (size_t)ram_size);
-			_exit((rc == VENUS_ERR_NOMEM) ? 0 : 21);
-		}
-		int wst = 0;
-		waitpid(pid, &wst, 0);
-		if (WIFSIGNALED(wst)) {
-			boot_overflow_crashed = true;
-			boot_sig = WTERMSIG(wst);
-		} else if (WIFEXITED(wst) && WEXITSTATUS(wst) != 0 && WEXITSTATUS(wst) != 20) {
-			boot_overflow_crashed = true;
-			boot_sig = WEXITSTATUS(wst);
-		}
-	}
 
 	/* Subtest C: boot_probe.h default cmdline must not contain earlyprintk */
 	const char *cmdline = microvm_profile_default_cmdline(MICROVM_GPU_INTEL);
 	bool has_earlyprintk = (cmdline != NULL &&
 		strstr(cmdline, "earlyprintk=") != NULL);
 
-	/* Subtest D: Production ACPI PM_TMR helper at 5154 seconds (~85.9 min) must not wrap */
-	uint64_t sec = 5154ULL;
-	uint32_t prod_pm = microvm_pmtmr_ticks(sec, 0ULL);
-	uint32_t exact_pm = (uint32_t)((sec * 3579545ULL) & 0x00FFFFFFULL);
-	bool pmtmr_wraps = (prod_pm != exact_pm);
-
-	if (bar_max_broken || boot_overflow_crashed || has_earlyprintk || pmtmr_wraps) {
+	if (bar_max_broken || has_earlyprintk) {
 		char detail[256];
 		snprintf(detail, sizeof(detail),
-			"bar2_max_rc=%d(max=%lluM) linux_boot_add_wrap_bypass=%s(sig/rc=%d) earlyprintk_default=%s pmtmr_85.9m_wrap=%s(got=0x%x!=0x%x)",
-			bar_max_rc, (unsigned long long)MICROVM_MAX_SHM_MB,
-			boot_overflow_crashed ? "YES" : "NO", boot_sig,
-			has_earlyprintk ? "YES" : "NO",
-			pmtmr_wraps ? "YES" : "NO", prod_pm, exact_pm);
+			"bar2_max_rc=%d(max=%lluM) earlyprintk_default=%s",
+			bar_max_rc, (unsigned long long)max_shm_mb,
+			has_earlyprintk ? "YES" : "NO");
 		report_result("SEC-62", SEC_REPRODUCED, detail);
 	} else {
 		report_result("SEC-62", SEC_HARDENED,
@@ -2505,7 +2411,6 @@ main(int argc, char **argv)
 	if (should_run("SEC-34")) test_sec_34();
 	if (should_run("SEC-35")) test_sec_35();
 	if (should_run("SEC-43")) test_sec_43();
-	if (should_run("SEC-45")) test_sec_45();
 	if (should_run("SEC-53")) test_sec_53();
 	if (should_run("SEC-56")) test_sec_56();
 	if (should_run("SEC-58")) test_sec_58();

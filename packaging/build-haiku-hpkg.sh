@@ -119,40 +119,24 @@ echo "=== [2/8] libvulkan_renku_venus.so ==="
 cp "$REPO_ROOT/lib/venus_vk/renku_venus_icd.json" "$STAGE/data/vulkan/icd.d/"
 
 echo "=== [3/8] gpu_microvm ==="
-if [ "${USE_LEGACY_C_VMM:-0}" != "1" ] && command -v cargo >/dev/null 2>&1 \
-   && rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
-  echo "  Building thin Rust 2-vCPU SMP gpu_microvm (renku-virtualization)"
-  HAIKU_HDR="$HAIKU_TOP/headers"
-  DEVEL_LIB="$HAIKU_OUT/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/lib"
-  [ -d "$DEVEL_LIB" ] || DEVEL_LIB="$HAIKU_OUT/objects/haiku/x86_64/release/system/glue/arch/x86_64"
-  SYS_LIB="$HAIKU_OUT/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku.hpkg/contents/lib"
-  [ -d "$SYS_LIB" ] || SYS_LIB="$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot"
-  NVMM_LIB="$HAIKU_OUT/objects/haiku/x86_64/release/libs/nvmm"
-  (
-    cd "$REPO_ROOT/vmm/gpu_microvm_rs"
-    CC_x86_64_unknown_haiku="$CC" \
-    AR_x86_64_unknown_haiku="${CROSS}-ar" \
-    RENKU_EXTRA_C_INCLUDES="$HAIKU_HDR/compatibility/bsd:$HAIKU_TOP/src/libs/nvmm:$HAIKU_TOP/src/libs/nvmm/driver/include:$HAIKU_HDR/libs/nvmm:$HAIKU_HDR/os:$HAIKU_HDR/os/support:$HAIKU_HDR/os/kernel:$HAIKU_HDR/os/drivers:$HAIKU_HDR/os/storage:$HAIKU_HDR/os/app:$HAIKU_HDR/private:$HAIKU_HDR/private/system:$HAIKU_HDR/private/system/arch/x86_64:$HAIKU_HDR/private/device:$HAIKU_HDR/private/kernel:$HAIKU_HDR/private/shared:$HAIKU_HDR/posix:$HAIKU_HDR/glibc:$HAIKU_HDR" \
-    RUSTFLAGS="-C linker=$CC -C link-arg=-B$DEVEL_LIB -C link-arg=-L$DEVEL_LIB -C link-arg=-L$SYS_LIB -C link-arg=-L$GCC_SYSLIBS/lib -C link-arg=-L$NVMM_LIB -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/system/libnetwork -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/libs/bsd -C link-arg=-lnvmm -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
-    cargo +nightly build --release -Z build-std=std,panic_abort --target x86_64-unknown-haiku
-  )
-  cp "$REPO_ROOT/vmm/gpu_microvm_rs/target/x86_64-unknown-haiku/release/gpu_microvm" \
-    "$STAGE/bin/gpu_microvm"
-  chmod 0755 "$STAGE/bin/gpu_microvm"
-else
-  echo "  Building legacy C gpu_microvm (set USE_LEGACY_C_VMM=0 with Rust nightly for Rust SMP VMM)"
-  "$CC" "${COMMON_CFLAGS[@]}" -std=c11 -fPIE -pie \
-    "${INC_BASE[@]}" -I"$REPO_ROOT/vmm/gpu_microvm" \
-    "$REPO_ROOT/vmm/gpu_microvm/main.c" \
-    "$REPO_ROOT/vmm/gpu_microvm/vmm_nvmm.c" \
-    "$REPO_ROOT/vmm/gpu_microvm/linux_boot.c" \
-    "$REPO_ROOT/vmm/gpu_microvm/pci_bus.c" \
-    "$REPO_ROOT/vmm/gpu_microvm/uart16550.c" \
-    "$REPO_ROOT/vmm/gpu_microvm/venus_pci_dev.c" \
-    "$REPO_ROOT/vmm/gpu_microvm/boot_probe.c" \
-    "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lnvmm -lvenus_transport -lbsd -lnetwork -lroot \
-    -o "$STAGE/bin/gpu_microvm"
-fi
+echo "  Building thin Rust gpu_microvm (renku-virtualization)"
+HAIKU_HDR="$HAIKU_TOP/headers"
+DEVEL_LIB="$HAIKU_OUT/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/lib"
+[ -d "$DEVEL_LIB" ] || DEVEL_LIB="$HAIKU_OUT/objects/haiku/x86_64/release/system/glue/arch/x86_64"
+SYS_LIB="$HAIKU_OUT/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku.hpkg/contents/lib"
+[ -d "$SYS_LIB" ] || SYS_LIB="$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot"
+NVMM_LIB="$HAIKU_OUT/objects/haiku/x86_64/release/libs/nvmm"
+(
+  cd "$REPO_ROOT/vmm/gpu_microvm_rs"
+  CC_x86_64_unknown_haiku="$CC" \
+  AR_x86_64_unknown_haiku="${CROSS}-ar" \
+  RENKU_EXTRA_C_INCLUDES="$HAIKU_HDR/compatibility/bsd:$HAIKU_TOP/src/libs/nvmm:$HAIKU_TOP/src/libs/nvmm/driver/include:$HAIKU_HDR/libs/nvmm:$HAIKU_HDR/os:$HAIKU_HDR/os/support:$HAIKU_HDR/os/kernel:$HAIKU_HDR/os/drivers:$HAIKU_HDR/os/storage:$HAIKU_HDR/os/app:$HAIKU_HDR/private:$HAIKU_HDR/private/system:$HAIKU_HDR/private/system/arch/x86_64:$HAIKU_HDR/private/device:$HAIKU_HDR/private/kernel:$HAIKU_HDR/private/shared:$HAIKU_HDR/posix:$HAIKU_HDR/glibc:$HAIKU_HDR" \
+  RUSTFLAGS="-C linker=$CC -C link-arg=-B$DEVEL_LIB -C link-arg=-L$DEVEL_LIB -C link-arg=-L$SYS_LIB -C link-arg=-L$GCC_SYSLIBS/lib -C link-arg=-L$NVMM_LIB -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/system/libnetwork -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/libs/bsd -C link-arg=-lnvmm -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
+  cargo +nightly build --release -Z build-std=std,panic_abort --target x86_64-unknown-haiku
+)
+cp "$REPO_ROOT/vmm/gpu_microvm_rs/target/x86_64-unknown-haiku/release/gpu_microvm" \
+  "$STAGE/bin/gpu_microvm"
+chmod 0755 "$STAGE/bin/gpu_microvm"
 
 for scr in venus-microvm-launch venus-gpu venus-color; do
   cp "$REPO_ROOT/vmm/gpu_microvm/$scr" "$STAGE/bin/$scr"

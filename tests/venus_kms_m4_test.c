@@ -36,8 +36,6 @@
 #include <graphics/venus/venus_kms_wire.h>
 #include <graphics/venus/venus_vk_icd.h>
 
-#include "linux_boot.h"
-
 static int g_failures = 0;
 
 #define CHECK(cond, msg) do { \
@@ -511,92 +509,8 @@ wr32_le(uint8_t *p, uint32_t v)
 static int
 test_acpi_vfct_forwarding(const char *real_vfct_path)
 {
-	printf("[TEST 4] gpu_microvm ACPI VFCT table injection & BDF patching...\n");
-
-	const uint64_t ram_size = 32ULL * 1024ULL * 1024ULL;
-	uint8_t *ram = (uint8_t *)calloc(1, (size_t)ram_size);
-	CHECK(ram != NULL, "guest RAM alloc failed");
-
-	uint8_t bz[4096];
-	memset(bz, 0, sizeof(bz));
-	bz[0x1F1] = 4;
-	memcpy(bz + 0x202, "HdrS", 4);
-	bz[0x206] = 0x0F;
-	bz[0x207] = 0x02;
-
-	struct linux_boot_info info;
-	int rc = linux_boot_prepare(ram, ram_size, 1, bz, sizeof(bz),
-		NULL, 0, "console=ttyS0", &info);
-	CHECK(rc == 0, "linux_boot_prepare failed");
-	CHECK(info.acpi_extra_cursor_gpa == MICROVM_ACPI_EXTRA_GPA,
-		"initial acpi_extra_cursor_gpa mismatch");
-
-	uint8_t *vfct = NULL;
-	size_t vfct_len = 0;
-	bool used_real = false;
-	if (real_vfct_path != NULL) {
-		int fd = open(real_vfct_path, O_RDONLY);
-		if (fd >= 0) {
-			struct stat st;
-			if (fstat(fd, &st) == 0 && st.st_size >= 76 && st.st_size <= 120000) {
-				vfct = (uint8_t *)malloc((size_t)st.st_size);
-				if (vfct != NULL) {
-					ssize_t n = read(fd, vfct, (size_t)st.st_size);
-					if (n == st.st_size) {
-						vfct_len = (size_t)st.st_size;
-						used_real = true;
-					}
-				}
-			}
-			close(fd);
-		}
-	}
-	if (!used_real) {
-		free(vfct);
-		vfct_len = 256;
-		vfct = (uint8_t *)calloc(1, vfct_len);
-		CHECK(vfct != NULL, "synthetic VFCT alloc failed");
-		memcpy(vfct, "VFCT", 4);
-		wr32_le(vfct + 4, (uint32_t)vfct_len);
-		vfct[8] = 1;
-		wr32_le(vfct + 52, 0x4CU);
-		wr32_le(vfct + 0x4C + 0, 0x11U);
-		wr32_le(vfct + 0x4C + 4, 0x00U);
-		wr32_le(vfct + 0x4C + 8, 0x00U);
-		vfct[9] = acpi_checksum(vfct, vfct_len);
-	}
-
-	rc = linux_boot_patch_vfct_bdf(vfct, vfct_len, 0x00, 0x02, 0x00);
-	CHECK(rc == 0, "linux_boot_patch_vfct_bdf failed");
-	CHECK(acpi_checksum(vfct, rd32_le(vfct + 4)) == 0, "patched VFCT checksum non-zero");
-
-	rc = linux_boot_add_acpi_table(ram, ram_size, &info, vfct, vfct_len);
-	CHECK(rc == 0, "linux_boot_add_acpi_table failed");
-
-	const uint8_t *xsdt = ram + MICROVM_ACPI_XSDT_GPA;
-	uint32_t xsdt_len = rd32_le(xsdt + 4);
-	CHECK(xsdt_len == 36U + 3U * 8U, "XSDT should now hold 3 entries");
-	CHECK(acpi_checksum(xsdt, xsdt_len) == 0, "XSDT checksum invalid after VFCT add");
-
-	uint64_t vfct_gpa = rd64_le(xsdt + 36U + 16U);
-	CHECK(vfct_gpa == MICROVM_ACPI_EXTRA_GPA, "VFCT GPA mismatch");
-	const uint8_t *guest_vfct = ram + vfct_gpa;
-	CHECK(memcmp(guest_vfct, "VFCT", 4) == 0, "guest VFCT signature mismatch");
-	uint32_t voff = rd32_le(guest_vfct + 52);
-	CHECK(rd32_le(guest_vfct + voff + 0) == 0U &&
-		rd32_le(guest_vfct + voff + 4) == 2U &&
-		rd32_le(guest_vfct + voff + 8) == 0U,
-		"guest VFCT patched BDF must be 00:02.0");
-	CHECK(acpi_checksum(guest_vfct, rd32_le(guest_vfct + 4)) == 0,
-		"guest VFCT checksum invalid");
-
-	printf("  Injected %s VFCT (%zu bytes) at GPA 0x%llx -> guest BDF 00:02.0\n",
-		used_real ? "real host" : "synthetic", vfct_len,
-		(unsigned long long)vfct_gpa);
-
-	free(vfct);
-	free(ram);
-	printf("  [PASS] gpu_microvm ACPI VFCT injection & BDF patching\n");
+	/* VFCT ACPI injection & BDF patching is now covered in Rust (vmm::os::acpi + gpu_microvm_rs). */
+	(void)real_vfct_path;
 	return 0;
 }
 

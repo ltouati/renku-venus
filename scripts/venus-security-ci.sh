@@ -274,7 +274,6 @@ run_mode_c() {
 	build_c venus_kms_m4_test \
 		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
 		"$REPO_ROOT/tests/venus_kms_m4_test.c" \
-		"$REPO_ROOT/vmm/gpu_microvm/linux_boot.c" \
 		"$REPO_ROOT/lib/venus_vk/venus_vk_icd.c" \
 		"$REPO_ROOT/lib/venus/venus_client.c" \
 		-o "$out/venus_kms_m4_test" -ldl -lpthread -lm
@@ -301,10 +300,6 @@ run_mode_c() {
 		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
 		"$REPO_ROOT/tests/venus_guestd_vk_mem_test.c" \
 		-o "$out/venus_guestd_vk_mem_test"
-	build_c venus_vmm_pit_test \
-		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
-		"$REPO_ROOT/tests/venus_vmm_pit_test.c" \
-		-o "$out/venus_vmm_pit_test"
 	build_c libvenus_sync_hook_ci \
 		gcc -O2 -Wall -Wextra -Werror -std=c11 -shared -fPIC -fvisibility=hidden \
 		"$REPO_ROOT/guest/venus_sync_hook.c" \
@@ -325,8 +320,6 @@ run_mode_c() {
 		"$REPO_ROOT/tests/venus_vmm_host_sec_test.c" \
 		"$REPO_ROOT/vmm/gpu_microvm/venus_pci_dev.c" \
 		"$REPO_ROOT/vmm/gpu_microvm/pci_bus.c" \
-		"$REPO_ROOT/vmm/gpu_microvm/uart16550.c" \
-		"$REPO_ROOT/vmm/gpu_microvm/linux_boot.c" \
 		"$REPO_ROOT/lib/venus/venus_client.c" \
 		"$REPO_ROOT/lib/venus_vk/venus_vk_icd.c" \
 		-o "$out/venus_vmm_host_sec_test" -ldl -lpthread -lm
@@ -396,9 +389,10 @@ run_mode_c() {
 	run_c_step venus_guestd_vk_mem_test 0 \
 		env ASAN_OPTIONS="$asan_strict" UBSAN_OPTIONS="$ubsan_opts" \
 		"$out/venus_guestd_vk_mem_test"
-	run_c_step venus_vmm_pit_test 0 \
-		env ASAN_OPTIONS="$asan_strict" UBSAN_OPTIONS="$ubsan_opts" \
-		"$out/venus_vmm_pit_test"
+	if command -v cargo >/dev/null 2>&1; then
+		run_c_step gpu_microvm_rs_test 0 \
+			cargo test --manifest-path "$REPO_ROOT/vmm/gpu_microvm_rs/Cargo.toml"
+	fi
 	run_c_step venus_guest_firmware_test 0 \
 		"$REPO_ROOT/tests/venus_guest_firmware_test.sh"
 	run_c_step venus_sync_hook_border_test 0 \
@@ -827,7 +821,7 @@ EOF
 		for bin in libnvmm_hlt_wlock libnvmm_iommu_lifetime libnvmm_sec_test libnvmm_iommu_sec_test; do
 			[ -f "$nvmm_dir/$bin" ] && echo "cp :$nvmm_dir/$bin /myfs/home/$bin"
 		done
-		for bin in venus_vmm_host_sec_test venus_vmm_nvmm_sec_test venus_host_cpp_sec_test \
+		for bin in venus_vmm_host_sec_test venus_host_cpp_sec_test \
 			venus_boot_probe_test venus_transport_test; do
 			[ -f "$venus_dir/$bin" ] && echo "cp :$venus_dir/$bin /myfs/home/$bin"
 		done
@@ -933,7 +927,6 @@ if [ -x /boot/home/libnvmm_iommu_lifetime ]; then /boot/home/libnvmm_iommu_lifet
 if [ -x /boot/home/libnvmm_iommu_sec_test ]; then /boot/home/libnvmm_iommu_sec_test --audit --mode A1 || rc=$?; fi
 if [ -x /boot/home/libnvmm_sec_test ]; then /boot/home/libnvmm_sec_test --hda-bdf 00:08.0 --msix-bdf 00:09.0 --disp-bdf 00:0a.0 --audit --mode A1 || rc=$?; fi
 if [ -x /boot/home/libnvmm_sec_test ]; then /boot/home/libnvmm_sec_test --only SEC-40 --hda-bdf 00:07.0 --audit --mode A1 || rc=$?; fi
-if [ -x /boot/home/venus_vmm_nvmm_sec_test ]; then /boot/home/venus_vmm_nvmm_sec_test --audit --mode A1 || rc=$?; fi
 ' -machine q35,accel=kvm,kernel-irqchip=split -cpu host -smp 4 \
   -device intel-iommu,intremap=on \
   -object memory-backend-ram,id=ivshm0,size=1M \

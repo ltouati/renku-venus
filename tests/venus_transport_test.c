@@ -26,9 +26,7 @@
 #include <graphics/venus/venus_protocol.h>
 #include <graphics/venus/venus_ring.h>
 
-#include "linux_boot.h"
 #include "pci_bus.h"
-#include "uart16550.h"
 #include "venus_pci_dev.h"
 
 /* -------------------------------------------------------------------------- */
@@ -322,29 +320,7 @@ mock_msi_cb(void *opaque, uint64_t addr, uint32_t data)
 	s->msi_count++;
 }
 
-static void
-test_uart16550(void)
-{
-	struct uart16550 u;
-	struct mock_irq_sink sink;
-	memset(&sink, 0, sizeof(sink));
-	uart16550_init(&u, mock_uart_tx, mock_irq_cb, &sink);
-
-	uart16550_write(&u, 0, 'O');
-	uart16550_write(&u, 0, 'K');
-	assert(strcmp(sink.tx_log, "OK") == 0);
-
-	/* Enable RX interrupt and push byte */
-	uart16550_write(&u, 1, 0x01); /* IER_RDI */
-	const uint8_t rx_byte = 'X';
-	uart16550_push_rx(&u, &rx_byte, 1);
-	assert(sink.irq_level && sink.last_irq == UART_COM1_IRQ);
-	assert((uart16550_read(&u, 5) & 0x01) != 0); /* LSR_DR */
-	assert(uart16550_read(&u, 0) == 'X');
-	assert(!sink.irq_level);
-
-	printf("  [PASS] test_uart16550\n");
-}
+/* UART16550 is now provided and tested by renku-virtualization (vmm). */
 
 static uint32_t
 pci_cfg_read32(struct pci_bus *bus, uint8_t dev, uint8_t reg)
@@ -499,69 +475,7 @@ test_pci_and_venus_device(void)
 /* 6. Linux 64-bit Direct Boot & ACPI Table Checksum Verification             */
 /* -------------------------------------------------------------------------- */
 
-static void
-test_linux_boot_loader(void)
-{
-	const uint64_t ram_size = 64ULL * 1024ULL * 1024ULL;
-	uint8_t *ram = (uint8_t *)calloc(1, (size_t)ram_size);
-	assert(ram != NULL);
-
-	/* Synthesize minimal valid bzImage (4 setup sectors + 4 KiB payload) */
-	size_t bz_size = 5 * 512 + 4096;
-	uint8_t *bz = (uint8_t *)calloc(1, bz_size);
-	assert(bz != NULL);
-	bz[0x1F1] = 4;					/* setup_sects */
-	memcpy(bz + 0x202, "HdrS", 4);			/* magic */
-	bz[0x206] = 0x0F; bz[0x207] = 0x02;		/* proto 2.15 */
-	memset(bz + 5 * 512, 0x90, 4096);		/* NOP sled payload */
-
-	const uint8_t initrd[8192] = { 0x1F, 0x8B, 0x08 };
-	struct linux_boot_info info;
-	assert(linux_boot_prepare(ram, ram_size, 2, bz, bz_size,
-		initrd, sizeof(initrd), "console=ttyS0", &info) == 0);
-
-	assert(info.entry_rip == MICROVM_KERNEL_GPA + 0x200ULL);
-	assert(info.boot_params_gpa == MICROVM_BOOT_PARAMS_GPA);
-	assert(info.pml4_gpa == MICROVM_PML4_GPA);
-	assert(info.initrd_size == sizeof(initrd));
-	assert(ram[MICROVM_KERNEL_GPA] == 0x90);
-
-	/* Verify ACPI checksums (sum of all bytes in each table == 0 mod 256) */
-	assert(acpi_checksum(ram + MICROVM_ACPI_RSDP_GPA, 20) == 0);
-	assert(acpi_checksum(ram + MICROVM_ACPI_RSDP_GPA, 36) == 0);
-	uint32_t xsdt_len, madt_len, fadt_len;
-	memcpy(&xsdt_len, ram + MICROVM_ACPI_XSDT_GPA + 4, 4);
-	memcpy(&madt_len, ram + MICROVM_ACPI_MADT_GPA + 4, 4);
-	memcpy(&fadt_len, ram + MICROVM_ACPI_FADT_GPA + 4, 4);
-	assert(acpi_checksum(ram + MICROVM_ACPI_XSDT_GPA, xsdt_len) == 0);
-	assert(acpi_checksum(ram + MICROVM_ACPI_MADT_GPA, madt_len) == 0);
-	assert(acpi_checksum(ram + MICROVM_ACPI_FADT_GPA, fadt_len) == 0);
-
-	/* Verify 64-bit identity page table entry 0 maps phys 0 with P|RW|PS */
-	uint64_t pml4e0, pdpte0, pde0;
-	memcpy(&pml4e0, ram + MICROVM_PML4_GPA, 8);
-	memcpy(&pdpte0, ram + MICROVM_PDPT_GPA, 8);
-	memcpy(&pde0, ram + MICROVM_PD_GPA, 8);
-	assert(pml4e0 == (MICROVM_PDPT_GPA | 0x3ULL));
-	assert(pdpte0 == (MICROVM_PD_GPA | 0x3ULL));
-	assert(pde0 == 0x83ULL);
-
-	/* Verify Intel IGD OpRegion signature validation & placement */
-	uint8_t opregion[MICROVM_IGD_OPREGION_SIZE];
-	memset(opregion, 0, sizeof(opregion));
-	assert(linux_boot_install_igd_opregion(ram, ram_size, opregion,
-		sizeof(opregion)) < 0);
-	memcpy(opregion, MICROVM_IGD_OPREGION_SIG, 16);
-	opregion[0x100] = 0xA5U;
-	assert(linux_boot_install_igd_opregion(ram, ram_size, opregion,
-		sizeof(opregion)) == 0);
-	assert(memcmp(ram + MICROVM_IGD_OPREGION_GPA, MICROVM_IGD_OPREGION_SIG, 16) == 0);
-	assert(ram[MICROVM_IGD_OPREGION_GPA + 0x100] == 0xA5U);
-
-	free(bz);
-	free(ram);
-	printf("  [PASS] test_linux_boot_loader\n");
-}
+/* Linux boot / ACPI / VFCT / OpRegion are now provided and tested by renku-virtualization + gpu_microvm_rs. */
 
 
 /* -------------------------------------------------------------------------- */
@@ -1117,10 +1031,8 @@ main(int argc, char **argv)
 	test_ring_basic_and_wraparound();
 	test_ring_spsc_multithread_stress();
 	test_arena_allocator();
-	test_uart16550();
 	test_pci_and_venus_device();
 	test_pci_broker_multi_client();
-	test_linux_boot_loader();
 
 	if (guestd_path != NULL) {
 		test_end_to_end_guestd(guestd_path);
