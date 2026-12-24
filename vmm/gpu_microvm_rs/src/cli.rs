@@ -17,7 +17,7 @@ pub const AUTO_DEFAULT_RAM_MIB: u64 = 1536;
 pub const DEFAULT_SHM_MIB: u64 = 64;
 pub const AUTO_DEFAULT_SHM_MIB: u64 = 256;
 pub const MAX_SHM_MIB: u64 = 256;
-pub const DEFAULT_VCPUS: u8 = 2;
+pub const DEFAULT_VCPUS: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
