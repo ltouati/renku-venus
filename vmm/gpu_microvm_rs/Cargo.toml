@@ -1,0 +1,22 @@
+[package]
+name = "gpu-microvm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Thin Rust 2-vCPU SMP GPU microVM host for Reverse-Venus powered by renku-virtualization"
+
+[[bin]]
+name = "gpu_microvm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+env_logger = "0.11"
+libc = "0.2"
+log = "0.4"
+vm-device = "0.1"
+vm-memory = { version = "0.18", features = ["backend-mmap", "backend-atomic"] }
+vmm = { git = "https://github.com/ltouati/renku-virtualization.git", branch = "main" }
+
+[build-dependencies]
+cc = "1"

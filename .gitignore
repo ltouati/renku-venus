@@ -8,3 +8,4 @@ guest/venus_guestd
 guest/guest_init
 guest/venus_audio_route_test
 build/
+vmm/gpu_microvm_rs/target/

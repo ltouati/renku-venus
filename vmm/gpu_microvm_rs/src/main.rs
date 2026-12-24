@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: MIT
+
+mod cli;
+mod venus_bridge;
+
+use anyhow::{Context, Result, anyhow};
+use cli::{
+    AUTO_DEFAULT_RAM_MIB, AUTO_DEFAULT_SHM_MIB, EXIT_DMA_UNCERTAIN, EXIT_ERROR, EXIT_GUEST_CRASH,
+    EXIT_OK, EXIT_PASSTHROUGH_STARTUP, EXIT_WATCHDOG, MicrovmCli, Mode,
+};
+use std::ffi::CStr;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use venus_bridge::{
+    GpuMicrovmAutoResult, VENUS_BAR0_GPA, VENUS_BAR0_SIZE, VENUS_PCI_SLOT, VenusPciBridge,
+    gpu_microvm_disabled_by_safe_mode, gpu_microvm_print_probe, gpu_microvm_resolve_auto,
+};
+use vm_device::device_manager::IoManager;
+use vm_memory::{Address, GuestMemoryBackend, GuestMemoryRegion, MemoryRegionAddress};
+use vmm::devices::pci::{HostBridge, PciDevice};
+use vmm::devices::pci_passthrough::{PciPassthroughConfig, PciPassthroughDevice};
+use vmm::host_pci::PciBdf;
+use vmm::os::acpi::patch_vfct_bdf;
+use vmm::os::linux::{ExtraPciDevice, Linux64Guest};
+use vmm::system::VmmSystem;
+use vmm::system::backend::{HypervisorBackend, NvmmBackend};
+use vmm::system::lifecycle::VcpuPauseController;
+use vmm::system::nvmm::sys::NVMM_IOMMU_NONE;
+use vmm::system::nvmm::system::NVMMSystem;
+
+static PAUSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static RESUME_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_power_signal(sig: libc::c_int) {
+    if sig == libc::SIGUSR1 {
+        PAUSE_REQUESTED.store(true, Ordering::Release);
+    } else if sig == libc::SIGUSR2 {
+        RESUME_REQUESTED.store(true, Ordering::Release);
+    }
+}
+
+fn install_power_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_power_signal as *const () as usize;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGUSR1, &raw const sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGUSR2, &raw const sa, std::ptr::null_mut());
+    }
+}
+
+fn load_and_patch_acpi_tables(cli: &MicrovmCli) -> Result<Vec<Vec<u8>>> {
+    let mut tables = Vec::with_capacity(cli.acpi_tables.len());
+    for path in &cli.acpi_tables {
+        let mut buf = fs::read(path)
+            .with_context(|| format!("failed to read ACPI table '{}'", path.display()))?;
+        if buf.len() >= 76 && &buf[0..4] == b"VFCT" && (cli.vfct_bdf.is_some() || !cli.passthrough_devs.is_empty()) {
+            let (bus, dev, func) = match cli.vfct_bdf {
+                Some(b) => (b.bus, b.dev, b.func),
+                None => (0, 2, 0),
+            };
+            patch_vfct_bdf(&mut buf, bus, dev, func)
+                .with_context(|| format!("failed to patch VFCT BDF in '{}'", path.display()))?;
+            log::info!(
+                "gpu_microvm: patched ACPI VFCT BDF -> {:02x}:{:02x}.{}",
+                bus,
+                dev,
+                func
+            );
+        }
+        tables.push(buf);
+    }
+    Ok(tables)
+}
+
+/// Minimal Intel LPC/ISA bridge (`00:1f.0`) exposing the host PCH vendor/device IDs
+/// required by Linux `i915` for Intel IGD passthrough.
+struct IntelLpcBridge {
+    config: [u8; 256],
+}
+
+impl IntelLpcBridge {
+    fn new(vid: u16, did: u16) -> Self {
+        let mut config = [0u8; 256];
+        config[0x00..0x02].copy_from_slice(&vid.to_le_bytes());
+        config[0x02..0x04].copy_from_slice(&did.to_le_bytes());
+        config[0x04..0x06].copy_from_slice(&0x0007u16.to_le_bytes());
+        config[0x08] = 0x05;
+        config[0x0A] = 0x01; // ISA bridge
+        config[0x0B] = 0x06; // Bridge device
+        config[0x2C..0x2E].copy_from_slice(&vid.to_le_bytes());
+        config[0x2E..0x30].copy_from_slice(&did.to_le_bytes());
+        Self { config }
+    }
+}
+
+impl PciDevice for IntelLpcBridge {
+    fn read_config(&mut self, offset: u32, len: usize) -> u32 {
+        let off = offset as usize;
+        let mut val = 0u32;
+        for i in 0..len.min(4) {
+            if off + i < 256 {
+                val |= u32::from(self.config[off + i]) << (i * 8);
+            }
+        }
+        val
+    }
+
+    fn write_config(&mut self, _offset: u32, _val: u32, _len: usize, _io_mgr: &RwLock<IoManager>) {}
+}
+
+fn cstr_from_buf(buf: &[u8]) -> String {
+    CStr::from_bytes_until_nul(buf)
+        .ok()
+        .and_then(|c| c.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn apply_auto_config(cli: &mut MicrovmCli) -> Result<()> {
+    let mut auto_res = GpuMicrovmAutoResult::default();
+    if !unsafe { gpu_microvm_resolve_auto(&raw mut auto_res, cli.verbose, true) } {
+        return Err(anyhow!("auto-probe failed to resolve a supported GPU configuration"));
+    }
+    let kpath = cstr_from_buf(&auto_res.kernel_path);
+    let ipath = cstr_from_buf(&auto_res.initrd_path);
+    let cmd = cstr_from_buf(&auto_res.cmdline);
+    if !kpath.is_empty() {
+        cli.kernel_path = Some(PathBuf::from(kpath));
+    }
+    if !ipath.is_empty() {
+        cli.initrd_path = Some(PathBuf::from(ipath));
+    }
+    if cli.cmdline.is_none() && !cmd.is_empty() {
+        cli.cmdline = Some(cmd);
+    }
+    if cli.passthrough_devs.is_empty() {
+        for b in &auto_res.pt_devs[..(auto_res.pt_count as usize).min(4)] {
+            if let Ok(bdf) = PciBdf::new(b.segment, b.bus, b.dev, b.func) {
+                cli.passthrough_devs.push(bdf);
+            }
+        }
+    }
+    if auto_res.has_igd_host_id && cli.igd_host_id.is_none() {
+        cli.igd_host_id = Some((auto_res.igd_host_vid, auto_res.igd_host_did));
+    }
+    if auto_res.has_igd_lpc_id && cli.igd_lpc_id.is_none() {
+        cli.igd_lpc_id = Some((auto_res.igd_lpc_vid, auto_res.igd_lpc_did));
+    }
+    Ok(())
+}
+
+fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
+    if cli.mode == Mode::Auto {
+        apply_auto_config(cli)?;
+    }
+    let kernel_path = cli
+        .kernel_path
+        .clone()
+        .ok_or_else(|| anyhow!("--kernel <bzImage> is required"))?;
+    let cmdline = cli.cmdline.clone().unwrap_or_else(|| {
+        "console=ttyS0,115200 no-kvmclock nopv reboot=k panic=1 pci=conf1 rdinit=/init".to_string()
+    });
+
+    let sys = NVMMSystem::new().context("failed to initialize NVMM")?;
+    let mut machine = sys.create_machine().context("failed to create NVMM machine")?;
+    let backend = Arc::new(NvmmBackend);
+    let has_iommu = backend
+        .iommu_capability()
+        .map(|k| k != NVMM_IOMMU_NONE)
+        .unwrap_or(false);
+
+    if !cli.passthrough_devs.is_empty() && !has_iommu {
+        log::error!("gpu_microvm: PCIe passthrough requested but host IOMMU is unavailable");
+        return Ok(EXIT_PASSTHROUGH_STARTUP);
+    }
+
+    let ram_mib = if cli.mode == Mode::Auto && !cli.ram_explicit {
+        AUTO_DEFAULT_RAM_MIB
+    } else {
+        cli.ram_mib
+    };
+    let shm_mib = if cli.mode == Mode::Auto && !cli.shm_explicit {
+        AUTO_DEFAULT_SHM_MIB
+    } else {
+        cli.shm_mib
+    };
+
+    let pause_ctrl = Arc::new(VcpuPauseController::new());
+    install_power_signal_handlers();
+
+    // Forward SIGUSR1/SIGUSR2 flags into VcpuPauseController
+    let pause_bg = pause_ctrl.clone();
+    let stop_bg = Arc::new(AtomicBool::new(false));
+    let stop_bg_clone = stop_bg.clone();
+    let sig_thread = std::thread::Builder::new()
+        .name("gpu-microvm-sig".to_string())
+        .spawn(move || {
+            while !stop_bg_clone.load(Ordering::Acquire) {
+                if PAUSE_REQUESTED.swap(false, Ordering::AcqRel) {
+                    log::info!("gpu_microvm: SIGUSR1 received -> pausing vCPUs");
+                    pause_bg.pause();
+                }
+                if RESUME_REQUESTED.swap(false, Ordering::AcqRel) {
+                    log::info!("gpu_microvm: SIGUSR2 received -> resuming vCPUs");
+                    pause_bg.resume();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        })
+        .context("failed to spawn signal relay thread")?;
+
+    let watchdog_tripped = Arc::new(AtomicBool::new(false));
+    let dma_uncertain = Arc::new(AtomicBool::new(false));
+
+    // Share machine handle for Venus PCI + passthrough devices
+    let mach_handle = machine.raw_handle();
+    let venus = Arc::new(Mutex::new(unsafe {
+        VenusPciBridge::new(
+            backend.clone(),
+            mach_handle.clone(),
+            shm_mib * 1024 * 1024,
+            has_iommu,
+            watchdog_tripped.clone(),
+            dma_uncertain.clone(),
+        )?
+    }));
+    venus
+        .lock()
+        .expect("venus lock")
+        .start_ctrl_server(&cli.socket_path)?;
+
+    let mut guest = Linux64Guest::new(kernel_path, cmdline, ram_mib, None, cli.initrd_path.clone())
+        .with_cpus(cli.num_vcpus)
+        .with_pause_controller(pause_ctrl.clone())
+        .with_extra_pci_device(ExtraPciDevice {
+            slot: VENUS_PCI_SLOT,
+            func: 0,
+            device: venus.clone(),
+            mmio: Some((VENUS_BAR0_GPA, VENUS_BAR0_SIZE, venus.clone())),
+        });
+
+    for table in load_and_patch_acpi_tables(cli)? {
+        guest = guest.with_extra_acpi_table(table);
+    }
+
+    // Optional Intel IGD host bridge (00:00.0) & LPC bridge (00:1f.0) identity overrides
+    let mut custom_hb = cli.igd_host_id.map(|(vid, did)| {
+        let mut hb = HostBridge::new();
+        hb.set_identity(vid, did, 0x08, vid, did);
+        hb
+    });
+    if let Some((vid, did)) = cli.igd_lpc_id {
+        let lpc = Arc::new(Mutex::new(IntelLpcBridge::new(vid, did)));
+        guest = guest.with_extra_pci_device(ExtraPciDevice {
+            slot: 0x1F,
+            func: 0,
+            device: lpc,
+            mmio: None,
+        });
+    }
+
+    // Attach passthrough PCIe devices at guest slots 2, 3, 4, 5
+    let mut pt_mmio_cursor = 0x2_0000_0000u64;
+    let pt_mmio_limit = 0x8_0000_0000u64;
+    let mut pt_devices: Vec<Arc<Mutex<PciPassthroughDevice<NvmmBackend>>>> = Vec::new();
+    for (idx, bdf) in cli.passthrough_devs.iter().enumerate() {
+        let cfg = PciPassthroughConfig::new(bdf.segment, bdf.bus, bdf.dev, bdf.func);
+        let mut pt = match unsafe {
+            PciPassthroughDevice::attach(
+                backend.clone(),
+                mach_handle.clone(),
+                cfg,
+                &mut pt_mmio_cursor,
+                pt_mmio_limit,
+            )
+        } {
+            Ok(d) => d,
+            Err(err) => {
+                log::error!("gpu_microvm: failed to attach {bdf}: {err:#}");
+                stop_bg.store(true, Ordering::Release);
+                let _ = sig_thread.join();
+                return Ok(EXIT_PASSTHROUGH_STARTUP);
+            }
+        };
+        if idx == 0 && cli.igd_host_id.is_some() {
+            let _ = pt.configure_intel_igd_ggc(custom_hb.as_mut());
+        }
+        let pt_arc = Arc::new(Mutex::new(pt));
+        pt_devices.push(pt_arc.clone());
+        guest = guest.with_extra_pci_device(ExtraPciDevice {
+            slot: 2 + idx as u8,
+            func: 0,
+            device: pt_arc,
+            mmio: None,
+        });
+    }
+
+    if let Some(hb) = custom_hb {
+        guest = guest.with_extra_pci_device(ExtraPciDevice {
+            slot: 0,
+            func: 0,
+            device: Arc::new(Mutex::new(hb)),
+            mmio: None,
+        });
+    }
+
+    let (guest_mem, mut vcpus) = guest.load(&mut machine)?;
+    if has_iommu && !cli.passthrough_devs.is_empty() {
+        for region in guest_mem.iter() {
+            let base = region.start_addr().raw_value();
+            let size = region.len() as usize;
+            let host_ptr = region
+                .get_host_address(MemoryRegionAddress(0))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            unsafe {
+                backend
+                    .iommu_map(&mach_handle, host_ptr as usize, base, size, 0x01 | 0x02)
+                    .context("failed to map guest RAM into IOMMU")?;
+            }
+        }
+    }
+
+    let run_res = guest.run(&mut vcpus, &guest_mem, None, None, None, None, false);
+    drop(vcpus);
+
+    stop_bg.store(true, Ordering::Release);
+    pause_ctrl.wake_all();
+    let _ = sig_thread.join();
+
+    // Explicit fail-closed passthrough detach before unmapping guest RAM from IOMMU
+    let (mut quarantined, wd_tripped) = {
+        let guard = venus.lock().expect("venus lock");
+        guard.stop_ctrl_server();
+        (guard.is_dma_uncertain(), guard.is_watchdog_tripped())
+    };
+    for pt in &pt_devices {
+        if let Err(err) = pt.lock().expect("pt lock").detach() {
+            log::error!("gpu_microvm: {err}");
+            quarantined = true;
+        }
+    }
+    if !quarantined
+        && has_iommu
+        && !cli.passthrough_devs.is_empty()
+        && let Err(err) = machine.unmap_guest_memory_iommu(&guest_mem)
+    {
+        log::error!("gpu_microvm: guest RAM IOMMU unmap failed: {err}");
+        quarantined = true;
+    }
+
+    if quarantined || dma_uncertain.load(Ordering::Acquire) {
+        return Ok(EXIT_DMA_UNCERTAIN);
+    }
+    if wd_tripped || watchdog_tripped.load(Ordering::Acquire) {
+        return Ok(EXIT_WATCHDOG);
+    }
+    if let Err(err) = run_res {
+        log::error!("gpu_microvm: guest terminated with error: {err:#}");
+        return Ok(EXIT_GUEST_CRASH);
+    }
+    Ok(EXIT_OK)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let prog = args.first().map_or("gpu_microvm", String::as_str);
+    let mut cli = match MicrovmCli::parse(&args) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("gpu_microvm: {err}");
+            MicrovmCli::print_usage(prog);
+            return ExitCode::from(EXIT_ERROR as u8);
+        }
+    };
+
+    if cli.verbose {
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    } else {
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    }
+
+    match cli.mode {
+        Mode::Help => {
+            MicrovmCli::print_usage(prog);
+            ExitCode::from(EXIT_OK as u8)
+        }
+        Mode::CheckBoot => {
+            if unsafe { gpu_microvm_disabled_by_safe_mode() } {
+                eprintln!("gpu_microvm: disabled by safe mode or driver setting");
+                ExitCode::from(EXIT_WATCHDOG as u8)
+            } else {
+                ExitCode::from(EXIT_OK as u8)
+            }
+        }
+        Mode::CheckAuto => {
+            if unsafe { gpu_microvm_disabled_by_safe_mode() }
+                || !unsafe { gpu_microvm_resolve_auto(std::ptr::null_mut(), false, false) }
+            {
+                ExitCode::from(EXIT_WATCHDOG as u8)
+            } else {
+                ExitCode::from(EXIT_OK as u8)
+            }
+        }
+        Mode::Probe => {
+            if unsafe { gpu_microvm_print_probe() } {
+                ExitCode::from(EXIT_OK as u8)
+            } else {
+                ExitCode::from(EXIT_ERROR as u8)
+            }
+        }
+        Mode::Run | Mode::Auto => match run_vm(&mut cli) {
+            Ok(code) => ExitCode::from(code as u8),
+            Err(err) => {
+                eprintln!("gpu_microvm: fatal error: {err:#}");
+                ExitCode::from(EXIT_ERROR as u8)
+            }
+        },
+    }
+}
