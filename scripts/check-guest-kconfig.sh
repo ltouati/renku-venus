@@ -46,7 +46,8 @@ require_eq 'CONFIG_SECCOMP_FILTER=y'
 require_eq 'CONFIG_STRICT_KERNEL_RWX=y'
 require_eq 'CONFIG_MODULES=y'
 require_eq 'CONFIG_HYPERVISOR_GUEST=y'
-require_disabled 'CONFIG_SMP'
+require_eq 'CONFIG_SMP=y'
+require_eq 'CONFIG_NR_CPUS=4'
 require_disabled 'CONFIG_BLOCK'
 
 case "$VENDOR" in

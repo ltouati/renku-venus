@@ -39,6 +39,37 @@ env:
   HPKG_VENDORS: 'intel,amd,nvidia,virtio'
 
 jobs:
+  gpu-microvm-rs:
+    name: Rust gpu_microvm (Clippy & Unit Tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            vmm/gpu_microvm_rs/target
+          key: ${{ runner.os }}-gpu-microvm-rs-${{ hashFiles('vmm/gpu_microvm_rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gpu-microvm-rs-
+
+      - name: Clippy & Unit Tests (vmm/gpu_microvm_rs)
+        working-directory: vmm/gpu_microvm_rs
+        run: |
+          cargo clippy --no-deps --all-targets -- -D warnings
+          cargo test -- --nocapture
+
   mode-c-host-tests:
     name: Host ASan/UBSan/TSan & security suite (${{ inputs.mode || 'strict' }})
     runs-on: ubuntu-24.04
