@@ -6572,6 +6572,18 @@ run_event_loop(struct guestd_state *g)
 			continue;
 		}
 
+		/*
+		 * Acknowledge any prior H2G ring IRQ before arming guest_waiting and
+		 * entering poll(). Without this ACK, gpu_microvm's irq_status keeps
+		 * VENUS_IRQ_H2G_RING latched forever, causing its 250 us IRQ-storm
+		 * coalescer to drop legitimate wakeups and stall poll() for 250 ms.
+		 */
+		if (!g->loopback && g->bar0 != NULL) {
+			pthread_mutex_lock(&g->bar0_lock);
+			g->bar0[VENUS_REG_DOORBELL_H2G_ACK / 4U] = VENUS_IRQ_H2G_RING;
+			pthread_mutex_unlock(&g->bar0_lock);
+		}
+
 		guestd_set_all_waiting(g, 1U);
 		venus_atomic_fence_seq();
 		if (guestd_any_channel_has_work(g)) {
@@ -6637,7 +6649,10 @@ run_event_loop(struct guestd_state *g)
 					}
 				}
 			}
-			int poll_ms = exact_blobs_active ? 1 : ((drm_idx >= 0) ? 20 : 250);
+			bool virgl_burst = virgl_ctx_active && last_work_ns != 0 &&
+				(monotonic_ns() - last_work_ns) < 20ULL * 1000000ULL;
+			int poll_ms = exact_blobs_active ? 1
+				: (virgl_burst ? 2 : ((drm_idx >= 0) ? 20 : 250));
 			int prc = poll(pfds, nfds, poll_ms);
 			if (prc > 0) {
 				if ((pfds[0].revents & POLLIN) != 0) {
