@@ -696,6 +696,63 @@ venus_copy_fb_dirty_rect(void* dst, const void* src,
 	return true;
 }
 
+/* Boot-wait state machine for venus_display.accelerant init_accelerant().
+ * Fixes two cold-boot races against venus-microvm-launch:
+ *   1. app_server can probe venus_display.accelerant slightly before
+ *      venus-microvm-launch finishes --check-boot and creates
+ *      /var/run/venus/renku-venus.booting. When a Venus guest package is
+ *      installed (/boot/system/data/venus exists), grant a 2.5s grace window
+ *      while re-checking the boot marker on every 100ms tick.
+ *   2. Once the boot marker is observed, wait up to 20s (enough for NVIDIA
+ *      GSP firmware + initramfs + NVK on cold boot), but fail fast if the
+ *      boot marker disappears while connect still fails (e.g. no GPU found). */
+#define VENUS_BOOT_WAIT_POLL_US			100000LL
+#define VENUS_BOOT_WAIT_NO_PKG_TICKS	2U
+#define VENUS_BOOT_WAIT_GRACE_TICKS		25U
+#define VENUS_BOOT_WAIT_MAX_TICKS		200U
+
+struct venus_boot_wait_state {
+	bool		guest_pkg_present;
+	bool		saw_boot_marker;
+	uint32_t	ticks;
+	uint32_t	post_marker_fail_ticks;
+};
+
+static inline void
+venus_boot_wait_init(struct venus_boot_wait_state* st, bool guest_pkg_present)
+{
+	if (st == NULL)
+		return;
+	st->guest_pkg_present = guest_pkg_present;
+	st->saw_boot_marker = false;
+	st->ticks = 0;
+	st->post_marker_fail_ticks = 0;
+}
+
+static inline bool
+venus_boot_wait_should_retry(struct venus_boot_wait_state* st,
+	bool boot_marker_present)
+{
+	if (st == NULL)
+		return false;
+	st->ticks++;
+	if (boot_marker_present) {
+		st->saw_boot_marker = true;
+		st->post_marker_fail_ticks = 0;
+		return st->ticks < VENUS_BOOT_WAIT_MAX_TICKS;
+	}
+	if (st->saw_boot_marker) {
+		/* Boot marker disappeared: allow 2 final retries in case the socket
+		 * just bound, then fail fast instead of stalling for 20s. */
+		st->post_marker_fail_ticks++;
+		return st->post_marker_fail_ticks < 2U
+			&& st->ticks < VENUS_BOOT_WAIT_MAX_TICKS;
+	}
+	if (st->guest_pkg_present)
+		return st->ticks < VENUS_BOOT_WAIT_GRACE_TICKS;
+	return st->ticks < VENUS_BOOT_WAIT_NO_PKG_TICKS;
+}
+
 #ifdef __cplusplus
 }
 #endif

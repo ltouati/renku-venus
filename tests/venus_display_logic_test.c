@@ -591,6 +591,42 @@ test_retrace_release_count(void)
 }
 
 
+static void
+test_boot_wait_state_machine(void)
+{
+	struct venus_boot_wait_state bw;
+
+	/* 1. No Venus guest package & no boot marker: fast-fail after 2 attempts. */
+	venus_boot_wait_init(&bw, false);
+	CHECK(venus_boot_wait_should_retry(&bw, false));
+	CHECK(!venus_boot_wait_should_retry(&bw, false));
+
+	/* 2. Guest package installed, boot marker appears late at tick 10 (1.0s):
+	 *    must keep waiting up to VENUS_BOOT_WAIT_MAX_TICKS (20s). */
+	venus_boot_wait_init(&bw, true);
+	for (uint32_t i = 0; i < 9; i++)
+		CHECK(venus_boot_wait_should_retry(&bw, false));
+	CHECK(!bw.saw_boot_marker);
+	CHECK(venus_boot_wait_should_retry(&bw, true));
+	CHECK(bw.saw_boot_marker);
+	/* Survives past the old 8s (80-tick) timeout for slow NVIDIA GSP boot. */
+	for (uint32_t i = 10; i < 120; i++)
+		CHECK(venus_boot_wait_should_retry(&bw, true));
+
+	/* 3. Boot marker disappears (gpu_microvm exited / no GPU): fail fast
+	 *    after 2 final ticks instead of waiting the full 20s. */
+	CHECK(venus_boot_wait_should_retry(&bw, false));
+	CHECK(!venus_boot_wait_should_retry(&bw, false));
+
+	/* 4. Guest package installed, boot marker never appears: bounded 2.5s grace. */
+	venus_boot_wait_init(&bw, true);
+	uint32_t retries = 0;
+	while (venus_boot_wait_should_retry(&bw, false))
+		retries++;
+	CHECK(retries == VENUS_BOOT_WAIT_GRACE_TICKS - 1U);
+}
+
+
 int
 main(void)
 {
@@ -604,6 +640,7 @@ main(void)
 	test_underlay_ssbo_cache_and_alpha_scan();
 	test_live_reconnect_and_fb_dirty_copy();
 	test_retrace_release_count();
+	test_boot_wait_state_machine();
 
 	printf("%d of %d checks failed\n", s_failures, s_checks);
 	return s_failures == 0 ? 0 : 1;

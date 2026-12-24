@@ -775,19 +775,25 @@ venus_init_accelerant(int fd)
 		if (sock == NULL || sock[0] != '/')
 			sock = VENUS_CTRL_DEFAULT_SOCKET;
 
-		/* Fast fail if microVM is neither ready nor currently booting. */
+		/* Wait for gpu_microvm cleanly across cold-boot races: re-check the
+		 * root-owned boot marker on every tick, and grant a short grace window
+		 * when a Venus guest package is installed (/boot/system/data/venus). */
 		struct stat sb;
-		bool booting = (lstat("/var/run/venus/renku-venus.booting", &sb) == 0
-			&& S_ISREG(sb.st_mode) && sb.st_uid == 0);
-		int maxAttempts = booting ? 80 : 2;
+		bool guestPkg = (stat("/boot/system/data/venus", &sb) == 0
+			&& S_ISDIR(sb.st_mode));
+		struct venus_boot_wait_state bootWait;
+		venus_boot_wait_init(&bootWait, guestPkg);
 		int rc = -1;
-		for (int i = 0; i < maxAttempts; i++) {
+		for (;;) {
 			rc = venus_client_connect_ex(sock, "venus_display.accelerant",
 				VENUS_CHAN_CLASS_KMS_REALTIME, &st->client);
 			if (rc == 0)
 				break;
-			if (i + 1 < maxAttempts)
-				snooze(100000);
+			bool booting = (lstat("/var/run/venus/renku-venus.booting", &sb) == 0
+				&& S_ISREG(sb.st_mode) && sb.st_uid == 0);
+			if (!venus_boot_wait_should_retry(&bootWait, booting))
+				break;
+			snooze(VENUS_BOOT_WAIT_POLL_US);
 		}
 		if (rc != 0 || st->client == NULL) {
 			status = B_ERROR;

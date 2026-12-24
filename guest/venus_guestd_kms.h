@@ -3259,6 +3259,24 @@ fail:
 	return false;
 }
 
+/* Wait on an exported DMA-BUF's kernel dma_resv write fence before sampling it
+ * from venus_guestd's separate Vulkan instance. Prevents mid-render horizontal
+ * clear bands on drivers without implicit cross-instance sync (e.g. NVK/nouveau). */
+static inline void
+kms_wait_dmabuf_write_fence(int dmabuf_fd, uint32_t fd_type)
+{
+	if (fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF || dmabuf_fd < 0)
+		return;
+	struct pollfd pfd;
+	pfd.fd = dmabuf_fd;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	int rc;
+	do {
+		rc = poll(&pfd, 1, 16);
+	} while (rc < 0 && errno == EINTR);
+}
+
 static uint32_t
 kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 	struct kms_output *o, const struct venus_cmd_kms_present_frame *cmd,
@@ -3293,6 +3311,7 @@ kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 			if (sb != NULL && sb->scanout_vk_buf != 0 &&
 			    sb->scanout_vk_img != 0 &&
 			    sb->scanout_width > 0 && sb->scanout_height > 0) {
+				kms_wait_dmabuf_write_fence(sb->export_fd, sb->export_fd_type);
 				copy_vk_buf = sb->scanout_vk_buf;
 				copy_vk_img = sb->scanout_vk_img;
 				copy_w = sb->scanout_width;
