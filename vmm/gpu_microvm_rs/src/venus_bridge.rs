@@ -79,6 +79,19 @@ impl Default for GpuMicrovmAutoResult {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct VenusKdlFbInfo {
+    pub seq: u32,
+    pub valid: u32,
+    pub bar_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub depth: u32,
+    pub bar_offset: u64,
+}
+
 unsafe extern "C" {
     pub fn gpu_microvm_disabled_by_safe_mode() -> bool;
     pub fn gpu_microvm_resolve_auto(
@@ -115,6 +128,11 @@ unsafe extern "C" {
     fn venus_bridge_pci_read(ctx: *mut VenusBridgeCtx, offset: u32, len: usize) -> u32;
     fn venus_bridge_pci_write(ctx: *mut VenusBridgeCtx, offset: u32, val: u32, len: usize);
     fn venus_bridge_dma_uncertain(ctx: *const VenusBridgeCtx) -> bool;
+    fn venus_bridge_read_kdl_scanout(
+        ctx: *const VenusBridgeCtx,
+        last_seq: u32,
+        out: *mut VenusKdlFbInfo,
+    ) -> bool;
     fn venus_bridge_destroy(ctx: *mut VenusBridgeCtx);
 }
 
@@ -202,7 +220,20 @@ impl ShmBacking {
     /// and enforce non-cloneable `B_READ_AREA | B_WRITE_AREA` protection.
     #[cfg(target_os = "haiku")]
     pub fn bind_haiku_area(&mut self) -> Result<()> {
-        unsafe extern "C" {
+        #[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct VenusKdlFbInfo {
+    pub seq: u32,
+    pub valid: u32,
+    pub bar_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub depth: u32,
+    pub bar_offset: u64,
+}
+
+unsafe extern "C" {
             fn area_for(addr: *mut c_void) -> i32;
             fn set_area_protection(area: i32, new_protection: u32) -> i32;
         }
@@ -354,13 +385,22 @@ unsafe extern "C" fn on_slot_free<B: HypervisorBackend>(
     }
     let _ = unsafe { cb.backend.gpa_unmap(&cb.mach, hva as usize, slot_gpa, sz) };
     let _ = unsafe { cb.backend.hva_unmap(&cb.mach, hva as usize, sz) };
-    let backing = ShmBacking {
-        hva,
-        size: sz,
-        area_id,
-        fd: shm_fd,
-    };
-    drop(backing);
+    // On RenkuOS/Haiku, nvmm_hva_unmap() already unmaps and deletes the NVMM-backed
+    // area; calling libc::munmap() afterwards would double-unmap a potentially reused VA.
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let backing = ShmBacking {
+            hva,
+            size: sz,
+            area_id,
+            fd: shm_fd,
+        };
+        drop(backing);
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        let _ = (area_id, shm_fd);
+    }
     0
 }
 
@@ -511,6 +551,17 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
     pub fn is_watchdog_tripped(&self) -> bool {
         self.watchdog_tripped.load(Ordering::Acquire)
     }
+
+    /// Poll channel-0 SHM for an updated KDL linear scanout snapshot (`seq != last_seq`).
+    #[must_use]
+    pub fn read_kdl_scanout(&self, last_seq: u32) -> Option<VenusKdlFbInfo> {
+        let mut info = VenusKdlFbInfo::default();
+        if unsafe { venus_bridge_read_kdl_scanout(self.ctx, last_seq, &raw mut info) } {
+            Some(info)
+        } else {
+            None
+        }
+    }
 }
 
 impl<B: HypervisorBackend> Drop for VenusPciBridge<B> {
@@ -534,6 +585,12 @@ impl<B: HypervisorBackend> Drop for VenusPciBridge<B> {
         }
         let _ = unsafe { self.backend.gpa_unmap(&self.mach, hva, self.bar2_gpa, sz) };
         let _ = unsafe { self.backend.hva_unmap(&self.mach, hva, sz) };
+        // On RenkuOS/Haiku, nvmm_hva_unmap() already frees the backing area; prevent
+        // ShmBacking::drop from issuing a second libc::munmap().
+        #[cfg(target_os = "haiku")]
+        {
+            self._bar2_shm.hva = std::ptr::null_mut();
+        }
     }
 }
 

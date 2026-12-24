@@ -19,6 +19,7 @@
 
 #include <graphics/venus/venus_hybrid_policy.h>
 #include <graphics/venus/venus_protocol.h>
+#include <graphics/venus/venus_ring.h>
 #include <graphics/venus/venus_safemode.h>
 
 #include <stdio.h>
@@ -306,6 +307,43 @@ venus_bridge_pci_write(struct venus_bridge_ctx *ctx, uint32_t offset,
 	};
 	pci_bus_io_write(&ctx->bus, 0xCF8U, 4, addr_bytes);
 	pci_bus_io_write(&ctx->bus, (uint16_t)(0xCFCU + (offset & 3U)), len, val_bytes);
+}
+
+struct venus_kdl_fb_info {
+	uint32_t seq;
+	uint32_t valid;
+	uint32_t bar_index;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t depth;
+	uint64_t bar_offset;
+};
+
+bool
+venus_bridge_read_kdl_scanout(const struct venus_bridge_ctx *ctx,
+	uint32_t last_seq, struct venus_kdl_fb_info *out)
+{
+	if (ctx == NULL || !ctx->initialized || ctx->dev.shm_hva == NULL || out == NULL)
+		return false;
+	const struct venus_shm_header *khdr =
+		(const struct venus_shm_header *)ctx->dev.shm_hva;
+	uint32_t kseq = venus_atomic_load_acq(&khdr->kdl_scanout.seq);
+	if (kseq == last_seq || (kseq & 1U) != 0)
+		return false;
+	struct venus_kdl_scanout_snapshot ksnap;
+	uint32_t read_seq = 0;
+	if (!venus_kdl_scanout_read(&khdr->kdl_scanout, &ksnap, &read_seq))
+		return false;
+	out->seq = read_seq;
+	out->valid = ksnap.valid;
+	out->bar_index = ksnap.bar_index;
+	out->bar_offset = ksnap.bar_offset;
+	out->width = ksnap.width;
+	out->height = ksnap.height;
+	out->stride = ksnap.stride;
+	out->depth = ksnap.depth;
+	return true;
 }
 
 bool

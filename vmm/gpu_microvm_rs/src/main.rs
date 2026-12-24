@@ -240,27 +240,6 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     let pause_ctrl = Arc::new(VcpuPauseController::new());
     install_power_signal_handlers();
 
-    // Forward SIGUSR1/SIGUSR2 flags into VcpuPauseController
-    let pause_bg = pause_ctrl.clone();
-    let stop_bg = Arc::new(AtomicBool::new(false));
-    let stop_bg_clone = stop_bg.clone();
-    let sig_thread = std::thread::Builder::new()
-        .name("gpu-microvm-sig".to_string())
-        .spawn(move || {
-            while !stop_bg_clone.load(Ordering::Acquire) {
-                if PAUSE_REQUESTED.swap(false, Ordering::AcqRel) {
-                    log::info!("gpu_microvm: SIGUSR1 received -> pausing vCPUs");
-                    pause_bg.pause();
-                }
-                if RESUME_REQUESTED.swap(false, Ordering::AcqRel) {
-                    log::info!("gpu_microvm: SIGUSR2 received -> resuming vCPUs");
-                    pause_bg.resume();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        })
-        .context("failed to spawn signal relay thread")?;
-
     let watchdog_tripped = Arc::new(AtomicBool::new(false));
     let dma_uncertain = Arc::new(AtomicBool::new(false));
 
@@ -318,6 +297,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         PciMmioAllocator::new(0xE800_0000, 0xFE00_0000, 0x2_0000_0000, 0x10_0000_0000);
     type AttachedPt = (Arc<Mutex<PciPassthroughDevice<NvmmBackend>>>, Option<Vec<u8>>);
     let mut pt_devices: Vec<AttachedPt> = Vec::new();
+    let mut primary_gpu_pt_handle: Option<u32> = None;
     for (idx, bdf) in cli.passthrough_devs.iter().enumerate() {
         let cfg = PciPassthroughConfig::new(bdf.segment, bdf.bus, bdf.dev, bdf.func);
         let mut pt = match unsafe {
@@ -331,11 +311,12 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
             Ok(d) => d,
             Err(err) => {
                 log::error!("gpu_microvm: failed to attach {bdf}: {err:#}");
-                stop_bg.store(true, Ordering::Release);
-                let _ = sig_thread.join();
                 return Ok(EXIT_PASSTHROUGH_STARTUP);
             }
         };
+        if idx == 0 {
+            primary_gpu_pt_handle = Some(pt.pt_handle());
+        }
         let mut igd_opregion: Option<Vec<u8>> = None;
         if idx == 0 && cli.igd_host_id.is_some() {
             let _ = pt.configure_intel_igd_ggc(custom_hb.as_mut());
@@ -354,6 +335,98 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
             mmio: None,
         });
     }
+
+    // Forward SIGUSR1/SIGUSR2 flags into VcpuPauseController and sync live
+    // On-Screen KDL linear scanout from channel-0 SHM -> nvmm_pci_set_kdl_fb().
+    let pause_bg = pause_ctrl.clone();
+    let stop_bg = Arc::new(AtomicBool::new(false));
+    let stop_bg_clone = stop_bg.clone();
+    let venus_bg = venus.clone();
+    let backend_bg = backend.clone();
+    let mach_bg = mach_handle.clone();
+    let sig_thread = std::thread::Builder::new()
+        .name("gpu-microvm-sig".to_string())
+        .spawn(move || {
+            let mut last_kdl_seq = 0u32;
+            let mut kdl_registered = false;
+            let mut kdl_logged = false;
+            let mut tick = 0u32;
+            while !stop_bg_clone.load(Ordering::Acquire) {
+                if PAUSE_REQUESTED.swap(false, Ordering::AcqRel) {
+                    log::info!("gpu_microvm: SIGUSR1 received -> pausing vCPUs");
+                    if kdl_registered && let Some(pt_handle) = primary_gpu_pt_handle {
+                        let _ = unsafe {
+                            backend_bg.pci_set_kdl_fb(&mach_bg, pt_handle, false, 0, 0, 0, 0, 0, 0)
+                        };
+                        kdl_registered = false;
+                    }
+                    pause_bg.pause();
+                }
+                if RESUME_REQUESTED.swap(false, Ordering::AcqRel) {
+                    log::info!("gpu_microvm: SIGUSR2 received -> resuming vCPUs");
+                    pause_bg.resume();
+                }
+                tick = tick.wrapping_add(1);
+                if tick.is_multiple_of(5)
+                    && !pause_bg.is_paused()
+                    && let Some(pt_handle) = primary_gpu_pt_handle
+                    && let Ok(guard) = venus_bg.lock()
+                    && let Some(info) = guard.read_kdl_scanout(last_kdl_seq)
+                {
+                    drop(guard);
+                    if info.valid != 0 {
+                        if unsafe {
+                            backend_bg.pci_set_kdl_fb(
+                                &mach_bg,
+                                pt_handle,
+                                true,
+                                info.bar_index,
+                                info.bar_offset,
+                                info.width,
+                                info.height,
+                                info.stride,
+                                info.depth,
+                            )
+                        }
+                        .is_ok()
+                        {
+                            kdl_registered = true;
+                            if !kdl_logged {
+                                kdl_logged = true;
+                                eprintln!(
+                                    "gpu_microvm: On-Screen KDL scanout synced BAR{}+{:#x} {}x{} {}bpp stride={}",
+                                    info.bar_index,
+                                    info.bar_offset,
+                                    info.width,
+                                    info.height,
+                                    info.depth,
+                                    info.stride
+                                );
+                            }
+                        } else if kdl_registered {
+                            let _ = unsafe {
+                                backend_bg
+                                    .pci_set_kdl_fb(&mach_bg, pt_handle, false, 0, 0, 0, 0, 0, 0)
+                            };
+                            kdl_registered = false;
+                        }
+                    } else if kdl_registered {
+                        let _ = unsafe {
+                            backend_bg.pci_set_kdl_fb(&mach_bg, pt_handle, false, 0, 0, 0, 0, 0, 0)
+                        };
+                        kdl_registered = false;
+                    }
+                    last_kdl_seq = info.seq;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if kdl_registered && let Some(pt_handle) = primary_gpu_pt_handle {
+                let _ = unsafe {
+                    backend_bg.pci_set_kdl_fb(&mach_bg, pt_handle, false, 0, 0, 0, 0, 0, 0)
+                };
+            }
+        })
+        .context("failed to spawn signal/KDL relay thread")?;
 
     if let Some(hb) = custom_hb {
         guest = guest.with_extra_pci_device(ExtraPciDevice {
