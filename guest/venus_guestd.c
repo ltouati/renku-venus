@@ -6525,10 +6525,12 @@ run_event_loop(struct guestd_state *g)
 		g->rr_next_ch = 1U + (g->rr_next_ch % VENUS_MAX_CLIENT_CHANNELS);
 
 		bool exact_blobs_active = false;
+		bool virgl_ctx_active = false;
 		if (g->virgl.active) {
 			if (g->virgl.context_poll != NULL) {
 				for (size_t i = 0; i < GUESTD_MAX_CONTEXTS; i++) {
 					if (g->contexts[i].in_use && g->contexts[i].use_virgl) {
+						virgl_ctx_active = true;
 						g->virgl.context_poll(guestd_virgl_id(
 							g->contexts[i].owner_ch, g->contexts[i].ctx_id));
 					}
@@ -6553,16 +6555,17 @@ run_event_loop(struct guestd_state *g)
 		}
 
 		/*
-		 * Short 2 ms busy-poll after the last command so active 3D
-		 * bursts avoid wakeup latency, then drop immediately into
-		 * interrupt-driven MSI poll() (zero wakeups/sec when idle).
-		 * Skip the busy-poll while the KMS worker is active so on a
-		 * single-vCPU micro-VM the worker immediately gets the CPU to
-		 * kick off the GPU blit & DRM flip without spinning contention.
+		 * Brief 100 us busy-poll after pure KMS/host commands to absorb
+		 * back-to-back bursts, then drop immediately into interrupt-driven
+		 * MSI poll() (zero wakeups/sec when idle).
+		 * Skip the busy-poll whenever the KMS worker is busy OR any
+		 * VirGL/Venus context is active so on our single-vCPU micro-VM
+		 * virgl_render_server, exact_sync, and the GPU driver get the CPU
+		 * immediately without PAUSE-spin contention or nested SVM exits.
 		 */
-		if (!g->loopback && !guestd_kms_worker_is_busy(g) &&
+		if (!g->loopback && !virgl_ctx_active && !guestd_kms_worker_is_busy(g) &&
 		    last_work_ns != 0 &&
-		    (monotonic_ns() - last_work_ns) < 2ULL * 1000000ULL) {
+		    (monotonic_ns() - last_work_ns) < 100ULL * 1000ULL) {
 #if defined(__x86_64__) || defined(__i386__)
 			__builtin_ia32_pause();
 #endif
