@@ -2800,6 +2800,23 @@ virgl_cb_write_context_fence(void *cookie, uint32_t vctx,
 }
 
 
+static inline void
+guestd_snapshot_copy_tiled(uint8_t *dst, uint8_t *ref,
+	const uint8_t *src, size_t len)
+{
+	/*
+	 * Tile in 32 KiB L1-resident strips so `ref` stays hot in L1d when
+	 * immediately read for `dst`, while preserving the exact single-snapshot
+	 * race-free ordering (src -> ref, then ref -> dst).
+	 */
+	const size_t tile = 32768U;
+	for (size_t t = 0; t < len; t += tile) {
+		size_t n = (len - t < tile) ? (len - t) : tile;
+		memcpy(ref + t, src + t, n);
+		memcpy(dst + t, ref + t, n);
+	}
+}
+
 static bool
 guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_filter,
 	uint32_t ctx_filter, bool prefer_to_device,
@@ -4114,12 +4131,13 @@ guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_fil
 							run_end += nlen;
 						}
 						size_t rlen = (size_t)(run_end - off);
-						/* Single-snapshot copy via private ref_base so a concurrent
+						/* Single-snapshot L1-tiled copy via private ref_base so a concurrent
 						 * guest write to shm_base can never land in ref_base without
 						 * also being written to gpu_base (which would cause the next
 						 * memcmp(shm, ref)==0 to skip uploading the new pixels). */
-						memcpy(ref_base + off, shm_base + off, rlen);
-						memcpy(gpu_base + off, ref_base + off, rlen);
+						guestd_snapshot_copy_tiled(
+							gpu_base + off, ref_base + off,
+							shm_base + off, rlen);
 						off = run_end;
 						if (off >= chunk_end)
 							break;
@@ -4160,10 +4178,11 @@ guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_fil
 							run_end += nlen;
 						}
 						size_t rlen = (size_t)(run_end - off);
-						/* Single-snapshot copy via private ref_base (avoids double
+						/* Single-snapshot L1-tiled copy via private ref_base (avoids double
 						 * reads from WC gpu_base and keeps ref_base == shm_base). */
-						memcpy(ref_base + off, gpu_base + off, rlen);
-						memcpy(shm_base + off, ref_base + off, rlen);
+						guestd_snapshot_copy_tiled(
+							shm_base + off, ref_base + off,
+							gpu_base + off, rlen);
 						blob_dirty_r = true;
 						off = run_end;
 						if (off >= chunk_end)
@@ -6466,6 +6485,7 @@ run_event_loop(struct guestd_state *g)
 	uint64_t last_work_ns = 0;
 	uint64_t heartbeat_seq = 0;
 	uint64_t last_hb_ns = 0;
+	bool h2g_irq_pending = true;
 
 	while (!g_quit) {
 		bool did_work = false;
@@ -6574,14 +6594,14 @@ run_event_loop(struct guestd_state *g)
 
 		/*
 		 * Acknowledge any prior H2G ring IRQ before arming guest_waiting and
-		 * entering poll(). Without this ACK, gpu_microvm's irq_status keeps
-		 * VENUS_IRQ_H2G_RING latched forever, causing its 250 us IRQ-storm
-		 * coalescer to drop legitimate wakeups and stall poll() for 250 ms.
+		 * entering poll(). Only issue the BAR0 MMIO write (VMEXIT) when an
+		 * H2G IRQ was actually delivered since the last ACK.
 		 */
-		if (!g->loopback && g->bar0 != NULL) {
+		if (h2g_irq_pending && !g->loopback && g->bar0 != NULL) {
 			pthread_mutex_lock(&g->bar0_lock);
 			g->bar0[VENUS_REG_DOORBELL_H2G_ACK / 4U] = VENUS_IRQ_H2G_RING;
 			pthread_mutex_unlock(&g->bar0_lock);
+			h2g_irq_pending = false;
 		}
 
 		guestd_set_all_waiting(g, 1U);
@@ -6636,20 +6656,24 @@ run_event_loop(struct guestd_state *g)
 				}
 			}
 			nfds_t virgl_start = nfds;
+			bool virgl_needs_poll_fallback = false;
 			if (g->virgl.active) {
 				for (size_t i = 0; i < GUESTD_MAX_CONTEXTS && nfds < (4 + GUESTD_MAX_CONTEXTS); i++) {
-					if (g->contexts[i].in_use && g->contexts[i].use_virgl &&
-					    g->contexts[i].virgl_poll_fd >= 0) {
-						pfds[nfds].fd = g->contexts[i].virgl_poll_fd;
-						pfds[nfds].events = POLLIN;
-						pfds[nfds].revents = 0;
-						vctx_ids[nfds] = guestd_virgl_id(
-							g->contexts[i].owner_ch, g->contexts[i].ctx_id);
-						nfds++;
+					if (g->contexts[i].in_use && g->contexts[i].use_virgl) {
+						if (g->contexts[i].virgl_poll_fd >= 0) {
+							pfds[nfds].fd = g->contexts[i].virgl_poll_fd;
+							pfds[nfds].events = POLLIN;
+							pfds[nfds].revents = 0;
+							vctx_ids[nfds] = guestd_virgl_id(
+								g->contexts[i].owner_ch, g->contexts[i].ctx_id);
+							nfds++;
+						} else {
+							virgl_needs_poll_fallback = true;
+						}
 					}
 				}
 			}
-			bool virgl_burst = virgl_ctx_active && last_work_ns != 0 &&
+			bool virgl_burst = virgl_needs_poll_fallback && last_work_ns != 0 &&
 				(monotonic_ns() - last_work_ns) < 20ULL * 1000000ULL;
 			int poll_ms = exact_blobs_active ? 1
 				: (virgl_burst ? 2 : ((drm_idx >= 0) ? 20 : 250));
@@ -6659,6 +6683,7 @@ run_event_loop(struct guestd_state *g)
 					uint32_t seq = 0;
 					ssize_t rr = read(g->bar2_fd, &seq, sizeof(seq));
 					(void)rr;
+					h2g_irq_pending = true;
 				}
 				if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN) != 0)
 					guestd_drain_kms_wake_pipe(g);
