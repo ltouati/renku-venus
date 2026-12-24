@@ -220,20 +220,7 @@ impl ShmBacking {
     /// and enforce non-cloneable `B_READ_AREA | B_WRITE_AREA` protection.
     #[cfg(target_os = "haiku")]
     pub fn bind_haiku_area(&mut self) -> Result<()> {
-        #[repr(C)]
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-pub struct VenusKdlFbInfo {
-    pub seq: u32,
-    pub valid: u32,
-    pub bar_index: u32,
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
-    pub depth: u32,
-    pub bar_offset: u64,
-}
-
-unsafe extern "C" {
+        unsafe extern "C" {
             fn area_for(addr: *mut c_void) -> i32;
             fn set_area_protection(area: i32, new_protection: u32) -> i32;
         }
@@ -255,6 +242,16 @@ unsafe extern "C" {
     #[cfg(not(target_os = "haiku"))]
     pub fn bind_haiku_area(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// Mark the mapping as already released by `nvmm_hva_unmap()` on RenkuOS/Haiku,
+    /// where `nvmm_hva_unmap` deletes the underlying area so `Drop` must not issue a
+    /// duplicate `libc::munmap()`.
+    pub fn mark_released_by_hva_unmap(&mut self) {
+        #[cfg(target_os = "haiku")]
+        {
+            self.hva = std::ptr::null_mut();
+        }
     }
 }
 
@@ -336,11 +333,13 @@ unsafe extern "C" fn on_slot_alloc<B: HypervisorBackend>(
     }
     if unsafe { cb.backend.gpa_map(&cb.mach, hva, slot_gpa, sz, NVMM_PROT_RW) } != 0 {
         let _ = unsafe { cb.backend.hva_unmap(&cb.mach, hva, sz) };
+        backing.mark_released_by_hva_unmap();
         return -12;
     }
     if backing.bind_haiku_area().is_err() {
         let _ = unsafe { cb.backend.gpa_unmap(&cb.mach, hva, slot_gpa, sz) };
         let _ = unsafe { cb.backend.hva_unmap(&cb.mach, hva, sz) };
+        backing.mark_released_by_hva_unmap();
         return -13; // EACCES
     }
     let mut iommu_mapped = false;
@@ -349,6 +348,7 @@ unsafe extern "C" fn on_slot_alloc<B: HypervisorBackend>(
         {
             let _ = unsafe { cb.backend.gpa_unmap(&cb.mach, hva, slot_gpa, sz) };
             let _ = unsafe { cb.backend.hva_unmap(&cb.mach, hva, sz) };
+            backing.mark_released_by_hva_unmap();
             return -12;
         }
         iommu_mapped = true;
@@ -443,11 +443,13 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
         }
         if unsafe { backend.gpa_map(&mach, hva, VENUS_BAR2_GPA, sz, NVMM_PROT_RW) } != 0 {
             let _ = unsafe { backend.hva_unmap(&mach, hva, sz) };
+            shm.mark_released_by_hva_unmap();
             return Err(anyhow!("gpa_map failed for Venus BAR2 SHM"));
         }
         if let Err(err) = shm.bind_haiku_area() {
             let _ = unsafe { backend.gpa_unmap(&mach, hva, VENUS_BAR2_GPA, sz) };
             let _ = unsafe { backend.hva_unmap(&mach, hva, sz) };
+            shm.mark_released_by_hva_unmap();
             return Err(err);
         }
         let mut bar2_iommu_mapped = false;
@@ -457,6 +459,7 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
             {
                 let _ = unsafe { backend.gpa_unmap(&mach, hva, VENUS_BAR2_GPA, sz) };
                 let _ = unsafe { backend.hva_unmap(&mach, hva, sz) };
+                shm.mark_released_by_hva_unmap();
                 return Err(err);
             }
             bar2_iommu_mapped = true;
@@ -492,6 +495,7 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
             }
             let _ = unsafe { backend.gpa_unmap(&mach, hva, VENUS_BAR2_GPA, sz) };
             let _ = unsafe { backend.hva_unmap(&mach, hva, sz) };
+            shm.mark_released_by_hva_unmap();
             return Err(anyhow!("venus_bridge_create failed"));
         }
 
@@ -585,12 +589,7 @@ impl<B: HypervisorBackend> Drop for VenusPciBridge<B> {
         }
         let _ = unsafe { self.backend.gpa_unmap(&self.mach, hva, self.bar2_gpa, sz) };
         let _ = unsafe { self.backend.hva_unmap(&self.mach, hva, sz) };
-        // On RenkuOS/Haiku, nvmm_hva_unmap() already frees the backing area; prevent
-        // ShmBacking::drop from issuing a second libc::munmap().
-        #[cfg(target_os = "haiku")]
-        {
-            self._bar2_shm.hva = std::ptr::null_mut();
-        }
+        self._bar2_shm.mark_released_by_hva_unmap();
     }
 }
 
@@ -749,5 +748,18 @@ mod tests {
         };
         drop(bridge);
         assert!(dma.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_ffi_abi_struct_layouts() {
+        // Must match C `struct venus_kdl_fb_info` in src/shim.c:
+        // 7 x u32 (28 bytes) + 4 bytes alignment padding + u64 bar_offset (8 bytes) = 40 bytes.
+        assert_eq!(std::mem::size_of::<VenusKdlFbInfo>(), 40);
+        assert_eq!(std::mem::align_of::<VenusKdlFbInfo>(), 8);
+        assert_eq!(std::mem::offset_of!(VenusKdlFbInfo, bar_offset), 32);
+
+        // Must match C `struct microvm_pt_bdf` (u16 + 3 x u8 + 1 pad = 6 bytes).
+        assert_eq!(std::mem::size_of::<MicrovmPtBdfC>(), 6);
+        assert_eq!(std::mem::align_of::<MicrovmPtBdfC>(), 2);
     }
 }

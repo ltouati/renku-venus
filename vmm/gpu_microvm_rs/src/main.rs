@@ -8,10 +8,11 @@ use cli::{
     AUTO_DEFAULT_RAM_MIB, AUTO_DEFAULT_SHM_MIB, EXIT_DMA_UNCERTAIN, EXIT_ERROR, EXIT_GUEST_CRASH,
     EXIT_OK, EXIT_PASSTHROUGH_STARTUP, EXIT_WATCHDOG, MicrovmCli, Mode,
 };
-use std::ffi::CStr;
-use std::fs;
-use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::ffi::{CStr, CString};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -155,6 +156,7 @@ fn apply_auto_config(cli: &mut MicrovmCli) -> Result<()> {
     Ok(())
 }
 
+const VENUS_CTRL_RUNTIME_DIR: &str = "/var/run/venus";
 const VENUS_CTRL_PID_FILE: &str = "/var/run/venus/gpu_microvm.pid";
 const VENUS_CTRL_BOOT_MARKER: &str = "/var/run/venus/renku-venus.booting";
 const IGD_OPREGION_GPA: u64 = 0x000F_C000;
@@ -168,13 +170,27 @@ fn load_intel_igd_opregion(
     pt_handle: u32,
 ) -> Option<Vec<u8>> {
     let buf = if let Some(ref path) = cli.igd_opregion_path {
-        fs::read(path).ok()?
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
+        let mut raw = Vec::with_capacity(IGD_OPREGION_SIZE);
+        f.by_ref()
+            .take(IGD_OPREGION_SIZE as u64)
+            .read_to_end(&mut raw)
+            .ok()?;
+        raw
     } else {
         let host_asls = unsafe { backend.pci_config_read(mach, pt_handle, 0xFC, 4).ok()? };
         if host_asls < 0x10000 || host_asls > u32::MAX - IGD_OPREGION_SIZE as u32 {
             return None;
         }
-        let f = fs::File::open("/dev/misc/mem").ok()?;
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open("/dev/misc/mem")
+            .ok()?;
         let mut raw = vec![0u8; IGD_OPREGION_SIZE];
         let n = f.read_at(&mut raw, u64::from(host_asls)).ok()?;
         raw.truncate(n);
@@ -188,14 +204,91 @@ fn load_intel_igd_opregion(
     }
 }
 
-fn write_pid_file() {
-    let pid = format!("{}\n", std::process::id());
-    let _ = fs::write(VENUS_CTRL_PID_FILE, pid);
+/// Exclusive `F_WRLCK`-locked PID file guard matching `power_daemon`'s liveness check.
+struct PidFileGuard {
+    path: PathBuf,
+    fd: libc::c_int,
 }
 
-fn unlink_if_regular(path: &str) {
+impl PidFileGuard {
+    fn acquire(dir: &Path, path: &Path) -> Option<Self> {
+        let _ = fs::create_dir_all(dir);
+        let dir_meta = fs::symlink_metadata(dir).ok()?;
+        let euid = unsafe { libc::geteuid() };
+        if !dir_meta.file_type().is_dir()
+            || (dir_meta.uid() != 0 && dir_meta.uid() != euid)
+            || (dir_meta.mode() & 0o022) != 0
+        {
+            log::warn!(
+                "gpu_microvm: refusing to write PID file in unsafe directory '{}'",
+                dir.display()
+            );
+            return None;
+        }
+        let cpath = CString::new(path.to_str()?).ok()?;
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &raw mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        let fl = libc::flock {
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        if unsafe { libc::fcntl(fd, libc::F_SETLK, &fl) } != 0
+            || unsafe { libc::ftruncate(fd, 0) } != 0
+        {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        let pid_str = format!("{}\n", std::process::id());
+        let written = unsafe {
+            libc::write(
+                fd,
+                pid_str.as_ptr().cast::<libc::c_void>(),
+                pid_str.len(),
+            )
+        };
+        if written != pid_str.len() as isize {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        Some(Self {
+            path: path.to_path_buf(),
+            fd,
+        })
+    }
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        unlink_if_owned_regular(&self.path);
+        if self.fd >= 0 {
+            unsafe { libc::close(self.fd) };
+            self.fd = -1;
+        }
+    }
+}
+
+fn unlink_if_owned_regular(path: &Path) {
+    let euid = unsafe { libc::geteuid() };
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_file()
+        && meta.uid() == euid
     {
         let _ = fs::remove_file(path);
     }
@@ -370,7 +463,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                 if tick.is_multiple_of(5)
                     && !pause_bg.is_paused()
                     && let Some(pt_handle) = primary_gpu_pt_handle
-                    && let Ok(guard) = venus_bg.lock()
+                    && let Ok(guard) = venus_bg.try_lock()
                     && let Some(info) = guard.read_kdl_scanout(last_kdl_seq)
                 {
                     drop(guard);
@@ -453,7 +546,10 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         let injectors: Vec<_> = vcpus.iter().map(|v| v.injector()).collect();
         venus.lock().expect("venus lock").set_vcpu_injectors(injectors);
     }
-    write_pid_file();
+    let _pid_guard = PidFileGuard::acquire(
+        Path::new(VENUS_CTRL_RUNTIME_DIR),
+        Path::new(VENUS_CTRL_PID_FILE),
+    );
     if has_iommu && !cli.passthrough_devs.is_empty() {
         for region in guest_mem.iter() {
             let base = region.start_addr().raw_value();
@@ -497,8 +593,8 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         quarantined = true;
     }
 
-    unlink_if_regular(VENUS_CTRL_PID_FILE);
-    unlink_if_regular(VENUS_CTRL_BOOT_MARKER);
+    drop(_pid_guard);
+    unlink_if_owned_regular(Path::new(VENUS_CTRL_BOOT_MARKER));
 
     if quarantined || dma_uncertain.load(Ordering::Acquire) {
         return Ok(EXIT_DMA_UNCERTAIN);
@@ -567,5 +663,40 @@ fn main() -> ExitCode {
                 ExitCode::from(EXIT_ERROR as u8)
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn test_pid_file_guard_acquires_lock_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("gpu-microvm-pid-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pid_path = dir.join("gpu_microvm.pid");
+        let guard = PidFileGuard::acquire(&dir, &pid_path).expect("acquire pid file");
+        let contents = fs::read_to_string(&pid_path).unwrap();
+        assert_eq!(contents.trim(), std::process::id().to_string());
+        drop(guard);
+        assert!(!pid_path.exists());
+
+        // Symlink target must be rejected via O_NOFOLLOW
+        let target = dir.join("decoy");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &pid_path).unwrap();
+        assert!(PidFileGuard::acquire(&dir, &pid_path).is_none());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
+        // World-writable parent directory must be rejected
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let pid_path2 = dir.join("gpu_microvm2.pid");
+        assert!(PidFileGuard::acquire(&dir, &pid_path2).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
