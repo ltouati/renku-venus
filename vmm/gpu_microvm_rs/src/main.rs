@@ -10,6 +10,7 @@ use cli::{
 };
 use std::ffi::CStr;
 use std::fs;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,7 @@ use venus_bridge::{
     gpu_microvm_disabled_by_safe_mode, gpu_microvm_print_probe, gpu_microvm_resolve_auto,
 };
 use vm_device::device_manager::IoManager;
-use vm_memory::{Address, GuestMemoryBackend, GuestMemoryRegion, MemoryRegionAddress};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryRegion, MemoryRegionAddress};
 use vmm::devices::pci::{HostBridge, PciDevice};
 use vmm::devices::pci_passthrough::{PciMmioAllocator, PciPassthroughConfig, PciPassthroughDevice};
 use vmm::host_pci::PciBdf;
@@ -156,6 +157,36 @@ fn apply_auto_config(cli: &mut MicrovmCli) -> Result<()> {
 
 const VENUS_CTRL_PID_FILE: &str = "/var/run/venus/gpu_microvm.pid";
 const VENUS_CTRL_BOOT_MARKER: &str = "/var/run/venus/renku-venus.booting";
+const IGD_OPREGION_GPA: u64 = 0x000F_C000;
+const IGD_OPREGION_SIZE: usize = 0x2000;
+const IGD_OPREGION_SIG: &[u8; 16] = b"IntelGraphicsMem";
+
+fn load_intel_igd_opregion(
+    cli: &MicrovmCli,
+    backend: &NvmmBackend,
+    mach: &vmm::system::backend::NvmmMachineHandle,
+    pt_handle: u32,
+) -> Option<Vec<u8>> {
+    let buf = if let Some(ref path) = cli.igd_opregion_path {
+        fs::read(path).ok()?
+    } else {
+        let host_asls = unsafe { backend.pci_config_read(mach, pt_handle, 0xFC, 4).ok()? };
+        if host_asls < 0x10000 || host_asls > u32::MAX - IGD_OPREGION_SIZE as u32 {
+            return None;
+        }
+        let f = fs::File::open("/dev/misc/mem").ok()?;
+        let mut raw = vec![0u8; IGD_OPREGION_SIZE];
+        let n = f.read_at(&mut raw, u64::from(host_asls)).ok()?;
+        raw.truncate(n);
+        raw
+    };
+    if buf.len() >= 256 && &buf[..16] == IGD_OPREGION_SIG {
+        Some(buf[..buf.len().min(IGD_OPREGION_SIZE)].to_vec())
+    } else {
+        log::warn!("gpu_microvm: Intel IGD OpRegion signature invalid; skipping ASLS");
+        None
+    }
+}
 
 fn write_pid_file() {
     let pid = format!("{}\n", std::process::id());
@@ -285,7 +316,8 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     // while 64-bit BARs (VRAM / ReBAR) sit above 4 GiB (0x2_0000_0000..0x10_0000_0000).
     let mut pt_alloc =
         PciMmioAllocator::new(0xE800_0000, 0xFE00_0000, 0x2_0000_0000, 0x10_0000_0000);
-    let mut pt_devices: Vec<Arc<Mutex<PciPassthroughDevice<NvmmBackend>>>> = Vec::new();
+    type AttachedPt = (Arc<Mutex<PciPassthroughDevice<NvmmBackend>>>, Option<Vec<u8>>);
+    let mut pt_devices: Vec<AttachedPt> = Vec::new();
     for (idx, bdf) in cli.passthrough_devs.iter().enumerate() {
         let cfg = PciPassthroughConfig::new(bdf.segment, bdf.bus, bdf.dev, bdf.func);
         let mut pt = match unsafe {
@@ -304,11 +336,17 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                 return Ok(EXIT_PASSTHROUGH_STARTUP);
             }
         };
+        let mut igd_opregion: Option<Vec<u8>> = None;
         if idx == 0 && cli.igd_host_id.is_some() {
             let _ = pt.configure_intel_igd_ggc(custom_hb.as_mut());
+            if let Some(opreg) = load_intel_igd_opregion(cli, &backend, &mach_handle, pt.pt_handle())
+            {
+                pt.set_config32(0xFC, IGD_OPREGION_GPA as u32);
+                igd_opregion = Some(opreg);
+            }
         }
         let pt_arc = Arc::new(Mutex::new(pt));
-        pt_devices.push(pt_arc.clone());
+        pt_devices.push((pt_arc.clone(), igd_opregion));
         guest = guest.with_extra_pci_device(ExtraPciDevice {
             slot: 2 + idx as u8,
             func: 0,
@@ -327,6 +365,17 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     }
 
     let (guest_mem, mut vcpus) = guest.load(&mut machine)?;
+    for (_, opreg) in &pt_devices {
+        if let Some(buf) = opreg {
+            guest_mem
+                .write_slice(buf, GuestAddress(IGD_OPREGION_GPA))
+                .context("failed to write Intel IGD OpRegion into guest memory")?;
+            log::info!(
+                "gpu_microvm: injected Intel IGD OpRegion ({} bytes -> gpa={IGD_OPREGION_GPA:#x})",
+                buf.len()
+            );
+        }
+    }
     {
         let injectors: Vec<_> = vcpus.iter().map(|v| v.injector()).collect();
         venus.lock().expect("venus lock").set_vcpu_injectors(injectors);
@@ -360,7 +409,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         guard.stop_ctrl_server();
         (guard.is_dma_uncertain(), guard.is_watchdog_tripped())
     };
-    for pt in &pt_devices {
+    for (pt, _) in &pt_devices {
         if let Err(err) = pt.lock().expect("pt lock").detach() {
             log::error!("gpu_microvm: {err}");
             quarantined = true;
