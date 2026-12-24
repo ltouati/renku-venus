@@ -21,7 +21,7 @@ use venus_bridge::{
 use vm_device::device_manager::IoManager;
 use vm_memory::{Address, GuestMemoryBackend, GuestMemoryRegion, MemoryRegionAddress};
 use vmm::devices::pci::{HostBridge, PciDevice};
-use vmm::devices::pci_passthrough::{PciPassthroughConfig, PciPassthroughDevice};
+use vmm::devices::pci_passthrough::{PciMmioAllocator, PciPassthroughConfig, PciPassthroughDevice};
 use vmm::host_pci::PciBdf;
 use vmm::os::acpi::patch_vfct_bdf;
 use vmm::os::linux::{ExtraPciDevice, Linux64Guest};
@@ -154,6 +154,22 @@ fn apply_auto_config(cli: &mut MicrovmCli) -> Result<()> {
     Ok(())
 }
 
+const VENUS_CTRL_PID_FILE: &str = "/var/run/venus/gpu_microvm.pid";
+const VENUS_CTRL_BOOT_MARKER: &str = "/var/run/venus/renku-venus.booting";
+
+fn write_pid_file() {
+    let pid = format!("{}\n", std::process::id());
+    let _ = fs::write(VENUS_CTRL_PID_FILE, pid);
+}
+
+fn unlink_if_regular(path: &str) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     if cli.mode == Mode::Auto {
         apply_auto_config(cli)?;
@@ -264,9 +280,11 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         });
     }
 
-    // Attach passthrough PCIe devices at guest slots 2, 3, 4, 5
-    let mut pt_mmio_cursor = 0x2_0000_0000u64;
-    let pt_mmio_limit = 0x8_0000_0000u64;
+    // Attach passthrough PCIe devices at guest slots 2, 3, 4, 5:
+    // 32-bit BARs (e.g. GPU PRI BAR0) stay below 4 GiB (0xE800_0000..0xFE00_0000),
+    // while 64-bit BARs (VRAM / ReBAR) sit above 4 GiB (0x2_0000_0000..0x10_0000_0000).
+    let mut pt_alloc =
+        PciMmioAllocator::new(0xE800_0000, 0xFE00_0000, 0x2_0000_0000, 0x10_0000_0000);
     let mut pt_devices: Vec<Arc<Mutex<PciPassthroughDevice<NvmmBackend>>>> = Vec::new();
     for (idx, bdf) in cli.passthrough_devs.iter().enumerate() {
         let cfg = PciPassthroughConfig::new(bdf.segment, bdf.bus, bdf.dev, bdf.func);
@@ -275,8 +293,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                 backend.clone(),
                 mach_handle.clone(),
                 cfg,
-                &mut pt_mmio_cursor,
-                pt_mmio_limit,
+                &mut pt_alloc,
             )
         } {
             Ok(d) => d,
@@ -310,6 +327,11 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     }
 
     let (guest_mem, mut vcpus) = guest.load(&mut machine)?;
+    {
+        let injectors: Vec<_> = vcpus.iter().map(|v| v.injector()).collect();
+        venus.lock().expect("venus lock").set_vcpu_injectors(injectors);
+    }
+    write_pid_file();
     if has_iommu && !cli.passthrough_devs.is_empty() {
         for region in guest_mem.iter() {
             let base = region.start_addr().raw_value();
@@ -352,6 +374,9 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         log::error!("gpu_microvm: guest RAM IOMMU unmap failed: {err}");
         quarantined = true;
     }
+
+    unlink_if_regular(VENUS_CTRL_PID_FILE);
+    unlink_if_regular(VENUS_CTRL_BOOT_MARKER);
 
     if quarantined || dma_uncertain.load(Ordering::Acquire) {
         return Ok(EXIT_DMA_UNCERTAIN);

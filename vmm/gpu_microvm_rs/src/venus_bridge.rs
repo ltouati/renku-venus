@@ -3,12 +3,13 @@
 use anyhow::{Result, anyhow};
 use std::ffi::{CString, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use vm_device::MutDeviceMmio;
 use vm_device::bus::MmioAddress;
 use vm_device::device_manager::IoManager;
 use vmm::devices::pci::PciDevice;
 use vmm::system::backend::HypervisorBackend;
+use vmm::system::vmachine::vcpu::VcpuInjector;
 
 pub const VENUS_PCI_SLOT: u8 = 1;
 pub const VENUS_BAR0_GPA: u64 = 0xFE00_0000;
@@ -247,16 +248,31 @@ struct BridgeCallbacks<B: HypervisorBackend> {
     has_iommu: bool,
     watchdog_tripped: Arc<AtomicBool>,
     dma_uncertain: Arc<AtomicBool>,
+    injectors: Arc<Mutex<Vec<VcpuInjector<B>>>>,
 }
 
 unsafe extern "C" fn on_msi<B: HypervisorBackend>(opaque: *mut c_void, addr: u64, data: u32) {
     let cb = unsafe { &*(opaque as *const BridgeCallbacks<B>) };
     let _ = unsafe { cb.backend.vlapic_msi(&cb.mach, addr, data) };
+    if let Ok(injs) = cb.injectors.lock() {
+        let dest = ((addr >> 12) & 0xFF) as usize;
+        if let Some(inj) = injs.get(dest) {
+            let _ = inj.kick();
+        } else if let Some(bsp) = injs.first() {
+            let _ = bsp.kick();
+        }
+    }
 }
 
 unsafe extern "C" fn on_intx<B: HypervisorBackend>(opaque: *mut c_void, irq: c_int, level: bool) {
     let cb = unsafe { &*(opaque as *const BridgeCallbacks<B>) };
     let _ = unsafe { cb.backend.vioapic_set_irq(&cb.mach, irq, level) };
+    if level
+        && let Ok(injs) = cb.injectors.lock()
+        && let Some(bsp) = injs.first()
+    {
+        let _ = bsp.kick();
+    }
 }
 
 unsafe extern "C" fn on_watchdog<B: HypervisorBackend>(opaque: *mut c_void, dma_uncertain: bool) {
@@ -360,6 +376,7 @@ pub struct VenusPciBridge<B: HypervisorBackend> {
     bar2_iommu_mapped: bool,
     watchdog_tripped: Arc<AtomicBool>,
     dma_uncertain: Arc<AtomicBool>,
+    injectors: Arc<Mutex<Vec<VcpuInjector<B>>>>,
 }
 
 unsafe impl<B: HypervisorBackend> Send for VenusPciBridge<B> {}
@@ -405,12 +422,14 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
             bar2_iommu_mapped = true;
         }
 
+        let injectors = Arc::new(Mutex::new(Vec::new()));
         let mut callbacks = Box::new(BridgeCallbacks {
             backend: backend.clone(),
             mach: mach.clone(),
             has_iommu,
             watchdog_tripped: watchdog_tripped.clone(),
             dma_uncertain: dma_uncertain.clone(),
+            injectors: injectors.clone(),
         });
         let opaque = (&raw mut *callbacks).cast::<c_void>();
 
@@ -456,7 +475,15 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
             bar2_iommu_mapped,
             watchdog_tripped,
             dma_uncertain,
+            injectors,
         })
+    }
+
+    /// Register vCPU injectors so H2G MSI/INTx interrupts wake halted vCPUs with 0 us latency.
+    pub fn set_vcpu_injectors(&self, vcpu_injectors: Vec<VcpuInjector<B>>) {
+        if let Ok(mut guard) = self.injectors.lock() {
+            *guard = vcpu_injectors;
+        }
     }
 
     pub fn start_ctrl_server(&self, socket_path: &str) -> Result<()> {
