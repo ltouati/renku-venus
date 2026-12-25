@@ -641,6 +641,42 @@ test_boot_wait_state_machine(void)
 }
 
 
+static void
+test_two_page_flipping_helpers(void)
+{
+	/* Standard 1-page request -> 1 page */
+	CHECK(venus_calc_desktop_page_count(1800, 1800, 2880 * 4,
+		VENUS_DESKTOP_MAX_BLOB_BYTES) == 1U);
+	/* app_server SetPageFlipping requests v_display * 2 + 1 -> 2 pages */
+	CHECK(venus_calc_desktop_page_count(1800, 3601, 2880 * 4,
+		VENUS_DESKTOP_MAX_BLOB_BYTES) == 2U);
+	/* 4K 2-page (66.4 MiB) fits within 128 MiB desktop blob cap */
+	CHECK(venus_calc_desktop_page_count(2160, 4321, 3840 * 4,
+		VENUS_DESKTOP_MAX_BLOB_BYTES) == 2U);
+	/* Huge 8K 2-page exceeds 128 MiB cap -> falls back cleanly to 1 page */
+	CHECK(venus_calc_desktop_page_count(4320, 8641, 7680 * 4,
+		VENUS_DESKTOP_MAX_BLOB_BYTES) == 1U);
+	/* Invalid zero dims -> 0 */
+	CHECK(venus_calc_desktop_page_count(0, 100, 100,
+		VENUS_DESKTOP_MAX_BLOB_BYTES) == 0U);
+
+	/* Resolve B_MOVE_DISPLAY coordinates into page 0 or page 1 */
+	uint32_t page = 99U;
+	CHECK(venus_resolve_display_page(0, 0, 1800, 2, &page) && page == 0U);
+	CHECK(venus_resolve_display_page(0, 1800, 1800, 2, &page) && page == 1U);
+	/* Non-zero h_start or misaligned v_start rejected */
+	CHECK(!venus_resolve_display_page(1, 0, 1800, 2, &page));
+	CHECK(!venus_resolve_display_page(0, 900, 1800, 2, &page));
+	CHECK(!venus_resolve_display_page(0, 1800, 1800, 1, &page));
+	CHECK(!venus_resolve_display_page(0, 3600, 1800, 2, &page));
+
+	/* Page SHM offset calculation */
+	CHECK(venus_page_shm_offset(4096ULL, 2880U * 4U, 1800U, 0U) == 4096ULL);
+	CHECK(venus_page_shm_offset(4096ULL, 2880U * 4U, 1800U, 1U)
+		== 4096ULL + 2880ULL * 4ULL * 1800ULL);
+}
+
+
 int
 main(void)
 {
@@ -655,6 +691,7 @@ main(void)
 	test_live_reconnect_and_fb_dirty_copy();
 	test_retrace_release_count();
 	test_boot_wait_state_machine();
+	test_two_page_flipping_helpers();
 
 	printf("%d of %d checks failed\n", s_failures, s_checks);
 	return s_failures == 0 ? 0 : 1;

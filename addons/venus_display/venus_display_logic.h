@@ -764,6 +764,60 @@ venus_boot_wait_should_retry(struct venus_boot_wait_state* st,
 	return st->ticks < VENUS_BOOT_WAIT_NO_PKG_TICKS;
 }
 
+/* Maximum BAR2 desktop SHM allocation (supports 2-page flipping up to 4K). */
+#define VENUS_DESKTOP_MAX_BLOB_BYTES	(128ULL << 20)
+
+/*
+ * Computes whether a desktop mode request should allocate 1 or 2 front-buffer
+ * pages (for tear-free app_server double-page flipping via B_MOVE_DISPLAY).
+ * Returns 0 on invalid dimensions or overflow.
+ */
+static inline uint32_t
+venus_calc_desktop_page_count(uint32_t display_h, uint32_t requested_virtual_h,
+	uint32_t stride, uint64_t max_blob_bytes)
+{
+	if (display_h == 0 || stride == 0 || max_blob_bytes == 0)
+		return 0U;
+	uint64_t one_page = (uint64_t)stride * (uint64_t)display_h;
+	if (one_page == 0 || one_page > max_blob_bytes)
+		return 0U;
+	if (requested_virtual_h >= (uint64_t)display_h * 2ULL
+		&& (uint64_t)display_h * 2ULL <= 0xFFFFULL
+		&& one_page <= max_blob_bytes / 2ULL) {
+		return 2U;
+	}
+	return 1U;
+}
+
+/*
+ * Validates B_MOVE_DISPLAY coordinates against the configured page count and
+ * resolves the active display page index (0 or 1).
+ */
+static inline bool
+venus_resolve_display_page(uint16_t h_start, uint16_t v_start,
+	uint32_t display_h, uint32_t page_count, uint32_t* out_page)
+{
+	if (out_page == NULL || display_h == 0 || page_count == 0 || h_start != 0)
+		return false;
+	if (v_start == 0) {
+		*out_page = 0U;
+		return true;
+	}
+	if (page_count >= 2U && (uint32_t)v_start == display_h) {
+		*out_page = 1U;
+		return true;
+	}
+	return false;
+}
+
+static inline uint64_t
+venus_page_shm_offset(uint64_t base_offset, uint32_t stride, uint32_t display_h,
+	uint32_t page_index)
+{
+	return base_offset
+		+ (uint64_t)page_index * (uint64_t)stride * (uint64_t)display_h;
+}
+
 #ifdef __cplusplus
 }
 #endif

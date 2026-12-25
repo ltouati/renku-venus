@@ -74,6 +74,8 @@ struct venus_accelerant_state {
 	uint32_t							width;
 	uint32_t							height;
 	uint32_t							stride;
+	uint32_t							page_count;
+	uint32_t							display_page;
 	uint32_t							refresh_mhz;
 	display_mode						current_mode;
 	char								driver_name[32];
@@ -191,13 +193,15 @@ publish_shared_snapshot_locked(struct venus_accelerant_state* st)
 /* Caller MUST hold ipc_lock and NOT hold state_lock. */
 static bool
 ensure_desktop_blob_ipc_locked(struct venus_accelerant_state* st,
-	uint32_t width, uint32_t height)
+	uint32_t width, uint32_t height, uint32_t pageCount)
 {
-	if (!venus_mode_dims_valid(width, height))
+	if (!venus_mode_dims_valid(width, height) || pageCount == 0
+		|| pageCount > 2U) {
 		return false;
+	}
 	uint64_t stride = (uint64_t)width * 4ULL;
-	uint64_t needed = stride * (uint64_t)height;
-	if (needed == 0 || needed > (64ULL << 20))
+	uint64_t needed = stride * (uint64_t)height * (uint64_t)pageCount;
+	if (needed == 0 || needed > VENUS_DESKTOP_MAX_BLOB_BYTES)
 		return false;
 
 	if (st->desktop_blob.resource_id != 0 && st->desktop_blob.size >= needed)
@@ -220,8 +224,8 @@ ensure_desktop_blob_ipc_locked(struct venus_accelerant_state* st,
 
 	pthread_mutex_lock(&st->state_lock);
 	st->desktop_host_ptr = nextBlob.host_ptr;
-	if (!st->needs_fb_copy)
-		st->fb_backing_ptr = nextBlob.host_ptr;
+	st->fb_backing_ptr = nextBlob.host_ptr;
+	st->needs_fb_copy = false;
 	st->desktop_resource_id = nextBlob.resource_id;
 	st->desktop_shm_offset = nextBlob.shm_offset;
 	pthread_mutex_unlock(&st->state_lock);
@@ -306,11 +310,12 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 	uint32_t w = st->width;
 	uint32_t h = st->height;
 	uint32_t stride = st->stride;
+	uint32_t pageCount = (st->page_count >= 2U) ? 2U : 1U;
 	void* fbBacking = st->fb_backing_ptr;
 	pthread_mutex_unlock(&st->state_lock);
 
-	uint64_t needed = (uint64_t)stride * (uint64_t)h;
-	if (needed == 0 || needed > (64ULL << 20)) {
+	uint64_t needed = (uint64_t)stride * (uint64_t)h * (uint64_t)pageCount;
+	if (needed == 0 || needed > VENUS_DESKTOP_MAX_BLOB_BYTES) {
 		(void)venus_client_ctx_destroy(nextClient, nextCtx);
 		venus_client_disconnect(nextClient);
 		return false;
@@ -329,8 +334,13 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 	}
 
 	if (fbBacking != NULL) {
-		(void)venus_copy_fb_dirty_rect(nextDesktop.host_ptr, fbBacking,
-			w, h, stride, 0, 0, w, h);
+		uint64_t pageBytes = (uint64_t)stride * (uint64_t)h;
+		for (uint32_t p = 0; p < pageCount; p++) {
+			(void)venus_copy_fb_dirty_rect(
+				(uint8_t*)nextDesktop.host_ptr + p * pageBytes,
+				(const uint8_t*)fbBacking + p * pageBytes,
+				w, h, stride, 0, 0, w, h);
+		}
 	} else {
 		memset(nextDesktop.host_ptr, 0, (size_t)needed);
 	}
@@ -437,7 +447,7 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 /* Acquires ipc_lock (and briefly state_lock); never holds state_lock across IPC. */
 static void
 present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
-	uint32_t dw, uint32_t dh, bool overlayOnly,
+	uint32_t dw, uint32_t dh, uint32_t displayPage, bool overlayOnly,
 	const struct venus_kms_overlay_rect* overlays, uint32_t overlayCount)
 {
 	pthread_mutex_lock(&st->ipc_lock);
@@ -460,11 +470,15 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 		pthread_mutex_unlock(&st->ipc_lock);
 		return;
 	}
+	uint32_t pageIdx = (displayPage < st->page_count) ? displayPage : 0U;
+	uint64_t pageBytes = (uint64_t)st->stride * (uint64_t)st->height;
+	uint64_t pageOffset = (uint64_t)pageIdx * pageBytes;
 	cmd.output_id = st->output_index;
 	cmd.flags = VENUS_KMS_PRESENT_VSYNC;
 	cmd.desktop_resource_id = st->desktop_resource_id;
 	cmd.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
-	cmd.desktop_shm_offset = st->desktop_shm_offset;
+	cmd.desktop_shm_offset = venus_page_shm_offset(st->desktop_shm_offset,
+		st->stride, st->height, pageIdx);
 	cmd.desktop_width = st->width;
 	cmd.desktop_height = st->height;
 	cmd.desktop_stride = st->stride;
@@ -475,8 +489,10 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 	cmd.frame_seq = ++st->frame_seq;
 	refresh_mhz = st->refresh_mhz;
 	copy_fb = st->needs_fb_copy && !overlayOnly;
-	fb_src = st->fb_backing_ptr;
-	fb_dst = st->desktop_host_ptr;
+	fb_src = (st->fb_backing_ptr != NULL)
+		? ((uint8_t*)st->fb_backing_ptr + pageOffset) : NULL;
+	fb_dst = (st->desktop_host_ptr != NULL)
+		? ((uint8_t*)st->desktop_host_ptr + pageOffset) : NULL;
 	pthread_mutex_unlock(&st->state_lock);
 
 	if (overlays != NULL && overlayCount > 0) {
@@ -512,9 +528,12 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 		pthread_mutex_lock(&st->state_lock);
 		venus_reconnect_on_attempt_result(&st->reconnect, ok, system_time());
 		if (ok) {
+			uint32_t reconnPage = (st->display_page < st->page_count)
+				? st->display_page : 0U;
 			cmd.output_id = st->output_index;
 			cmd.desktop_resource_id = st->desktop_resource_id;
-			cmd.desktop_shm_offset = st->desktop_shm_offset;
+			cmd.desktop_shm_offset = venus_page_shm_offset(
+				st->desktop_shm_offset, st->stride, st->height, reconnPage);
 			cmd.dirty_x = 0;
 			cmd.dirty_y = 0;
 			cmd.dirty_w = st->width;
@@ -582,6 +601,7 @@ present_thread_entry(void* arg)
 			break;
 
 		uint32_t dx = 0, dy = 0, dw = 0, dh = 0;
+		uint32_t displayPageSnapshot = 0;
 		bool overlayOnly = false;
 		bool shouldPresent = false;
 		struct venus_kms_overlay_rect overlaysSnapshot[VENUS_KMS_MAX_OVERLAYS];
@@ -591,6 +611,7 @@ present_thread_entry(void* arg)
 				st->overlays_dirty, st->overlay_count > 0,
 				&dx, &dy, &dw, &dh, &overlayOnly)) {
 			st->overlays_dirty = false;
+			displayPageSnapshot = st->display_page;
 			overlayCountSnapshot = st->overlay_count;
 			if (overlayCountSnapshot > VENUS_KMS_MAX_OVERLAYS)
 				overlayCountSnapshot = VENUS_KMS_MAX_OVERLAYS;
@@ -606,12 +627,13 @@ present_thread_entry(void* arg)
 			dy = 0;
 			dw = st->width;
 			dh = st->height;
+			displayPageSnapshot = st->display_page;
 			shouldPresent = true;
 		}
 		pthread_mutex_unlock(&st->state_lock);
 
 		if (shouldPresent) {
-			present_once(st, dx, dy, dw, dh, overlayOnly,
+			present_once(st, dx, dy, dw, dh, displayPageSnapshot, overlayOnly,
 				overlaysSnapshot, overlayCountSnapshot);
 		} else {
 			/*
@@ -621,6 +643,7 @@ present_thread_entry(void* arg)
 			 */
 			bool deadPipe = false;
 			uint32_t w = 0, h = 0;
+			uint32_t pageSnap = 0;
 			pthread_mutex_lock(&st->ipc_lock);
 			if (st->client != NULL) {
 				pthread_mutex_lock(&st->state_lock);
@@ -629,6 +652,7 @@ present_thread_entry(void* arg)
 				uint64_t lastSeq = st->last_hotplug_seq;
 				w = st->width;
 				h = st->height;
+				pageSnap = st->display_page;
 				pthread_mutex_unlock(&st->state_lock);
 				if (!suspended && !disconnected) {
 					int prc = venus_client_kms_wait_hotplug(st->client,
@@ -639,7 +663,7 @@ present_thread_entry(void* arg)
 			}
 			pthread_mutex_unlock(&st->ipc_lock);
 			if (deadPipe && w > 0 && h > 0)
-				present_once(st, 0, 0, w, h, false, NULL, 0);
+				present_once(st, 0, 0, w, h, pageSnap, false, NULL, 0);
 		}
 	}
 
@@ -849,7 +873,7 @@ venus_init_accelerant(int fd)
 			? out->current_mode.refresh_mhz : 60000U;
 
 		pthread_mutex_lock(&st->ipc_lock);
-		bool ok = ensure_desktop_blob_ipc_locked(st, w, h);
+		bool ok = ensure_desktop_blob_ipc_locked(st, w, h, 1U);
 		pthread_mutex_unlock(&st->ipc_lock);
 		if (!ok) {
 			status = B_NO_MEMORY;
@@ -859,6 +883,8 @@ venus_init_accelerant(int fd)
 		st->width = w;
 		st->height = h;
 		st->stride = w * 4U;
+		st->page_count = 1U;
+		st->display_page = 0U;
 		kms_mode_to_display_mode(out->current_mode, st->current_mode);
 		strlcpy(st->driver_name, st->kms_config.driver_name,
 			sizeof(st->driver_name));
@@ -1003,7 +1029,7 @@ venus_get_accelerant_device_info(accelerant_device_info* adi)
 	pthread_mutex_unlock(&st->state_lock);
 
 	strlcpy(adi->serial_no, "None", sizeof(adi->serial_no));
-	adi->memory = 64 * 1024 * 1024;
+	adi->memory = (uint32)VENUS_DESKTOP_MAX_BLOB_BYTES;
 	adi->dac_speed = 400;
 	return B_OK;
 }
@@ -1138,15 +1164,28 @@ venus_set_display_mode(display_mode* modeToSet)
 			refresh_mhz = (uint32_t)mhz;
 	}
 
+	uint32_t pageCount = venus_calc_desktop_page_count(h,
+		modeToSet->virtual_height, w * 4U, VENUS_DESKTOP_MAX_BLOB_BYTES);
+	if (pageCount == 0)
+		return B_BAD_VALUE;
+
 	pthread_mutex_lock(&st->ipc_lock);
 	if (st->client == NULL) {
 		pthread_mutex_unlock(&st->ipc_lock);
 		return B_NO_INIT;
 	}
 
-	if (!ensure_desktop_blob_ipc_locked(st, w, h)) {
-		pthread_mutex_unlock(&st->ipc_lock);
-		return B_NO_MEMORY;
+	if (!ensure_desktop_blob_ipc_locked(st, w, h, pageCount)) {
+		if (pageCount > 1U) {
+			pageCount = 1U;
+			if (!ensure_desktop_blob_ipc_locked(st, w, h, 1U)) {
+				pthread_mutex_unlock(&st->ipc_lock);
+				return B_NO_MEMORY;
+			}
+		} else {
+			pthread_mutex_unlock(&st->ipc_lock);
+			return B_NO_MEMORY;
+		}
 	}
 
 	struct venus_cmd_kms_set_mode cmd;
@@ -1169,14 +1208,17 @@ venus_set_display_mode(display_mode* modeToSet)
 
 	modeToSet->space = B_RGB32;
 	modeToSet->virtual_width = (uint16)w;
-	modeToSet->virtual_height = (uint16)h;
+	modeToSet->virtual_height = (uint16)(h * pageCount);
 
 	pthread_mutex_lock(&st->state_lock);
 	st->width = w;
 	st->height = h;
 	st->stride = w * 4U;
+	st->page_count = pageCount;
+	st->display_page = 0U;
 	st->refresh_mhz = refresh_mhz;
 	st->current_mode = *modeToSet;
+	st->current_mode.virtual_height = (uint16)h;
 	st->damage.full_frame = true;
 	publish_shared_snapshot_locked(st);
 	sem_id wakeSem = st->present_sem;
@@ -1185,6 +1227,24 @@ venus_set_display_mode(display_mode* modeToSet)
 
 	wake_present_thread(wakeSem);
 	return B_OK;
+}
+
+
+status_t
+venus_move_display_area(uint16 hDisplayStart, uint16 vDisplayStart)
+{
+	struct venus_accelerant_state* st = sState;
+	if (st == NULL || st->is_clone)
+		return B_NO_INIT;
+
+	uint32_t nextPage = 0U;
+	pthread_mutex_lock(&st->state_lock);
+	bool ok = venus_resolve_display_page(hDisplayStart, vDisplayStart,
+		st->height, st->page_count, &nextPage);
+	if (ok)
+		st->display_page = nextPage;
+	pthread_mutex_unlock(&st->state_lock);
+	return ok ? B_OK : B_BAD_VALUE;
 }
 
 

@@ -41,6 +41,8 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)venus_set_display_mode;
 		case B_GET_DISPLAY_MODE:
 			return (void*)venus_get_display_mode;
+		case B_MOVE_DISPLAY:
+			return (void*)venus_move_display_area;
 		case B_GET_FRAME_BUFFER_CONFIG:
 			return (void*)venus_get_frame_buffer_config;
 		case B_GET_PIXEL_CLOCK_LIMITS:

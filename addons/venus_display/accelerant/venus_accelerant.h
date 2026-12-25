@@ -34,6 +34,7 @@ status_t venus_propose_display_mode(display_mode* target,
 status_t venus_get_preferred_mode(display_mode* mode);
 status_t venus_set_display_mode(display_mode* modeToSet);
 status_t venus_get_display_mode(display_mode* currentMode);
+status_t venus_move_display_area(uint16 hDisplayStart, uint16 vDisplayStart);
 status_t venus_get_frame_buffer_config(frame_buffer_config* config);
 status_t venus_get_pixel_clock_limits(display_mode* dm, uint32* low,
 	uint32* high);
