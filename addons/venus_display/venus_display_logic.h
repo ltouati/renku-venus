@@ -482,6 +482,17 @@ venus_build_hdr_cmd(uint32_t output_id, bool has_metadata,
 	return true;
 }
 
+#define VENUS_LAYER_FLAG_DEFER_PRESENT			0x20U
+
+static inline bool
+venus_layer_extract_defer_present(uint32_t raw_flags, uint32_t* out_wire_flags)
+{
+	bool defer = (raw_flags & VENUS_LAYER_FLAG_DEFER_PRESENT) != 0U;
+	if (out_wire_flags != NULL)
+		*out_wire_flags = raw_flags & ~VENUS_LAYER_FLAG_DEFER_PRESENT;
+	return defer;
+}
+
 static inline bool
 venus_map_layers_to_overlays(const struct venus_layer_input* layers,
 	uint32_t count, struct venus_kms_overlay_rect* out_overlays,

@@ -246,6 +246,20 @@ test_layer_mapping_and_zorder(void)
 	CHECK(!venus_capture_params_valid(dummy_buf, 1920 * 4, 0, 1080));
 	CHECK(!venus_capture_params_valid(dummy_buf, 7681 * 4, 7681, 1080));
 	CHECK(!venus_capture_params_valid(dummy_buf, 0xFFFFFFFFU, 1920, 1080));
+
+	/* Deferred layer present strips host-only flag before KMS wire mapping */
+	uint32_t wire_flags = 0;
+	CHECK(venus_layer_extract_defer_present(
+		VENUS_KMS_OVERLAY_UNDERLAY | VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN
+			| VENUS_LAYER_FLAG_DEFER_PRESENT,
+		&wire_flags));
+	CHECK(wire_flags == (VENUS_KMS_OVERLAY_UNDERLAY
+		| VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN));
+	CHECK(!venus_layer_extract_defer_present(
+		VENUS_KMS_OVERLAY_UNDERLAY | VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN,
+		&wire_flags));
+	CHECK(wire_flags == (VENUS_KMS_OVERLAY_UNDERLAY
+		| VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN));
 }
 
 

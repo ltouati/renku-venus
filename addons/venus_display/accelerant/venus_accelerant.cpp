@@ -437,7 +437,8 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 /* Acquires ipc_lock (and briefly state_lock); never holds state_lock across IPC. */
 static void
 present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
-	uint32_t dw, uint32_t dh, bool overlayOnly)
+	uint32_t dw, uint32_t dh, bool overlayOnly,
+	const struct venus_kms_overlay_rect* overlays, uint32_t overlayCount)
 {
 	pthread_mutex_lock(&st->ipc_lock);
 	if (st->client == NULL) {
@@ -471,21 +472,24 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 	cmd.dirty_y = dy;
 	cmd.dirty_w = dw;
 	cmd.dirty_h = dh;
-	cmd.overlay_count = st->overlay_count;
 	cmd.frame_seq = ++st->frame_seq;
 	refresh_mhz = st->refresh_mhz;
 	copy_fb = st->needs_fb_copy && !overlayOnly;
 	fb_src = st->fb_backing_ptr;
 	fb_dst = st->desktop_host_ptr;
-	if (st->overlay_count > 0) {
-		memcpy(cmd.overlays, st->overlays,
-			st->overlay_count * sizeof(struct venus_kms_overlay_rect));
+	pthread_mutex_unlock(&st->state_lock);
+
+	if (overlays != NULL && overlayCount > 0) {
+		if (overlayCount > VENUS_KMS_MAX_OVERLAYS)
+			overlayCount = VENUS_KMS_MAX_OVERLAYS;
+		cmd.overlay_count = overlayCount;
+		memcpy(cmd.overlays, overlays,
+			overlayCount * sizeof(struct venus_kms_overlay_rect));
 		if (venus_layers_have_underlay(cmd.overlays, cmd.overlay_count))
 			cmd.flags |= VENUS_KMS_PRESENT_DESKTOP_UNDERLAY;
 		if (overlayOnly)
 			cmd.flags |= VENUS_KMS_PRESENT_OVERLAY_ONLY;
 	}
-	pthread_mutex_unlock(&st->state_lock);
 
 	if (copy_fb) {
 		(void)venus_copy_fb_dirty_rect(fb_dst, fb_src,
@@ -580,11 +584,20 @@ present_thread_entry(void* arg)
 		uint32_t dx = 0, dy = 0, dw = 0, dh = 0;
 		bool overlayOnly = false;
 		bool shouldPresent = false;
+		struct venus_kms_overlay_rect overlaysSnapshot[VENUS_KMS_MAX_OVERLAYS];
+		uint32_t overlayCountSnapshot = 0;
 		pthread_mutex_lock(&st->state_lock);
 		if (!st->suspended && venus_damage_consume_for_present(&st->damage,
 				st->overlays_dirty, st->overlay_count > 0,
 				&dx, &dy, &dw, &dh, &overlayOnly)) {
 			st->overlays_dirty = false;
+			overlayCountSnapshot = st->overlay_count;
+			if (overlayCountSnapshot > VENUS_KMS_MAX_OVERLAYS)
+				overlayCountSnapshot = VENUS_KMS_MAX_OVERLAYS;
+			if (overlayCountSnapshot > 0) {
+				memcpy(overlaysSnapshot, st->overlays,
+					overlayCountSnapshot * sizeof(struct venus_kms_overlay_rect));
+			}
 			shouldPresent = true;
 		} else if (!st->suspended && st->reconnect.disconnected
 				&& system_time() >= st->reconnect.next_retry_us) {
@@ -598,7 +611,8 @@ present_thread_entry(void* arg)
 		pthread_mutex_unlock(&st->state_lock);
 
 		if (shouldPresent) {
-			present_once(st, dx, dy, dw, dh, overlayOnly);
+			present_once(st, dx, dy, dw, dh, overlayOnly,
+				overlaysSnapshot, overlayCountSnapshot);
 		} else {
 			/*
 			 * On an idle desktop (zero 2D/overlay damage), probe the control
@@ -625,7 +639,7 @@ present_thread_entry(void* arg)
 			}
 			pthread_mutex_unlock(&st->ipc_lock);
 			if (deadPipe && w > 0 && h > 0)
-				present_once(st, 0, 0, w, h, false);
+				present_once(st, 0, 0, w, h, false, NULL, 0);
 		}
 	}
 
@@ -1825,7 +1839,7 @@ venus_get_layer_capabilities(renku_acc_layer_capabilities* caps)
 	caps->max_layers = VENUS_KMS_MAX_OVERLAYS;
 	/* Clip regions are not yet supported on the KMS wire; advertise honestly. */
 	caps->flags = RENKU_ACC_LAYER_CAP_ALPHA | RENKU_ACC_LAYER_CAP_SCALING
-		| RENKU_ACC_LAYER_CAP_UNDERLAY;
+		| RENKU_ACC_LAYER_CAP_UNDERLAY | RENKU_ACC_LAYER_CAP_DEFER_PRESENT;
 	return B_OK;
 }
 
@@ -1864,6 +1878,7 @@ venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 
 	struct venus_layer_input inputs[VENUS_KMS_MAX_OVERLAYS];
 	memset(inputs, 0, sizeof(inputs));
+	bool deferPresent = false;
 	for (uint32 i = 0; i < count; i++) {
 		if (layers == NULL || layers[i].size < sizeof(renku_acc_layer))
 			return B_BAD_VALUE;
@@ -1882,7 +1897,10 @@ venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 		inputs[i].destination.bottom = layers[i].destination.bottom;
 		inputs[i].z_order = layers[i].z_order;
 		inputs[i].alpha = layers[i].alpha;
-		inputs[i].flags = layers[i].flags;
+		if (venus_layer_extract_defer_present(layers[i].flags,
+				&inputs[i].flags)) {
+			deferPresent = true;
+		}
 		inputs[i].owner_ch = 0;
 	}
 
@@ -1904,12 +1922,13 @@ venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 		memcpy(st->overlays, mapped,
 			mappedCount * sizeof(struct venus_kms_overlay_rect));
 	}
-	st->overlays_dirty = true;
+	st->overlays_dirty = !deferPresent;
 	uint64 seq = st->present.sequence;
 	sem_id wakeSem = st->present_sem;
 	pthread_mutex_unlock(&st->state_lock);
 
-	wake_present_thread(wakeSem);
+	if (!deferPresent)
+		wake_present_thread(wakeSem);
 
 	if (_sequence != NULL)
 		*_sequence = seq;
