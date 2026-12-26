@@ -4267,6 +4267,11 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			if (g->loopback || g->allow_legacy_vk)
 				rsp.server_features |= VENUS_FEAT_PRESENT_BLIT;
 
+			/* If the out-of-process VA-API worker previously died (e.g. OOM or
+			 * driver fault), attempt a rate-limited respawn on HELLO so clients
+			 * see VIDEO_DECODE / VIDEO_ENCODE / KMS_CAPTURE restored. */
+			(void)guestd_video_ensure_worker(g);
+
 			if (g->virgl.active)
 				rsp.server_features |= VENUS_FEAT_VIRGL_VENUS;
 			if (g->vk_ready) {

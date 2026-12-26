@@ -292,6 +292,10 @@ run_mode_c() {
 		"$REPO_ROOT/tests/venus_video_worker_respawn_test.c" \
 		"$REPO_ROOT/lib/venus/venus_client.c" \
 		-o "$out/venus_video_worker_respawn_test" -lpthread -lm
+	build_c venus_vaapi_enc_policy_test \
+		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
+		"$REPO_ROOT/tests/venus_vaapi_enc_policy_test.c" \
+		-o "$out/venus_vaapi_enc_policy_test"
 	build_c venus_guestd_blob_import_test \
 		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
 		"$REPO_ROOT/tests/venus_guestd_blob_import_test.c" \
@@ -361,7 +365,7 @@ run_mode_c() {
 	local asan_noleak="detect_leaks=0:halt_on_error=1:abort_on_error=0"
 
 	# Existing pure-logic & unit regression tests (strict LSan)
-	for t in venus_boot_probe_test venus_audio_route_test venus_display_logic_test; do
+	for t in venus_boot_probe_test venus_audio_route_test venus_display_logic_test venus_vaapi_enc_policy_test; do
 		run_c_step "$t" 0 env ASAN_OPTIONS="$asan_strict" UBSAN_OPTIONS="$ubsan_opts" "$out/$t"
 	done
 

@@ -299,11 +299,10 @@ guestd_video_kill_worker_reason(struct guestd_state *g, const char *reason,
 	pid_t old_pid = v->worker_pid;
 	int st = 0;
 	bool reaped = false;
-	bool was_dead_before_kill = false;
+	bool sent_sigkill = false;
 
 	if (old_pid > 0 && waitpid(old_pid, &st, WNOHANG) == old_pid) {
 		reaped = true;
-		was_dead_before_kill = true;
 	}
 
 	if (v->worker_fd >= 0) {
@@ -328,6 +327,7 @@ guestd_video_kill_worker_reason(struct guestd_state *g, const char *reason,
 			}
 		}
 		if (!reaped) {
+			sent_sigkill = true;
 			kill(old_pid, SIGKILL);
 			if (waitpid(old_pid, &st, 0) == old_pid)
 				reaped = true;
@@ -340,7 +340,7 @@ guestd_video_kill_worker_reason(struct guestd_state *g, const char *reason,
 			fprintf(stderr,
 				"venus_guestd: video worker pid=%d died (%s op=%u rc=%d signal=%d%s)\n",
 				(int)old_pid, reason, op, rpc_rc, WTERMSIG(st),
-				was_dead_before_kill ? "" : " forced");
+				sent_sigkill ? " forced" : "");
 		} else if (reaped && WIFEXITED(st)) {
 			fprintf(stderr,
 				"venus_guestd: video worker pid=%d died (%s op=%u rc=%d exit=%d)\n",
@@ -1506,7 +1506,7 @@ guestd_handle_video_enc_query_caps(struct guestd_state *g,
 	rsp_hdr.request_id = req->request_id;
 	rsp_hdr.ctx_id = req->ctx_id;
 
-	if (g->video != NULL && g->video->worker_alive && g->video->enc_supported) {
+	if (guestd_video_ensure_worker(g) && g->video->enc_supported) {
 		rsp.hw_backend = g->video->enc_caps.hw_backend;
 		rsp.codec_mask = g->video->enc_caps.codec_mask;
 		rsp.max_width = g->video->enc_caps.max_width;
@@ -1566,7 +1566,7 @@ guestd_handle_video_enc_session_create(struct guestd_state *g,
 		}
 	}
 
-	if (g->video == NULL || !g->video->worker_alive || !g->video->enc_supported) {
+	if (!guestd_video_ensure_worker(g) || !g->video->enc_supported) {
 		rsp_hdr.status = VENUS_ERR_NOTSUP;
 		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 		return;
@@ -1984,7 +1984,22 @@ guestd_handle_video_enc_encode(struct guestd_state *g,
 	}
 
 	if (update_slot_gen && exp_slot < KMS_DMABUF_SLOTS) {
-		if (actual_src_w != s->src_width || actual_src_h != s->src_height) {
+		bool reset_slots = (actual_src_w != s->src_width || actual_src_h != s->src_height) ||
+			(s->sent_slot_gen[exp_slot] != 0 && s->sent_slot_gen[exp_slot] != exp_gen);
+		if (!reset_slots && exp_gen != 0) {
+			for (uint32_t i = 0; i < KMS_DMABUF_SLOTS; i++) {
+				if (s->sent_slot_gen[i] != 0) {
+					uint32_t fwd = exp_gen - s->sent_slot_gen[i];
+					uint32_t rev = s->sent_slot_gen[i] - exp_gen;
+					uint32_t dist = (fwd < rev) ? fwd : rev;
+					if (dist >= KMS_DMABUF_SLOTS) {
+						reset_slots = true;
+						break;
+					}
+				}
+			}
+		}
+		if (reset_slots) {
 			memset(s->sent_slot_gen, 0, sizeof(s->sent_slot_gen));
 			s->src_width = actual_src_w;
 			s->src_height = actual_src_h;

@@ -45,9 +45,10 @@
 
 #include <graphics/venus/venus_protocol.h>
 #include "venus_vaapi_abi.h"
+#include "venus_vaapi_policy.h"
 
 #define VAAPI_VPP_SLOTS		2U
-#define VAAPI_ENC_IMPORT_SLOTS	4U
+#define VAAPI_ENC_IMPORT_SLOTS	VENUS_VAAPI_ENC_IMPORT_SLOTS
 
 struct vaapi_ctx {
 	int drm_fd;
@@ -1116,16 +1117,6 @@ venus_vaapi_session_destroy(void *ctx, void *sess)
 /* Hardware VA-API Video Encoder & Zero-Copy KMS DMA-BUF Capture              */
 /* -------------------------------------------------------------------------- */
 
-struct vaapi_enc_import_slot {
-	VASurfaceID surf;
-	uint32_t generation;
-	uint32_t width;
-	uint32_t height;
-	uint32_t drm_fourcc;
-	uint64_t drm_modifier;
-	bool valid;
-};
-
 struct vaapi_enc_session {
 	struct vaapi_ctx *owner;
 	AVCodecContext *avctx;
@@ -1160,7 +1151,7 @@ struct vaapi_enc_session {
 	bool vpp_failed;
 
 	/* Cached ping-pong KMS DMA-BUF imported VASurfaceIDs */
-	struct vaapi_enc_import_slot imports[VAAPI_ENC_IMPORT_SLOTS];
+	struct venus_vaapi_dmabuf_import_slot imports[VAAPI_ENC_IMPORT_SLOTS];
 
 	/* Cached SHM upload staging surface + image */
 	VASurfaceID shm_surf;
@@ -1269,7 +1260,10 @@ enc_vpp_convert(struct vaapi_enc_session *s, VASurfaceID src_surf,
 		: VAProcColorStandardNone;
 	param.output_color_standard = (s->enc_w >= 1280U || s->enc_h >= 720U)
 		? VAProcColorStandardBT709 : VAProcColorStandardBT601;
-	param.filter_flags = (src_w == s->enc_w && src_h == s->enc_h)
+	struct venus_vaapi_enc_rc_params rc;
+	venus_vaapi_compute_enc_rc_params(s->owner->caps.driver_name,
+		s->bitrate_kbps, s->flags, src_w, src_h, s->enc_w, s->enc_h, &rc);
+	param.filter_flags = rc.use_fast_vpp_scale
 		? VA_FILTER_SCALING_FAST : VA_FILTER_SCALING_HQ;
 
 	VABufferID param_buf = VA_INVALID_ID;
@@ -1291,18 +1285,23 @@ enc_vpp_convert(struct vaapi_enc_session *s, VASurfaceID src_surf,
 }
 
 static void
+enc_destroy_surface_cb(void *user, uint32_t surface_id)
+{
+	VADisplay dpy = (VADisplay)user;
+	VASurfaceID surf = (VASurfaceID)surface_id;
+	if (dpy != NULL && surf != VA_INVALID_SURFACE) {
+		(void)vaSyncSurface(dpy, surf);
+		vaDestroySurfaces(dpy, &surf, 1);
+	}
+}
+
+static void
 enc_imports_destroy_all(struct vaapi_enc_session *s)
 {
 	if (s == NULL || s->owner == NULL || s->owner->va_dpy == NULL)
 		return;
-	VADisplay dpy = s->owner->va_dpy;
-	for (uint32_t i = 0; i < VAAPI_ENC_IMPORT_SLOTS; i++) {
-		if (s->imports[i].valid && s->imports[i].surf != VA_INVALID_SURFACE) {
-			vaDestroySurfaces(dpy, &s->imports[i].surf, 1);
-		}
-		memset(&s->imports[i], 0, sizeof(s->imports[i]));
-		s->imports[i].surf = VA_INVALID_SURFACE;
-	}
+	venus_vaapi_dmabuf_cache_clear(s->imports, VA_INVALID_SURFACE,
+		enc_destroy_surface_cb, s->owner->va_dpy);
 }
 
 static void
@@ -1452,32 +1451,30 @@ enc_import_dmabuf(struct vaapi_enc_session *s,
 	     plane_bytes > (uint64_t)(dmabuf->size - dmabuf->offset)))
 		return false;
 
-	/* Invalidate all stale import slots if scanout dimensions changed (e.g. modeset) */
-	for (uint32_t i = 0; i < VAAPI_ENC_IMPORT_SLOTS; i++) {
-		if (s->imports[i].valid &&
-		    (s->imports[i].width != dmabuf->width ||
-		     s->imports[i].height != dmabuf->height)) {
-			enc_imports_destroy_all(s);
-			break;
-		}
-	}
+	/* Invalidate all stale import slots across modesets (dimension, format,
+	 * modifier, or generation batch changes) so old scanout BOs are released. */
+	VADisplay dpy = s->owner->va_dpy;
+	venus_vaapi_dmabuf_cache_invalidate_stale(s->imports, VA_INVALID_SURFACE,
+		dmabuf->slot, dmabuf->width, dmabuf->height,
+		dmabuf->drm_fourcc, dmabuf->drm_modifier,
+		dmabuf->generation, dmabuf->dmabuf_fd >= 0,
+		enc_destroy_surface_cb, dpy);
 
-	struct vaapi_enc_import_slot *imp = &s->imports[dmabuf->slot];
+	struct venus_vaapi_dmabuf_import_slot *imp = &s->imports[dmabuf->slot];
 	if (dmabuf->dmabuf_fd < 0) {
-		if (imp->valid && imp->surf != VA_INVALID_SURFACE &&
+		if (imp->valid && imp->surface_id != VA_INVALID_SURFACE &&
 		    imp->generation == dmabuf->generation &&
 		    imp->width == dmabuf->width &&
 		    imp->height == dmabuf->height) {
-			*out_surf = imp->surf;
+			*out_surf = (VASurfaceID)imp->surface_id;
 			return true;
 		}
 		return false;
 	}
 
-	VADisplay dpy = s->owner->va_dpy;
-	if (imp->valid && imp->surf != VA_INVALID_SURFACE) {
-		vaDestroySurfaces(dpy, &imp->surf, 1);
-		imp->surf = VA_INVALID_SURFACE;
+	if (imp->valid && imp->surface_id != VA_INVALID_SURFACE) {
+		enc_destroy_surface_cb(dpy, imp->surface_id);
+		imp->surface_id = VA_INVALID_SURFACE;
 		imp->valid = false;
 	}
 
@@ -1533,7 +1530,7 @@ enc_import_dmabuf(struct vaapi_enc_session *s,
 	    &surf, 1, attribs, 2) != VA_STATUS_SUCCESS || surf == VA_INVALID_SURFACE)
 		return false;
 
-	imp->surf = surf;
+	imp->surface_id = (uint32_t)surf;
 	imp->generation = dmabuf->generation;
 	imp->width = dmabuf->width;
 	imp->height = dmabuf->height;
@@ -1570,12 +1567,9 @@ enc_open_avctx_params(struct vaapi_enc_session *s, uint32_t bitrate_kbps,
 		default_gop = 10000ULL;
 	uint32_t gop = (gop_size > 0) ? gop_size : (uint32_t)default_gop;
 
-	int64_t bit_rate = (int64_t)bitrate_kbps * 1000LL;
-	int64_t vbv_buf = bit_rate / 2LL;
-	if (vbv_buf < 16384LL)
-		vbv_buf = 16384LL;
-	if (vbv_buf > INT32_MAX)
-		vbv_buf = INT32_MAX;
+	struct venus_vaapi_enc_rc_params rc;
+	venus_vaapi_compute_enc_rc_params(c->caps.driver_name, bitrate_kbps, flags,
+		s->src_w, s->src_h, s->enc_w, s->enc_h, &rc);
 
 	if (c->hw_device_ctx != NULL &&
 	    (c->enc_caps.codec_mask & VENUS_VIDEO_CODEC_BIT(s->codec)) != 0) {
@@ -1594,7 +1588,7 @@ enc_open_avctx_params(struct vaapi_enc_session *s, uint32_t bitrate_kbps,
 			fctx->sw_format = AV_PIX_FMT_NV12;
 			fctx->width = (int)s->enc_w;
 			fctx->height = (int)s->enc_h;
-			fctx->initial_pool_size = 8;
+			fctx->initial_pool_size = (int)rc.hw_frames_pool_size;
 			if (av_hwframe_ctx_init(s->hw_frames_ctx) < 0) {
 				av_buffer_unref(&s->hw_frames_ctx);
 				return false;
@@ -1616,9 +1610,14 @@ enc_open_avctx_params(struct vaapi_enc_session *s, uint32_t bitrate_kbps,
 			avctx->pix_fmt = AV_PIX_FMT_VAAPI;
 			avctx->max_b_frames = 0;
 			avctx->gop_size = (int)gop;
-			avctx->bit_rate = bit_rate;
-			avctx->rc_max_rate = bit_rate;
-			avctx->rc_buffer_size = (int)vbv_buf;
+			avctx->bit_rate = rc.bit_rate;
+			avctx->rc_max_rate = rc.rc_max_rate;
+			avctx->rc_buffer_size = rc.rc_buffer_size;
+			avctx->rc_initial_buffer_occupancy = rc.rc_initial_buffer_occupancy;
+			if (rc.qmin > 0)
+				avctx->qmin = rc.qmin;
+			if (rc.qmax > 0)
+				avctx->qmax = rc.qmax;
 			/* Keep AV_CODEC_FLAG_GLOBAL_HEADER unset so SPS/PPS emit in-band on every IDR */
 			avctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
 			avctx->hw_frames_ctx = av_buffer_ref(s->hw_frames_ctx);
@@ -1629,7 +1628,7 @@ enc_open_avctx_params(struct vaapi_enc_session *s, uint32_t bitrate_kbps,
 
 			(void)av_opt_set(avctx->priv_data, "async_depth", "1", 0);
 			(void)av_opt_set(avctx->priv_data, "rc_mode",
-				(flags & VENUS_VIDEO_ENC_FLAG_LOW_LATENCY) ? "CBR" : "VBR", 0);
+				rc.use_vbr ? "VBR" : "CBR", 0);
 			(void)av_opt_set(avctx->priv_data, "aud", "0", 0);
 			if (try_lp)
 				(void)av_opt_set(avctx->priv_data, "low_power", "1", 0);
@@ -1662,9 +1661,9 @@ enc_open_avctx_params(struct vaapi_enc_session *s, uint32_t bitrate_kbps,
 	avctx->pix_fmt = AV_PIX_FMT_YUV420P;
 	avctx->max_b_frames = 0;
 	avctx->gop_size = (int)gop;
-	avctx->bit_rate = bit_rate;
-	avctx->rc_max_rate = bit_rate;
-	avctx->rc_buffer_size = (int)vbv_buf;
+	avctx->bit_rate = rc.bit_rate;
+	avctx->rc_max_rate = rc.rc_max_rate;
+	avctx->rc_buffer_size = rc.rc_buffer_size;
 	avctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
 	(void)av_opt_set(avctx->priv_data, "preset", "ultrafast", 0);
 	(void)av_opt_set(avctx->priv_data, "tune", "zerolatency", 0);
@@ -1807,7 +1806,7 @@ venus_vaapi_enc_session_create(void *ctx,
 	s->vpp_ctx = VA_INVALID_ID;
 	s->shm_surf = VA_INVALID_SURFACE;
 	for (uint32_t i = 0; i < VAAPI_ENC_IMPORT_SLOTS; i++)
-		s->imports[i].surf = VA_INVALID_SURFACE;
+		s->imports[i].surface_id = VA_INVALID_SURFACE;
 
 	s->pkt = av_packet_alloc();
 	s->hw_frame = av_frame_alloc();
@@ -1866,14 +1865,20 @@ venus_vaapi_enc_session_reconfig(void *ctx, void *sess,
 	    new_fps_den > 10000U || new_gop > 10000U)
 		return VENUS_ERR_INVALID;
 
+	/* Free existing encoder context before opening the replacement so
+	 * recon_frames and driver MFC/VME GEM buffers are not doubled in RAM. */
+	if (s->avctx != NULL)
+		avcodec_free_context(&s->avctx);
+
 	AVCodecContext *new_avctx = NULL;
 	bool new_use_vaapi = false;
 	if (!enc_open_avctx_params(s, new_bitrate, new_fps_num, new_fps_den,
-	    new_gop, new_flags, &new_avctx, &new_use_vaapi))
+	    new_gop, new_flags, &new_avctx, &new_use_vaapi)) {
+		/* Best-effort rollback to previous parameters so session remains usable */
+		(void)enc_open_avctx(s);
 		return VENUS_ERR_IO;
+	}
 
-	if (s->avctx != NULL)
-		avcodec_free_context(&s->avctx);
 	s->avctx = new_avctx;
 	s->use_vaapi = new_use_vaapi;
 	s->bitrate_kbps = new_bitrate;

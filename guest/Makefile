@@ -18,7 +18,7 @@ VAAPI_LIBS = $(shell pkg-config --libs $(VAAPI_PKGS) 2>/dev/null || echo "-lavco
 venus_guestd: venus_guestd.c $(wildcard venus_*.h) $(VENUS_HEADERS)
 	$(CC) $(CFLAGS) -o $@ venus_guestd.c $(LDFLAGS)
 
-libvenus_vaapi.so: venus_vaapi_helper.c venus_vaapi_abi.h $(VENUS_HEADERS)
+libvenus_vaapi.so: venus_vaapi_helper.c venus_vaapi_abi.h venus_vaapi_policy.h $(VENUS_HEADERS)
 	$(CC) -O2 -Wall -Wextra -std=c11 -I../include -march=x86-64 -mno-avx -mno-avx2 -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -shared -fPIC -fvisibility=hidden $(VAAPI_CFLAGS) -o $@ venus_vaapi_helper.c -Wl,-z,relro,-z,now $(VAAPI_LIBS)
 
 libvenus_sync_hook.so: venus_sync_hook.c

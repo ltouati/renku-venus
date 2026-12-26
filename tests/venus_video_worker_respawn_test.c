@@ -103,13 +103,9 @@ do_decode_once(struct venus_client *c, uint32_t sess_id,
 	return venus_client_video_decode(c, &cmd, out_rsp);
 }
 
-int
-main(int argc, char **argv)
+static void
+test_decode_worker_respawn(const char *guestd_bin, const char *vaapi_shim)
 {
-	alarm(30);
-	const char *guestd_bin = (argc > 1) ? argv[1] : "./guest/venus_guestd";
-	const char *vaapi_shim = (argc > 2) ? argv[2] : "/tmp/libvenus_test_vaapi_shim.so";
-
 	char sock_path[96], log_path[96];
 	snprintf(sock_path, sizeof(sock_path), "/tmp/venus_vid_respawn_%d.sock", (int)getpid());
 	snprintf(log_path, sizeof(log_path), "/tmp/venus_vid_respawn_%d.log", (int)getpid());
@@ -117,7 +113,7 @@ main(int argc, char **argv)
 	pid_t pid = spawn_guestd(guestd_bin, vaapi_shim, sock_path, log_path);
 	CHECK(pid > 0, "fork venus_guestd");
 	if (pid <= 0)
-		return 1;
+		return;
 
 	struct venus_client *c = NULL;
 	int rc = -1;
@@ -130,7 +126,7 @@ main(int argc, char **argv)
 	CHECK(rc == 0 && c != NULL, "connect to guestd rc=%d", rc);
 	if (c == NULL) {
 		stop_guestd(pid, sock_path, log_path);
-		return 1;
+		return;
 	}
 
 	/* 1. Initial caps must report H.264 active */
@@ -218,9 +214,156 @@ main(int argc, char **argv)
 	venus_client_blob_destroy(c, 0, &in_blob);
 	venus_client_disconnect(c);
 	stop_guestd(pid, sock_path, log_path);
+}
+
+static void
+test_encode_worker_respawn(const char *guestd_bin, const char *vaapi_shim)
+{
+	char sock_path[96], log_path[96];
+	snprintf(sock_path, sizeof(sock_path), "/tmp/venus_venc_respawn_%d.sock", (int)getpid());
+	snprintf(log_path, sizeof(log_path), "/tmp/venus_venc_respawn_%d.log", (int)getpid());
+
+	pid_t pid = spawn_guestd(guestd_bin, vaapi_shim, sock_path, log_path);
+	CHECK(pid > 0, "fork venus_guestd for encode respawn");
+	if (pid <= 0)
+		return;
+
+	struct venus_client *c = NULL;
+	int rc = -1;
+	for (int i = 0; i < 100; i++) {
+		rc = venus_client_connect(sock_path, "venc-respawn-1", &c);
+		if (rc == 0 && c != NULL)
+			break;
+		usleep(20000);
+	}
+	CHECK(rc == 0 && c != NULL, "connect to guestd for encode respawn rc=%d", rc);
+	if (c == NULL) {
+		stop_guestd(pid, sock_path, log_path);
+		return;
+	}
+
+	const struct venus_rsp_hello *hi = venus_client_info(c);
+	CHECK(hi != NULL && (hi->server_features & VENUS_FEAT_VIDEO_ENCODE) != 0 &&
+		(hi->server_features & VENUS_FEAT_KMS_CAPTURE) != 0,
+		"initial HELLO must advertise VIDEO_ENCODE and KMS_CAPTURE (feats=0x%x)",
+		hi ? hi->server_features : 0U);
+
+	struct venus_blob in_blob = {0}, out_blob = {0};
+	CHECK(venus_client_blob_create(c, 0, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 64 * 64 * 4, &in_blob) == 0, "alloc enc in_blob");
+	CHECK(venus_client_blob_create(c, 0, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 65536, &out_blob) == 0, "alloc enc out_blob");
+	memset(in_blob.host_ptr, 0x55, 64 * 64 * 4);
+
+	/* 1. Create encode session and kill worker during op=9 (VENUS_CMD_VIDEO_ENC_ENCODE) */
+	struct venus_cmd_video_enc_session_create ec;
+	struct venus_rsp_video_enc_session_create er;
+	memset(&ec, 0, sizeof(ec));
+	memset(&er, 0, sizeof(er));
+	ec.codec = VENUS_VIDEO_CODEC_H264;
+	ec.src_width = 64;
+	ec.src_height = 64;
+	ec.enc_width = 64;
+	ec.enc_height = 64;
+	ec.in_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+	ec.bitrate_kbps = 2000;
+	ec.fps_num = 60;
+	ec.fps_den = 1;
+	ec.gop_size = 60;
+	rc = venus_client_video_enc_session_create(c, &ec, &er);
+	CHECK(rc == 0 && er.session_id != 0, "create enc session 1 rc=%d sid=%u", rc, er.session_id);
+
+	struct venus_cmd_video_enc_encode enc_cmd;
+	struct venus_rsp_video_enc_encode enc_rsp;
+	memset(&enc_cmd, 0, sizeof(enc_cmd));
+	memset(&enc_rsp, 0, sizeof(enc_rsp));
+	enc_cmd.session_id = er.session_id;
+	enc_cmd.in_shm_offset = in_blob.shm_offset;
+	enc_cmd.in_shm_size = 64 * 64 * 4;
+	enc_cmd.in_stride = 64 * 4;
+	enc_cmd.out_shm_offset = out_blob.shm_offset;
+	enc_cmd.out_shm_size = 65536;
+	enc_cmd.pts = TEST_VAAPI_CRASH_PTS;
+	rc = venus_client_video_enc_encode(c, &enc_cmd, &enc_rsp);
+	CHECK(rc == VENUS_ERR_IO, "crash encode expected VENUS_ERR_IO, got %d", rc);
+
+	/* 2. A newly connecting client (HELLO) must trigger respawn and see VIDEO_ENCODE + KMS_CAPTURE */
+	struct venus_client *c2 = NULL;
+	rc = venus_client_connect(sock_path, "venc-respawn-2", &c2);
+	CHECK(rc == 0 && c2 != NULL, "reconnect after encode crash rc=%d", rc);
+	if (c2 != NULL) {
+		const struct venus_rsp_hello *hi2 = venus_client_info(c2);
+		CHECK(hi2 != NULL && (hi2->server_features & VENUS_FEAT_VIDEO_ENCODE) != 0 &&
+			(hi2->server_features & VENUS_FEAT_KMS_CAPTURE) != 0,
+			"post-crash HELLO must respawn worker and restore VIDEO_ENCODE|KMS_CAPTURE (feats=0x%x)",
+			hi2 ? hi2->server_features : 0U);
+		venus_client_disconnect(c2);
+	}
+
+	/* 3. Crash again, then verify ENC_QUERY_CAPS alone respawns the worker */
+	memset(&er, 0, sizeof(er));
+	rc = venus_client_video_enc_session_create(c, &ec, &er);
+	CHECK(rc == 0 && er.session_id != 0, "create enc session 2 rc=%d sid=%u", rc, er.session_id);
+	if (rc == 0 && er.session_id != 0) {
+		enc_cmd.session_id = er.session_id;
+		enc_cmd.pts = TEST_VAAPI_CRASH_PTS;
+		memset(&enc_rsp, 0, sizeof(enc_rsp));
+		rc = venus_client_video_enc_encode(c, &enc_cmd, &enc_rsp);
+		CHECK(rc == VENUS_ERR_IO, "crash encode 2 expected VENUS_ERR_IO, got %d", rc);
+	}
+
+	struct venus_rsp_video_enc_query_caps ecaps;
+	memset(&ecaps, 0, sizeof(ecaps));
+	rc = venus_client_video_enc_query_caps(c, &ecaps);
+	CHECK(rc == 0 && (ecaps.codec_mask & VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_H264)) != 0,
+		"post-crash ENC_QUERY_CAPS must respawn worker and restore H264 (rc=%d mask=0x%x)",
+		rc, ecaps.codec_mask);
+
+	/* 4. Crash a third time, then verify ENC_SESSION_CREATE directly respawns and encodes */
+	memset(&er, 0, sizeof(er));
+	rc = venus_client_video_enc_session_create(c, &ec, &er);
+	CHECK(rc == 0 && er.session_id != 0, "create enc session 3 rc=%d sid=%u", rc, er.session_id);
+	if (rc == 0 && er.session_id != 0) {
+		enc_cmd.session_id = er.session_id;
+		enc_cmd.pts = TEST_VAAPI_CRASH_PTS;
+		memset(&enc_rsp, 0, sizeof(enc_rsp));
+		(void)venus_client_video_enc_encode(c, &enc_cmd, &enc_rsp);
+	}
+
+	memset(&er, 0, sizeof(er));
+	rc = venus_client_video_enc_session_create(c, &ec, &er);
+	CHECK(rc == 0 && er.session_id != 0,
+		"post-crash ENC_SESSION_CREATE must respawn worker (rc=%d sid=%u)", rc, er.session_id);
+	if (rc == 0 && er.session_id != 0) {
+		enc_cmd.session_id = er.session_id;
+		enc_cmd.pts = 2000;
+		memset(&enc_rsp, 0, sizeof(enc_rsp));
+		rc = venus_client_video_enc_encode(c, &enc_cmd, &enc_rsp);
+		CHECK(rc == 0 && enc_rsp.encode_status == VENUS_VIDEO_ENC_STATUS_PACKET_READY &&
+			enc_rsp.packet_bytes > 0,
+			"post-respawn encode expected PACKET_READY (rc=%d status=%u bytes=%u)",
+			rc, enc_rsp.encode_status, enc_rsp.packet_bytes);
+		(void)venus_client_video_enc_session_destroy(c, er.session_id);
+	}
+
+	venus_client_blob_destroy(c, 0, &out_blob);
+	venus_client_blob_destroy(c, 0, &in_blob);
+	venus_client_disconnect(c);
+	stop_guestd(pid, sock_path, log_path);
+}
+
+int
+main(int argc, char **argv)
+{
+	alarm(60);
+	const char *guestd_bin = (argc > 1) ? argv[1] : "./guest/venus_guestd";
+	const char *vaapi_shim = (argc > 2) ? argv[2] : "/tmp/libvenus_test_vaapi_shim.so";
+
+	test_decode_worker_respawn(guestd_bin, vaapi_shim);
+	test_encode_worker_respawn(guestd_bin, vaapi_shim);
 
 	if (g_failures == 0) {
-		printf("PASS: video worker crash logging, respawn, and circuit breaker passed\n");
+		printf("PASS: video worker crash logging, decode+encode respawn, and circuit breaker passed\n");
 		return 0;
 	}
 	fprintf(stderr, "FAILED: %d assertion(s) failed\n", g_failures);
