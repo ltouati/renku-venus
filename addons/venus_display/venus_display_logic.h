@@ -626,6 +626,39 @@ venus_capture_resolve_source(uint32_t req_size, size_t v1_size, size_t v2_size,
 }
 
 static inline bool
+venus_capture_resolve_layer(uint32_t req_size, size_t v3_size,
+	uint64_t layer_buffer, uint32_t layer_flags,
+	uint32_t req_width, uint32_t req_height,
+	const struct venus_owner_cache* cache,
+	uint32_t* out_token, uint32_t* out_owner_ch, uint32_t* out_wire_flags)
+{
+	if (cache == NULL || out_token == NULL || out_owner_ch == NULL
+		|| out_wire_flags == NULL) {
+		return false;
+	}
+	if ((size_t)req_size < v3_size)
+		return false;
+	if (layer_buffer == 0ULL || layer_buffer > 0xFFFFFFFFULL)
+		return false;
+	if (req_width == 0U || req_height == 0U
+		|| req_width > 4096U || req_height > 4096U) {
+		return false;
+	}
+	uint32_t tok = (uint32_t)layer_buffer;
+	uint32_t ch = venus_owner_cache_get(cache, tok);
+	if (ch == 0U)
+		return false;
+
+	uint32_t wf = VENUS_KMS_CAPTURE_SCANOUT_TOKEN;
+	if ((layer_flags & (1U << 3)) != 0U)
+		wf |= VENUS_KMS_CAPTURE_FORMAT_RGBA8888;
+	*out_token = tok;
+	*out_owner_ch = ch;
+	*out_wire_flags = wf;
+	return true;
+}
+
+static inline bool
 venus_copy_capture_subrect(void* dst, uint32_t dst_stride,
 	const void* src, uint32_t src_stride, uint32_t src_w, uint32_t src_h,
 	uint32_t x, uint32_t y, uint32_t w, uint32_t h)

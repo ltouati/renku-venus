@@ -1899,7 +1899,8 @@ venus_get_layer_capabilities(renku_acc_layer_capabilities* caps)
 	caps->max_layers = VENUS_KMS_MAX_OVERLAYS;
 	/* Clip regions are not yet supported on the KMS wire; advertise honestly. */
 	caps->flags = RENKU_ACC_LAYER_CAP_ALPHA | RENKU_ACC_LAYER_CAP_SCALING
-		| RENKU_ACC_LAYER_CAP_UNDERLAY | RENKU_ACC_LAYER_CAP_DEFER_PRESENT;
+		| RENKU_ACC_LAYER_CAP_UNDERLAY | RENKU_ACC_LAYER_CAP_DEFER_PRESENT
+		| RENKU_ACC_LAYER_CAP_CAPTURE;
 	return B_OK;
 }
 
@@ -2013,8 +2014,80 @@ venus_capture_frame(const renku_acc_capture_request* request)
 		return B_BAD_VALUE;
 	}
 
+	/* v3 fast-path: capture a specific 3D hardware layer (e.g. Chrome DMA-BUF
+	 * or GPUI scanout) GPU-scaled directly to request->width x request->height
+	 * without touching the display compositor or VSync scanout. */
+	if (request->size >= sizeof(renku_acc_capture_request)
+		&& request->layer_buffer != 0ULL) {
+		pthread_mutex_lock(&st->ipc_lock);
+		if (st->client == NULL) {
+			pthread_mutex_unlock(&st->ipc_lock);
+			return B_NO_INIT;
+		}
+		bool suspendedLayer = false;
+		bool disconnectedLayer = false;
+		uint32_t tok = 0U, ownerCh = 0U, wireFlags = 0U;
+		bool validLayer = false;
+		pthread_mutex_lock(&st->state_lock);
+		suspendedLayer = st->suspended;
+		disconnectedLayer = st->reconnect.disconnected;
+		if (!suspendedLayer && !disconnectedLayer) {
+			validLayer = venus_capture_resolve_layer(request->size,
+				sizeof(renku_acc_capture_request), request->layer_buffer,
+				request->layer_flags, request->width, request->height,
+				&st->owner_cache, &tok, &ownerCh, &wireFlags);
+		}
+		pthread_mutex_unlock(&st->state_lock);
+
+		if (suspendedLayer) {
+			pthread_mutex_unlock(&st->ipc_lock);
+			return B_BUSY;
+		}
+		if (disconnectedLayer) {
+			pthread_mutex_unlock(&st->ipc_lock);
+			return B_ERROR;
+		}
+		if (!validLayer) {
+			pthread_mutex_unlock(&st->ipc_lock);
+			return B_BAD_VALUE;
+		}
+
+		uint32_t lRowBytes = request->width * 4U;
+		uint64_t lNeeded = (uint64_t)lRowBytes * (uint64_t)request->height;
+		if (!ensure_capture_blob_ipc_locked(st, lNeeded)) {
+			pthread_mutex_unlock(&st->ipc_lock);
+			return B_NO_MEMORY;
+		}
+
+		struct venus_cmd_kms_capture_frame lcmd;
+		struct venus_rsp_kms_capture_frame lrsp;
+		memset(&lcmd, 0, sizeof(lcmd));
+		memset(&lrsp, 0, sizeof(lrsp));
+		lcmd.output_id = ownerCh;
+		lcmd.width = request->width;
+		lcmd.height = request->height;
+		lcmd.stride = lRowBytes;
+		lcmd.dst_shm_offset = st->capture_blob.shm_offset;
+		lcmd.flags = wireFlags;
+		lcmd.reserved = tok;
+
+		int lrc = venus_client_kms_capture_frame(st->client, &lcmd, &lrsp);
+		if (lrc == 0 && lrsp.width == request->width
+			&& lrsp.height == request->height
+			&& lrsp.bytes_written >= lNeeded) {
+			bool copied = venus_copy_capture_subrect(request->buffer,
+				request->bytes_per_row, st->capture_blob.host_ptr, lRowBytes,
+				request->width, request->height, 0U, 0U,
+				request->width, request->height);
+			pthread_mutex_unlock(&st->ipc_lock);
+			return copied ? B_OK : B_BAD_VALUE;
+		}
+		pthread_mutex_unlock(&st->ipc_lock);
+		return B_ERROR;
+	}
+
 	struct venus_rect16 srcRect = { 0, 0, 0, 0 };
-	if (request->size >= sizeof(renku_acc_capture_request)) {
+	if (request->size >= RENKU_ACC_CAPTURE_REQUEST_V2_SIZE) {
 		srcRect.left = request->source.left;
 		srcRect.top = request->source.top;
 		srcRect.right = request->source.right;
@@ -2054,7 +2127,7 @@ venus_capture_frame(const renku_acc_capture_request* request)
 	if (!suspended) {
 		srcValid = venus_capture_resolve_source(request->size,
 			RENKU_ACC_CAPTURE_REQUEST_V1_SIZE,
-			sizeof(renku_acc_capture_request), request->width,
+			RENKU_ACC_CAPTURE_REQUEST_V2_SIZE, request->width,
 			request->height, srcRect, curW, curH,
 			&capX, &capY, &capW, &capH);
 		if (srcValid && st->desktop_resource_id != 0

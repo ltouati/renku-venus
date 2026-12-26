@@ -749,6 +749,42 @@ test_capture_subrect_resolution_and_copy(void)
 	CHECK(!venus_copy_capture_subrect(src, 32, src, 32, 8, 8, 0, 0, 8, 8));
 }
 
+static void
+test_capture_layer_resolution(void)
+{
+	struct venus_owner_cache cache;
+	venus_owner_cache_init(&cache);
+	venus_owner_cache_put(&cache, 0x12345678U, 3U);
+
+	uint32_t token = 0U, owner_ch = 0U, wire_flags = 0U;
+	/* Valid v3 BGRA8888 layer capture */
+	CHECK(venus_capture_resolve_layer(56, 56, 0x12345678ULL, 0U,
+		640U, 420U, &cache, &token, &owner_ch, &wire_flags));
+	CHECK(token == 0x12345678U);
+	CHECK(owner_ch == 3U);
+	CHECK(wire_flags == VENUS_KMS_CAPTURE_SCANOUT_TOKEN);
+
+	/* Valid v3 RGBA8888 (e.g. Chrome DMA-BUF AB24/XB24) sets format bit */
+	CHECK(venus_capture_resolve_layer(56, 56, 0x12345678ULL, (1U << 3),
+		640U, 420U, &cache, &token, &owner_ch, &wire_flags));
+	CHECK(wire_flags == (VENUS_KMS_CAPTURE_SCANOUT_TOKEN
+		| VENUS_KMS_CAPTURE_FORMAT_RGBA8888));
+
+	/* Reject v1/v2 size, zero/64-bit-overflow handle, unknown owner, bad dims */
+	CHECK(!venus_capture_resolve_layer(40, 56, 0x12345678ULL, 0U,
+		640U, 420U, &cache, &token, &owner_ch, &wire_flags));
+	CHECK(!venus_capture_resolve_layer(56, 56, 0ULL, 0U,
+		640U, 420U, &cache, &token, &owner_ch, &wire_flags));
+	CHECK(!venus_capture_resolve_layer(56, 56, 0x100000001ULL, 0U,
+		640U, 420U, &cache, &token, &owner_ch, &wire_flags));
+	CHECK(!venus_capture_resolve_layer(56, 56, 0xDEADBEEFULL, 0U,
+		640U, 420U, &cache, &token, &owner_ch, &wire_flags));
+	CHECK(!venus_capture_resolve_layer(56, 56, 0x12345678ULL, 0U,
+		0U, 420U, &cache, &token, &owner_ch, &wire_flags));
+	CHECK(!venus_capture_resolve_layer(56, 56, 0x12345678ULL, 0U,
+		4097U, 420U, &cache, &token, &owner_ch, &wire_flags));
+}
+
 
 int
 main(void)
@@ -766,6 +802,7 @@ main(void)
 	test_boot_wait_state_machine();
 	test_two_page_flipping_helpers();
 	test_capture_subrect_resolution_and_copy();
+	test_capture_layer_resolution();
 
 	printf("%d of %d checks failed\n", s_failures, s_checks);
 	return s_failures == 0 ? 0 : 1;

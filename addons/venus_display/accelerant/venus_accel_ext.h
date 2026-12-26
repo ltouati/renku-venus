@@ -42,6 +42,7 @@
 #define RENKU_ACC_LAYER_CAP_CLIP_REGION			0x04U
 #define RENKU_ACC_LAYER_CAP_UNDERLAY			0x08U
 #define RENKU_ACC_LAYER_CAP_DEFER_PRESENT		0x10U
+#define RENKU_ACC_LAYER_CAP_CAPTURE				0x20U
 #define RENKU_ACC_LAYER_FLAG_UNDERLAY			0x10U
 #define RENKU_ACC_LAYER_FLAG_DEFER_PRESENT		0x20U
 
@@ -90,17 +91,21 @@ typedef struct {
 } renku_acc_layer;
 
 typedef struct {
-	uint32				size;
-	void*				buffer;
-	uint32				bytes_per_row;
-	uint32				width;
-	uint32				height;
-	color_space			space;
-	fill_rect_params	source;
+	uint32					size;
+	void*					buffer;
+	uint32					bytes_per_row;
+	uint32					width;
+	uint32					height;
+	color_space				space;
+	fill_rect_params		source;
+	renku_acc_buffer_handle	layer_buffer;
+	uint32					layer_flags;
 } renku_acc_capture_request;
 
 #define RENKU_ACC_CAPTURE_REQUEST_V1_SIZE \
 	offsetof(renku_acc_capture_request, source)
+#define RENKU_ACC_CAPTURE_REQUEST_V2_SIZE \
+	offsetof(renku_acc_capture_request, layer_buffer)
 
 #ifdef __cplusplus
 }

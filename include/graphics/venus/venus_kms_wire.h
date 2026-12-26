@@ -162,15 +162,19 @@ struct venus_rsp_kms_present_frame {
 VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_kms_present_frame) == 40,
 	"venus_rsp_kms_present_frame size mismatch");
 
-/* Privileged Channel-0 on-demand composited frame capture (for Screenshot) */
+/* Flags for venus_cmd_kms_capture_frame */
+#define VENUS_KMS_CAPTURE_SCANOUT_TOKEN		(1U << 0) /* capture scanout_token in reserved; owner_ch in output_id */
+#define VENUS_KMS_CAPTURE_FORMAT_RGBA8888	(1U << 1) /* source scanout is RGBA8888 (swizzle to BGRA8888) */
+
+/* Privileged Channel-0 on-demand composited frame capture (for Screenshot / Window Previews) */
 struct venus_cmd_kms_capture_frame {
-	uint32_t output_id;
+	uint32_t output_id;	/* screen output_id, or owner_ch when SCANOUT_TOKEN flag set */
 	uint32_t width;
 	uint32_t height;
 	uint32_t stride;
 	uint64_t dst_shm_offset;
-	uint32_t flags;
-	uint32_t reserved;
+	uint32_t flags;		/* VENUS_KMS_CAPTURE_* */
+	uint32_t reserved;	/* scanout_token when VENUS_KMS_CAPTURE_SCANOUT_TOKEN set */
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_capture_frame) == 32,
 	"venus_cmd_kms_capture_frame size mismatch");

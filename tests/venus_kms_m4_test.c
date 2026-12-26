@@ -849,6 +849,48 @@ test_underlay_alpha_punch_and_capture(struct venus_client *vc, uint32_t ctx_id,
 	if (unpriv != NULL) {
 		int prc = venus_client_kms_capture_frame(unpriv, &ccmd, &crsp);
 		CHECK(prc == VENUS_ERR_PERM, "unprivileged CAPTURE_FRAME returns VENUS_ERR_PERM");
+
+		/* 8. Live 3D overlay preview capture (VENUS_KMS_CAPTURE_SCANOUT_TOKEN):
+		 *    Capture the live 64x64 3D Vulkan overlay (R=50, G=100, B=200) directly
+		 *    from Channel 0 GPU-downscaled to 32x32 BGRA8888 without touching the
+		 *    display scanout, and verify SEC-50 rejects mismatched owner_ch and
+		 *    unknown tokens! */
+		struct venus_cmd_kms_capture_frame scmd;
+		struct venus_rsp_kms_capture_frame srsp;
+		memset(&scmd, 0, sizeof(scmd));
+		memset(&srsp, 0, sizeof(srsp));
+		scmd.output_id = 1U; /* owner_ch of vram_img (channel 1) */
+		scmd.width = 32U;
+		scmd.height = 32U;
+		scmd.stride = 32U * 4U;
+		scmd.dst_shm_offset = capture_blob.shm_offset;
+		scmd.flags = VENUS_KMS_CAPTURE_SCANOUT_TOKEN;
+		scmd.reserved = (uint32_t)vram_img;
+		CHECK(venus_client_kms_capture_frame(vc, &scmd, &srsp) == 0,
+			"Channel-0 GPU-downscaled 3D overlay preview capture succeeds");
+		CHECK(srsp.width == 32U && srsp.height == 32U
+			&& srsp.bytes_written == 32U * 32U * 4U,
+			"overlay preview capture returns exact 32x32 byte count");
+		const uint8_t *spix = (const uint8_t *)capture_blob.host_ptr
+			+ (16U * 32U + 16U) * 4U;
+		CHECK(abs((int)spix[0] - 200) <= 2 && abs((int)spix[1] - 100) <= 2
+			&& abs((int)spix[2] - 50) <= 2,
+			"GPU-downscaled 3D overlay preview matches live VRAM pixels");
+		printf("  3D overlay preview 64x64->32x32 BGRA=(%u,%u,%u,%u)\n",
+			spix[0], spix[1], spix[2], spix[3]);
+
+		/* SEC-50: mismatched owner_ch and unknown tokens must be rejected */
+		scmd.output_id = venus_client_channel_id(unpriv);
+		CHECK(venus_client_kms_capture_frame(vc, &scmd, &srsp) == VENUS_ERR_NOENT,
+			"SEC-50 rejects 3D overlay preview with wrong owner_ch");
+		scmd.output_id = 0U;
+		scmd.reserved = 0xDEADBEEFU;
+		CHECK(venus_client_kms_capture_frame(vc, &scmd, &srsp) == VENUS_ERR_NOENT,
+			"unknown scanout token returns VENUS_ERR_NOENT");
+		scmd.reserved = 0U;
+		CHECK(venus_client_kms_capture_frame(vc, &scmd, &srsp) == VENUS_ERR_INVALID,
+			"zero scanout token returns VENUS_ERR_INVALID");
+
 		venus_client_disconnect(unpriv);
 	}
 

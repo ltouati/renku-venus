@@ -518,6 +518,12 @@ struct kms_state {
 	void *stg_ptr;
 	VkDeviceSize stg_cap;
 
+	/* Reusable BGRA8 VRAM preview target for live 3D overlay thumbnails */
+	VkImage preview_img;
+	VkDeviceMemory preview_mem;
+	uint32_t preview_w;
+	uint32_t preview_h;
+
 	/* Device-wide Vulkan 1.0 SRC_OVER pipeline for desktop-over-underlay blend */
 	VkRenderPass underlay_rp;
 	uint64_t underlay_dsl;
@@ -2284,6 +2290,28 @@ kms_destroy_staging(struct guestd_state *g, struct kms_state *k)
 	k->stg_cap = 0;
 }
 
+static void
+kms_destroy_preview_vk(struct guestd_state *g, struct kms_state *k)
+{
+	if (g == NULL || !g->vk_ready || k == NULL)
+		return;
+	struct vk_funcs *vk = &g->vk;
+	pthread_mutex_lock(&g->vk_lock);
+	if (vk->DeviceWaitIdle != NULL)
+		vk->DeviceWaitIdle(g->vk_device);
+	if (k->preview_img != 0) {
+		vk->DestroyImage(g->vk_device, k->preview_img, NULL);
+		k->preview_img = 0;
+	}
+	if (k->preview_mem != 0) {
+		vk->FreeMemory(g->vk_device, k->preview_mem, NULL);
+		k->preview_mem = 0;
+	}
+	pthread_mutex_unlock(&g->vk_lock);
+	k->preview_w = 0;
+	k->preview_h = 0;
+}
+
 static inline void
 kms_clflush_rect(uint8_t *base, size_t buf_size, uint32_t pitch,
 	uint32_t x, uint32_t y, uint32_t w, uint32_t h)
@@ -2740,6 +2768,7 @@ guestd_kms_destroy(struct guestd_state *g)
 	for (uint32_t i = 0; i < VENUS_KMS_MAX_OUTPUTS; i++)
 		kms_teardown_output(g, k, &k->outputs[i], false);
 	kms_destroy_underlay_vk(g, k);
+	kms_destroy_preview_vk(g, k);
 	kms_destroy_staging(g, k);
 	if (k->kdl_disp_mmio != NULL) {
 		munmap((void *)(uintptr_t)k->kdl_disp_mmio, 0x4000);
@@ -2759,6 +2788,128 @@ guestd_kms_destroy(struct guestd_state *g)
 	memset(k, 0, sizeof(*k));
 	free(k);
 	g->kms = NULL;
+}
+
+static bool
+kms_ensure_staging_buffer(struct guestd_state *g, struct kms_state *k,
+	VkDeviceSize bytes)
+{
+	if (g == NULL || !g->vk_ready || k == NULL || bytes == 0)
+		return false;
+	if (k->stg_buf != 0 && k->stg_cap >= bytes && k->stg_ptr != NULL)
+		return true;
+
+	struct vk_funcs *vk = &g->vk;
+	kms_destroy_staging(g, k);
+
+	struct VkBufferCreateInfo bci;
+	memset(&bci, 0, sizeof(bci));
+	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bci.size = bytes;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	pthread_mutex_lock(&g->vk_lock);
+	if (vk->CreateBuffer(g->vk_device, &bci, NULL, &k->stg_buf) != VK_SUCCESS) {
+		pthread_mutex_unlock(&g->vk_lock);
+		return false;
+	}
+
+	struct VkMemoryRequirements mr;
+	vk->GetBufferMemoryRequirements(g->vk_device, k->stg_buf, &mr);
+	uint32_t mt = vk_find_host_staging_memory_type(&g->vk_mem_props,
+		mr.memoryTypeBits);
+	if (mt == UINT32_MAX) {
+		pthread_mutex_unlock(&g->vk_lock);
+		kms_destroy_staging(g, k);
+		return false;
+	}
+	fprintf(stderr, "venus_guestd: KMS staging buf (%llu KiB) using memType=%u (heap=%u flags=0x%x)\n",
+		(unsigned long long)(bytes / 1024ULL), mt,
+		g->vk_mem_props.memoryTypes[mt].heapIndex,
+		g->vk_mem_props.memoryTypes[mt].propertyFlags);
+	struct VkMemoryAllocateInfo mai;
+	memset(&mai, 0, sizeof(mai));
+	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	mai.allocationSize = mr.size;
+	mai.memoryTypeIndex = mt;
+	if (vk->AllocateMemory(g->vk_device, &mai, NULL, &k->stg_mem) != VK_SUCCESS ||
+	    vk->BindBufferMemory(g->vk_device, k->stg_buf, k->stg_mem, 0) != VK_SUCCESS ||
+	    vk->MapMemory(g->vk_device, k->stg_mem, 0, bytes, 0, &k->stg_ptr) != VK_SUCCESS) {
+		pthread_mutex_unlock(&g->vk_lock);
+		kms_destroy_staging(g, k);
+		return false;
+	}
+	pthread_mutex_unlock(&g->vk_lock);
+	k->stg_cap = bytes;
+	return true;
+}
+
+static bool
+kms_ensure_preview_target(struct guestd_state *g, struct kms_state *k,
+	uint32_t w, uint32_t h)
+{
+	if (g == NULL || !g->vk_ready || k == NULL || w == 0 || h == 0
+		|| w > 4096U || h > 4096U) {
+		return false;
+	}
+	if (!kms_ensure_staging_buffer(g, k, (VkDeviceSize)w * (VkDeviceSize)h * 4ULL))
+		return false;
+	if (k->preview_img != 0 && k->preview_w >= w && k->preview_h >= h)
+		return true;
+
+	uint32_t alloc_w = (w > k->preview_w) ? w : k->preview_w;
+	uint32_t alloc_h = (h > k->preview_h) ? h : k->preview_h;
+	kms_destroy_preview_vk(g, k);
+
+	struct vk_funcs *vk = &g->vk;
+	struct VkImageCreateInfo ici;
+	memset(&ici, 0, sizeof(ici));
+	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = VK_FORMAT_B8G8R8A8_UNORM;
+	ici.extent.width = alloc_w;
+	ici.extent.height = alloc_h;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+	pthread_mutex_lock(&g->vk_lock);
+	if (vk->CreateImage(g->vk_device, &ici, NULL, &k->preview_img) != VK_SUCCESS) {
+		pthread_mutex_unlock(&g->vk_lock);
+		return false;
+	}
+	struct VkMemoryRequirements mr;
+	vk->GetImageMemoryRequirements(g->vk_device, k->preview_img, &mr);
+	uint32_t mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
+		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (mt == UINT32_MAX) {
+		mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits, 0);
+	}
+	if (mt == UINT32_MAX) {
+		pthread_mutex_unlock(&g->vk_lock);
+		kms_destroy_preview_vk(g, k);
+		return false;
+	}
+	struct VkMemoryAllocateInfo mai;
+	memset(&mai, 0, sizeof(mai));
+	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	mai.allocationSize = mr.size;
+	mai.memoryTypeIndex = mt;
+	if (vk->AllocateMemory(g->vk_device, &mai, NULL, &k->preview_mem) != VK_SUCCESS ||
+	    vk->BindImageMemory(g->vk_device, k->preview_img, k->preview_mem, 0) != VK_SUCCESS) {
+		pthread_mutex_unlock(&g->vk_lock);
+		kms_destroy_preview_vk(g, k);
+		return false;
+	}
+	pthread_mutex_unlock(&g->vk_lock);
+	k->preview_w = alloc_w;
+	k->preview_h = alloc_h;
+	return true;
 }
 
 static bool
@@ -2825,50 +2976,7 @@ kms_ensure_vk_targets(struct guestd_state *g, struct kms_state *k,
 		o->scanout_initialized = false;
 	}
 
-	if (k->stg_buf == 0 || k->stg_cap < bytes) {
-		kms_destroy_staging(g, k);
-
-		struct VkBufferCreateInfo bci;
-		memset(&bci, 0, sizeof(bci));
-		bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bci.size = bytes;
-		bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-		bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-		pthread_mutex_lock(&g->vk_lock);
-		if (vk->CreateBuffer(g->vk_device, &bci, NULL, &k->stg_buf) != VK_SUCCESS) {
-			pthread_mutex_unlock(&g->vk_lock);
-			return false;
-		}
-
-		struct VkMemoryRequirements mr;
-		vk->GetBufferMemoryRequirements(g->vk_device, k->stg_buf, &mr);
-		uint32_t mt = vk_find_host_staging_memory_type(&g->vk_mem_props,
-			mr.memoryTypeBits);
-		if (mt == UINT32_MAX) {
-			pthread_mutex_unlock(&g->vk_lock);
-			kms_destroy_staging(g, k);
-			return false;
-		}
-		fprintf(stderr, "venus_guestd: KMS staging buf (%llu KiB) using memType=%u (heap=%u flags=0x%x)\n",
-			(unsigned long long)(bytes / 1024ULL), mt,
-			g->vk_mem_props.memoryTypes[mt].heapIndex,
-			g->vk_mem_props.memoryTypes[mt].propertyFlags);
-		struct VkMemoryAllocateInfo mai;
-		memset(&mai, 0, sizeof(mai));
-		mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-		mai.allocationSize = mr.size;
-		mai.memoryTypeIndex = mt;
-		if (vk->AllocateMemory(g->vk_device, &mai, NULL, &k->stg_mem) != VK_SUCCESS ||
-		    vk->BindBufferMemory(g->vk_device, k->stg_buf, k->stg_mem, 0) != VK_SUCCESS ||
-		    vk->MapMemory(g->vk_device, k->stg_mem, 0, bytes, 0, &k->stg_ptr) != VK_SUCCESS) {
-			pthread_mutex_unlock(&g->vk_lock);
-			kms_destroy_staging(g, k);
-			return false;
-		}
-		pthread_mutex_unlock(&g->vk_lock);
-		k->stg_cap = bytes;
-	}
-	return true;
+	return kms_ensure_staging_buffer(g, k, bytes);
 }
 
 /*
@@ -4835,6 +4943,235 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 }
 
 static void
+guestd_handle_kms_capture_scanout(struct guestd_state *g,
+	const struct venus_msg_header *req,
+	const struct venus_cmd_kms_capture_frame *cmd)
+{
+	struct kms_state *k = g->kms;
+	uint32_t owner_ch = cmd->output_id;
+	uint32_t scanout_token = cmd->reserved;
+
+	if (scanout_token == 0U || cmd->width == 0U || cmd->height == 0U ||
+	    cmd->width > 4096U || cmd->height > 4096U ||
+	    (cmd->stride & 3U) != 0U ||
+	    (uint64_t)cmd->stride < (uint64_t)cmd->width * 4ULL) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+
+	uint64_t total_shm = (uint64_t)cmd->stride * (uint64_t)cmd->height;
+	if (total_shm == 0ULL || total_shm > (64ULL << 20) ||
+	    !guestd_shm_range_valid_ch(g, 0, cmd->dst_shm_offset, total_shm)) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+
+	if (!g->vk_ready || g->vk.CmdBlitImage == NULL ||
+	    !kms_ensure_preview_target(g, k, cmd->width, cmd->height)) {
+		send_generic_reply(g, req, VENUS_ERR_NOMEM);
+		return;
+	}
+
+	struct vk_funcs *vk = &g->vk;
+	pthread_mutex_lock(&g->vk_lock);
+
+	VkBuffer copy_vk_buf = 0;
+	VkImage copy_vk_img = 0;
+	uint32_t copy_w = 0, copy_h = 0, copy_row_pixels = 0;
+	VkDeviceSize copy_buf_off = 0;
+	int src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	bool need_general_barrier = false;
+	bool found = false;
+
+	struct guest_blob_entry *sb =
+		guestd_find_scanout_blob(g, owner_ch, scanout_token);
+	if (sb != NULL && sb->scanout_vk_buf != 0 && sb->scanout_vk_img != 0 &&
+	    sb->scanout_width > 0 && sb->scanout_height > 0) {
+		kms_wait_dmabuf_write_fence(sb->export_fd, sb->export_fd_type);
+		copy_vk_buf = sb->scanout_vk_buf;
+		copy_vk_img = sb->scanout_vk_img;
+		copy_w = sb->scanout_width;
+		copy_h = sb->scanout_height;
+		copy_row_pixels = sb->scanout_stride / 4U;
+		copy_buf_off = sb->scanout_offset;
+		if (sb->scanout_shm_map != NULL && sb->scanout_vk_buf_ptr != NULL) {
+			if (guestd_vk_has_in_flight(g))
+				(void)guestd_vk_drain_in_flight(g);
+			const uint8_t *sp = (const uint8_t *)sb->scanout_shm_map
+				+ sb->scanout_offset;
+			uint8_t *dp = (uint8_t *)sb->scanout_vk_buf_ptr;
+			size_t rb = (size_t)sb->scanout_width * 4U;
+			for (uint32_t y = 0; y < sb->scanout_height; y++) {
+				memcpy(dp + (size_t)y * rb,
+					sp + (size_t)y * sb->scanout_stride, rb);
+			}
+			copy_row_pixels = sb->scanout_width;
+			copy_buf_off = 0;
+		}
+		found = true;
+	} else {
+		uint32_t vstride = 0;
+		if (guestd_video_find_scanout(g, owner_ch, scanout_token,
+			&copy_vk_buf, &copy_vk_img, &copy_w, &copy_h, &vstride) &&
+		    copy_vk_img != 0 && copy_w > 0 && copy_h > 0) {
+			copy_row_pixels = vstride / 4U;
+			copy_buf_off = 0;
+			if (copy_vk_buf == 0) {
+				src_layout = VK_IMAGE_LAYOUT_GENERAL;
+				need_general_barrier = true;
+			}
+			found = true;
+		} else {
+			struct rvk_img_entry *im = guestd_find_overlay_img(
+				g, owner_ch, scanout_token);
+			if (im != NULL && im->handle != 0 &&
+			    im->width > 0 && im->height > 0) {
+				copy_vk_buf = 0;
+				copy_vk_img = im->handle;
+				copy_w = im->width;
+				copy_h = im->height;
+				src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+				found = true;
+			}
+		}
+	}
+
+	if (!found) {
+		pthread_mutex_unlock(&g->vk_lock);
+		send_generic_reply(g, req, VENUS_ERR_NOENT);
+		return;
+	}
+
+	if (guestd_vk_has_in_flight(g))
+		(void)guestd_vk_drain_in_flight(g);
+
+	VkCommandBuffer cb = NULL;
+	VkResult vr = guestd_vk_begin_reusable(g, &cb);
+	if (vr == VK_SUCCESS) {
+		struct VkImageMemoryBarrier imb;
+		memset(&imb, 0, sizeof(imb));
+		imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		imb.image = copy_vk_img;
+		imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		imb.subresourceRange.levelCount = 1;
+		imb.subresourceRange.layerCount = 1;
+
+		if (copy_vk_buf != 0) {
+			imb.srcAccessMask = 0;
+			imb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			imb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
+
+			struct VkBufferImageCopy oreg;
+			memset(&oreg, 0, sizeof(oreg));
+			oreg.bufferOffset = copy_buf_off;
+			oreg.bufferRowLength = copy_row_pixels;
+			oreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			oreg.imageSubresource.layerCount = 1;
+			oreg.imageExtent.width = copy_w;
+			oreg.imageExtent.height = copy_h;
+			oreg.imageExtent.depth = 1;
+			vk->CmdCopyBufferToImage(cb, copy_vk_buf, copy_vk_img,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &oreg);
+
+			imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			imb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			imb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
+			src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		} else if (need_general_barrier) {
+			imb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+			imb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			imb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			imb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
+		}
+
+		/* Transition preview_img -> TRANSFER_DST, hardware-blit (scaling +
+		 * automatic RGBA8->BGRA8 conversion), then copy into staging buffer. */
+		imb.image = k->preview_img;
+		imb.srcAccessMask = 0;
+		imb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		imb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
+
+		struct VkImageBlit blit;
+		memset(&blit, 0, sizeof(blit));
+		blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		blit.srcSubresource.layerCount = 1;
+		blit.srcOffsets[1].x = (int32_t)copy_w;
+		blit.srcOffsets[1].y = (int32_t)copy_h;
+		blit.srcOffsets[1].z = 1;
+		blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		blit.dstSubresource.layerCount = 1;
+		blit.dstOffsets[1].x = (int32_t)cmd->width;
+		blit.dstOffsets[1].y = (int32_t)cmd->height;
+		blit.dstOffsets[1].z = 1;
+		int filt = (copy_w == cmd->width && copy_h == cmd->height) ? 0 : 1;
+		vk->CmdBlitImage(cb, copy_vk_img, src_layout, k->preview_img,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filt);
+
+		imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		imb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		imb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
+
+		struct VkBufferImageCopy rb;
+		memset(&rb, 0, sizeof(rb));
+		rb.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		rb.imageSubresource.layerCount = 1;
+		rb.imageExtent.width = cmd->width;
+		rb.imageExtent.height = cmd->height;
+		rb.imageExtent.depth = 1;
+		vk->CmdCopyImageToBuffer(cb, k->preview_img,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, k->stg_buf, 1, &rb);
+
+		vr = vk->EndCommandBuffer(cb);
+	}
+	if (vr == VK_SUCCESS)
+		vr = guestd_vk_submit_reusable(g);
+	pthread_mutex_unlock(&g->vk_lock);
+
+	if (vr != VK_SUCCESS) {
+		send_generic_reply(g, req, VENUS_ERR_IO);
+		return;
+	}
+
+	uint8_t *dst = g->channels[0].shm_base + cmd->dst_shm_offset;
+	const uint8_t *src = (const uint8_t *)k->stg_ptr;
+	size_t row_bytes = (size_t)cmd->width * 4U;
+	for (uint32_t y = 0; y < cmd->height; y++)
+		memcpy(dst + (size_t)y * cmd->stride, src + (size_t)y * row_bytes, row_bytes);
+
+	struct venus_msg_header rsp_hdr;
+	struct venus_rsp_kms_capture_frame rsp;
+	memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+	memset(&rsp, 0, sizeof(rsp));
+	rsp_hdr.opcode = VENUS_RSP_KMS_CAPTURE_FRAME;
+	rsp_hdr.request_id = req->request_id;
+	rsp_hdr.ctx_id = req->ctx_id;
+	rsp_hdr.status = VENUS_OK;
+
+	rsp.width = cmd->width;
+	rsp.height = cmd->height;
+	rsp.stride = cmd->stride;
+	rsp.bytes_written = (uint32_t)total_shm;
+	rsp.crc32 = venus_crc32(src, row_bytes * (size_t)cmd->height);
+	guestd_push_g2h_ch(g, 0, &rsp_hdr, &rsp, sizeof(rsp));
+}
+
+static void
 guestd_handle_kms_capture_frame(struct guestd_state *g,
 	const struct venus_msg_header *req, const uint8_t *payload)
 {
@@ -4852,6 +5189,11 @@ guestd_handle_kms_capture_frame(struct guestd_state *g,
 	memcpy(&cmd, payload, sizeof(cmd));
 
 	guestd_kms_worker_wait_idle(g);
+
+	if ((cmd.flags & VENUS_KMS_CAPTURE_SCANOUT_TOKEN) != 0U) {
+		guestd_handle_kms_capture_scanout(g, req, &cmd);
+		return;
+	}
 
 	if (cmd.output_id >= k->cfg.output_count ||
 	    cmd.output_id >= VENUS_KMS_MAX_OUTPUTS ||
