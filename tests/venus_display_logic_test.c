@@ -677,6 +677,79 @@ test_two_page_flipping_helpers(void)
 }
 
 
+static void
+test_capture_subrect_resolution_and_copy(void)
+{
+	uint32_t x = 99U, y = 99U, w = 99U, h = 99U;
+	const struct venus_rect16 full2880 = { 0, 0, 2879, 1799 };
+	const struct venus_rect16 magnify32 = { 100, 200, 131, 231 };
+	const struct venus_rect16 zeroRect = { 0, 0, 0, 0 };
+
+	/* v2 (40-byte) full-screen and Magnify-style 32x32 sub-rectangle */
+	CHECK(venus_capture_resolve_source(40, 32, 40, 2880, 1800, full2880,
+		2880, 1800, &x, &y, &w, &h));
+	CHECK(x == 0U && y == 0U && w == 2880U && h == 1800U);
+
+	CHECK(venus_capture_resolve_source(40, 32, 40, 32, 32, magnify32,
+		2880, 1800, &x, &y, &w, &h));
+	CHECK(x == 100U && y == 200U && w == 32U && h == 32U);
+
+	/* v1 (32-byte) backward compatibility: full-screen allowed, partial rejected */
+	CHECK(venus_capture_resolve_source(32, 32, 40, 2880, 1800, zeroRect,
+		2880, 1800, &x, &y, &w, &h));
+	CHECK(x == 0U && y == 0U && w == 2880U && h == 1800U);
+	CHECK(!venus_capture_resolve_source(32, 32, 40, 32, 32, magnify32,
+		2880, 1800, &x, &y, &w, &h));
+
+	/* Invalid v2 requests: mismatched dims, OOB source, inverted, undersized */
+	CHECK(!venus_capture_resolve_source(28, 32, 40, 2880, 1800, full2880,
+		2880, 1800, &x, &y, &w, &h));
+	CHECK(!venus_capture_resolve_source(40, 32, 40, 64, 32, magnify32,
+		2880, 1800, &x, &y, &w, &h));
+	const struct venus_rect16 oob = { 2860, 0, 2880, 31 };
+	CHECK(!venus_capture_resolve_source(40, 32, 40, 21, 32, oob,
+		2880, 1800, &x, &y, &w, &h));
+	const struct venus_rect16 inverted = { 200, 100, 100, 200 };
+	CHECK(!venus_capture_resolve_source(40, 32, 40, 101, 101, inverted,
+		2880, 1800, &x, &y, &w, &h));
+
+	/* Sub-rectangle pixel copy with distinct source/dest strides and sentinels */
+	uint32_t src[8 * 8];
+	for (uint32_t sy = 0; sy < 8; sy++) {
+		for (uint32_t sx = 0; sx < 8; sx++)
+			src[sy * 8U + sx] = 0xFF000000U | (sy << 8) | sx;
+	}
+	uint32_t dst[4 * 6]; /* 4 rows, stride = 6 uint32s (24 bytes) for 3-px wide copy */
+	for (size_t i = 0; i < sizeof(dst) / sizeof(dst[0]); i++)
+		dst[i] = 0xDEADBEEFU;
+
+	CHECK(venus_copy_capture_subrect(dst, 6U * 4U, src, 8U * 4U, 8U, 8U,
+		3U, 2U, 3U, 4U));
+	for (uint32_t dy = 0; dy < 4; dy++) {
+		for (uint32_t dx = 0; dx < 3; dx++) {
+			uint32_t expected = 0xFF000000U | ((dy + 2U) << 8) | (dx + 3U);
+			CHECK(dst[dy * 6U + dx] == expected);
+		}
+		for (uint32_t pad = 3; pad < 6; pad++)
+			CHECK(dst[dy * 6U + pad] == 0xDEADBEEFU);
+	}
+
+	/* Full-frame fast path */
+	uint32_t fullDst[8 * 8];
+	memset(fullDst, 0, sizeof(fullDst));
+	CHECK(venus_copy_capture_subrect(fullDst, 8U * 4U, src, 8U * 4U, 8U, 8U,
+		0U, 0U, 8U, 8U));
+	CHECK(memcmp(fullDst, src, sizeof(src)) == 0);
+
+	/* Bounds & stride rejections */
+	CHECK(!venus_copy_capture_subrect(NULL, 16, src, 32, 8, 8, 0, 0, 4, 4));
+	CHECK(!venus_copy_capture_subrect(dst, 8, src, 32, 8, 8, 0, 0, 4, 4));
+	CHECK(!venus_copy_capture_subrect(dst, 16, src, 32, 8, 8, 6, 0, 4, 4));
+	CHECK(!venus_copy_capture_subrect(dst, 16, src, 32, 8, 8, 0, 6, 4, 4));
+	CHECK(!venus_copy_capture_subrect(src, 32, src, 32, 8, 8, 0, 0, 8, 8));
+}
+
+
 int
 main(void)
 {
@@ -692,6 +765,7 @@ main(void)
 	test_retrace_release_count();
 	test_boot_wait_state_machine();
 	test_two_page_flipping_helpers();
+	test_capture_subrect_resolution_and_copy();
 
 	printf("%d of %d checks failed\n", s_failures, s_checks);
 	return s_failures == 0 ? 0 : 1;

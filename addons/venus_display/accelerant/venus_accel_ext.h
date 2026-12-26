@@ -10,6 +10,8 @@
 #define VENUS_ACCEL_EXT_H
 
 
+#include <stddef.h>
+
 #include <Accelerant.h>
 
 
@@ -88,13 +90,17 @@ typedef struct {
 } renku_acc_layer;
 
 typedef struct {
-	uint32		size;
-	void*		buffer;
-	uint32		bytes_per_row;
-	uint32		width;
-	uint32		height;
-	color_space	space;
+	uint32				size;
+	void*				buffer;
+	uint32				bytes_per_row;
+	uint32				width;
+	uint32				height;
+	color_space			space;
+	fill_rect_params	source;
 } renku_acc_capture_request;
+
+#define RENKU_ACC_CAPTURE_REQUEST_V1_SIZE \
+	offsetof(renku_acc_capture_request, source)
 
 #ifdef __cplusplus
 }

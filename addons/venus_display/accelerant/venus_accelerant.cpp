@@ -2002,7 +2002,7 @@ venus_capture_frame(const renku_acc_capture_request* request)
 	struct venus_accelerant_state* st = sState;
 	if (st == NULL || st->is_clone)
 		return B_NO_INIT;
-	if (request == NULL || request->size < sizeof(renku_acc_capture_request)
+	if (request == NULL || request->size < RENKU_ACC_CAPTURE_REQUEST_V1_SIZE
 		|| request->buffer == NULL) {
 		return B_BAD_VALUE;
 	}
@@ -2011,6 +2011,14 @@ venus_capture_frame(const renku_acc_capture_request* request)
 	if (!venus_capture_params_valid(request->buffer, request->bytes_per_row,
 			request->width, request->height)) {
 		return B_BAD_VALUE;
+	}
+
+	struct venus_rect16 srcRect = { 0, 0, 0, 0 };
+	if (request->size >= sizeof(renku_acc_capture_request)) {
+		srcRect.left = request->source.left;
+		srcRect.top = request->source.top;
+		srcRect.right = request->source.right;
+		srcRect.bottom = request->source.bottom;
 	}
 
 	pthread_mutex_lock(&st->ipc_lock);
@@ -2022,21 +2030,111 @@ venus_capture_frame(const renku_acc_capture_request* request)
 	uint32_t outputId = 0;
 	uint32_t curW = 0;
 	uint32_t curH = 0;
+	uint32_t curStride = 0;
 	bool suspended = false;
+	uint32_t capX = 0;
+	uint32_t capY = 0;
+	uint32_t capW = 0;
+	uint32_t capH = 0;
+	bool srcValid = false;
+
+	bool doSyncPresent = false;
+	struct venus_cmd_kms_present_frame pcmd;
+	memset(&pcmd, 0, sizeof(pcmd));
+	bool copyFb = false;
+	void* fbSrc = NULL;
+	void* fbDst = NULL;
+
 	pthread_mutex_lock(&st->state_lock);
 	outputId = st->output_index;
 	curW = st->width;
 	curH = st->height;
+	curStride = st->stride;
 	suspended = st->suspended;
+	if (!suspended) {
+		srcValid = venus_capture_resolve_source(request->size,
+			RENKU_ACC_CAPTURE_REQUEST_V1_SIZE,
+			sizeof(renku_acc_capture_request), request->width,
+			request->height, srcRect, curW, curH,
+			&capX, &capY, &capW, &capH);
+		if (srcValid && st->desktop_resource_id != 0
+			&& !st->reconnect.disconnected) {
+			/* Flush any completed desktop writes (e.g. hidden floating
+			 * overlays) into the composited scanout before readback. */
+			struct venus_rect16 capDamage = {
+				(uint16_t)capX,
+				(uint16_t)capY,
+				(uint16_t)(capX + capW - 1U),
+				(uint16_t)(capY + capH - 1U),
+			};
+			venus_damage_add_rects(&st->damage, &capDamage, 1, curW, curH);
+			uint32_t syncX = 0, syncY = 0, syncW = 0, syncH = 0;
+			(void)venus_damage_consume(&st->damage,
+				&syncX, &syncY, &syncW, &syncH);
+			st->overlays_dirty = false;
+
+			uint32_t pageIdx = (st->display_page < st->page_count)
+				? st->display_page : 0U;
+			uint64_t pageBytes = (uint64_t)curStride * (uint64_t)curH;
+			uint64_t pageOffset = (uint64_t)pageIdx * pageBytes;
+
+			pcmd.output_id = outputId;
+			pcmd.flags = 0;
+			pcmd.desktop_resource_id = st->desktop_resource_id;
+			pcmd.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+			pcmd.desktop_shm_offset = venus_page_shm_offset(
+				st->desktop_shm_offset, curStride, curH, pageIdx);
+			pcmd.desktop_width = curW;
+			pcmd.desktop_height = curH;
+			pcmd.desktop_stride = curStride;
+			pcmd.dirty_x = syncX;
+			pcmd.dirty_y = syncY;
+			pcmd.dirty_w = syncW;
+			pcmd.dirty_h = syncH;
+			pcmd.frame_seq = ++st->frame_seq;
+			uint32_t ovCount = st->overlay_count;
+			if (ovCount > VENUS_KMS_MAX_OVERLAYS)
+				ovCount = VENUS_KMS_MAX_OVERLAYS;
+			if (ovCount > 0) {
+				pcmd.overlay_count = ovCount;
+				memcpy(pcmd.overlays, st->overlays,
+					ovCount * sizeof(struct venus_kms_overlay_rect));
+				if (venus_layers_have_underlay(pcmd.overlays,
+						pcmd.overlay_count)) {
+					pcmd.flags |= VENUS_KMS_PRESENT_DESKTOP_UNDERLAY;
+				}
+			}
+			copyFb = st->needs_fb_copy;
+			fbSrc = (st->fb_backing_ptr != NULL)
+				? ((uint8_t*)st->fb_backing_ptr + pageOffset) : NULL;
+			fbDst = (st->desktop_host_ptr != NULL)
+				? ((uint8_t*)st->desktop_host_ptr + pageOffset) : NULL;
+			doSyncPresent = true;
+		}
+	}
 	pthread_mutex_unlock(&st->state_lock);
 
 	if (suspended) {
 		pthread_mutex_unlock(&st->ipc_lock);
 		return B_BUSY;
 	}
-	if (request->width != curW || request->height != curH) {
+	if (!srcValid) {
 		pthread_mutex_unlock(&st->ipc_lock);
 		return B_BAD_VALUE;
+	}
+
+	if (doSyncPresent) {
+		if (copyFb) {
+			(void)venus_copy_fb_dirty_rect(fbDst, fbSrc,
+				pcmd.desktop_width, pcmd.desktop_height, pcmd.desktop_stride,
+				pcmd.dirty_x, pcmd.dirty_y, pcmd.dirty_w, pcmd.dirty_h);
+		}
+		struct venus_rsp_kms_present_frame prsp;
+		memset(&prsp, 0, sizeof(prsp));
+		if (venus_client_kms_present_frame(st->client, &pcmd, &prsp) != 0) {
+			pthread_mutex_unlock(&st->ipc_lock);
+			return B_ERROR;
+		}
 	}
 
 	uint32_t rowBytes = curW * 4U;
@@ -2059,18 +2157,11 @@ venus_capture_frame(const renku_acc_capture_request* request)
 	int rc = venus_client_kms_capture_frame(st->client, &cmd, &rsp);
 	if (rc == 0 && rsp.width == curW && rsp.height == curH
 		&& rsp.bytes_written >= needed) {
-		const uint8* src = (const uint8*)st->capture_blob.host_ptr;
-		uint8* dst = (uint8*)request->buffer;
-		if (request->bytes_per_row == rowBytes) {
-			memcpy(dst, src, (size_t)needed);
-		} else {
-			for (uint32_t y = 0; y < curH; y++) {
-				memcpy(dst + (size_t)y * request->bytes_per_row,
-					src + (size_t)y * rowBytes, rowBytes);
-			}
-		}
+		bool copied = venus_copy_capture_subrect(request->buffer,
+			request->bytes_per_row, st->capture_blob.host_ptr, rowBytes,
+			curW, curH, capX, capY, capW, capH);
 		pthread_mutex_unlock(&st->ipc_lock);
-		return B_OK;
+		return copied ? B_OK : B_BAD_VALUE;
 	}
 
 	pthread_mutex_unlock(&st->ipc_lock);

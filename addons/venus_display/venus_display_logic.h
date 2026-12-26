@@ -584,6 +584,86 @@ venus_capture_params_valid(const void* buffer, uint32_t bytes_per_row,
 	return total > 0ULL && total <= VENUS_DISPLAY_CAPTURE_MAX_BYTES;
 }
 
+static inline bool
+venus_capture_resolve_source(uint32_t req_size, size_t v1_size, size_t v2_size,
+	uint32_t req_width, uint32_t req_height, struct venus_rect16 source,
+	uint32_t screen_w, uint32_t screen_h,
+	uint32_t* out_x, uint32_t* out_y, uint32_t* out_w, uint32_t* out_h)
+{
+	if (out_x == NULL || out_y == NULL || out_w == NULL || out_h == NULL)
+		return false;
+	if (!venus_mode_dims_valid(screen_w, screen_h))
+		return false;
+	if ((size_t)req_size < v1_size)
+		return false;
+
+	if ((size_t)req_size >= v2_size) {
+		if (source.left > source.right || source.top > source.bottom)
+			return false;
+		if ((uint32_t)source.right >= screen_w
+			|| (uint32_t)source.bottom >= screen_h) {
+			return false;
+		}
+		uint32_t sw = (uint32_t)(source.right - source.left) + 1U;
+		uint32_t sh = (uint32_t)(source.bottom - source.top) + 1U;
+		if (req_width != sw || req_height != sh)
+			return false;
+		*out_x = (uint32_t)source.left;
+		*out_y = (uint32_t)source.top;
+		*out_w = sw;
+		*out_h = sh;
+		return true;
+	}
+
+	/* Legacy v1 caller (no source field): full-screen readback only. */
+	if (req_width != screen_w || req_height != screen_h)
+		return false;
+	*out_x = 0U;
+	*out_y = 0U;
+	*out_w = screen_w;
+	*out_h = screen_h;
+	return true;
+}
+
+static inline bool
+venus_copy_capture_subrect(void* dst, uint32_t dst_stride,
+	const void* src, uint32_t src_stride, uint32_t src_w, uint32_t src_h,
+	uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+	if (dst == NULL || src == NULL || dst == src)
+		return false;
+	if (!venus_mode_dims_valid(src_w, src_h) || !venus_mode_dims_valid(w, h))
+		return false;
+	if (x >= src_w || y >= src_h || w > src_w - x || h > src_h - y)
+		return false;
+	uint64_t src_min_stride = (uint64_t)src_w * 4ULL;
+	uint64_t dst_min_stride = (uint64_t)w * 4ULL;
+	if ((uint64_t)src_stride < src_min_stride
+		|| (uint64_t)dst_stride < dst_min_stride) {
+		return false;
+	}
+	uint64_t dst_total = (uint64_t)dst_stride * (uint64_t)h;
+	if (dst_total == 0ULL || dst_total > VENUS_DISPLAY_CAPTURE_MAX_BYTES)
+		return false;
+
+	uint8_t* dst_bytes = (uint8_t*)dst;
+	const uint8_t* src_bytes = (const uint8_t*)src;
+	if (x == 0U && w == src_w && dst_stride == src_stride) {
+		memcpy(dst_bytes, src_bytes + (size_t)y * (size_t)src_stride,
+			(size_t)h * (size_t)src_stride);
+		return true;
+	}
+
+	size_t row_bytes = (size_t)w * 4U;
+	size_t x_off = (size_t)x * 4U;
+	for (uint32_t row = 0; row < h; row++) {
+		memcpy(dst_bytes + (size_t)row * (size_t)dst_stride,
+			src_bytes + (size_t)(y + row) * (size_t)src_stride + x_off,
+			row_bytes);
+	}
+	return true;
+}
+
 /* ========================================================================== */
 /* Live gpu_microvm reconnect backoff & dirty-rect shadow copy                */
 /* ========================================================================== */
