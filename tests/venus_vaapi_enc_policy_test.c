@@ -228,11 +228,86 @@ test_dmabuf_import_lifecycle_and_modesets(void)
 	assert(t.total_created == t.total_destroyed);
 }
 
+static void
+test_dmabuf_import_mode_selection(void)
+{
+	const uint32_t prime1 = VENUS_VAAPI_MEM_TYPE_DRM_PRIME;
+	const uint32_t prime2 = VENUS_VAAPI_MEM_TYPE_DRM_PRIME_2;
+	const uint32_t va_native = 0x00000001U;
+
+	/* Intel Haswell i965_drv_video.so silently ignores DRM_PRIME_2 and
+	 * allocates a blank zeroed native BO (all-black frames). It MUST select
+	 * DRM_PRIME v1 for linear zero-offset scanout buffers and NEVER DRM_PRIME_2. */
+	assert(venus_vaapi_select_dmabuf_import_mode(
+		"Intel i965 driver for Intel(R) Haswell Mobile - 2.4.1",
+		va_native | prime1, 0U, 0ULL) == VENUS_VAAPI_IMPORT_DRM_PRIME_1);
+	assert(venus_vaapi_select_dmabuf_import_mode(
+		"Intel i965 driver for Intel(R) Haswell Mobile - 2.4.1",
+		0U, 0U, 0ULL) == VENUS_VAAPI_IMPORT_DRM_PRIME_1);
+	assert(venus_vaapi_select_dmabuf_import_mode(
+		"Intel i965 driver for Intel(R) Haswell Mobile - 2.4.1",
+		va_native | prime1 | prime2, 0U, 0ULL) == VENUS_VAAPI_IMPORT_DRM_PRIME_1);
+
+	/* Non-zero offset or non-linear modifier cannot be represented cleanly
+	 * via DRM_PRIME v1 on i965; must reject rather than fall back to DRM_PRIME_2. */
+	assert(venus_vaapi_select_dmabuf_import_mode(
+		"Intel i965 driver for Intel(R) Haswell Mobile - 2.4.1",
+		va_native | prime1, 4096U, 0ULL) == VENUS_VAAPI_IMPORT_NONE);
+	assert(venus_vaapi_select_dmabuf_import_mode(
+		"Intel i965 driver for Intel(R) Haswell Mobile - 2.4.1",
+		va_native | prime1, 0U, 0x0100000000000001ULL) == VENUS_VAAPI_IMPORT_NONE);
+
+	/* Modern Intel iHD / Mesa Gallium advertising DRM_PRIME_2 use DRM_PRIME_2
+	 * for both linear and modified/offset DMA-BUFs. */
+	assert(venus_vaapi_select_dmabuf_import_mode(
+		"Intel iHD driver for Intel(R) Gen Graphics - 24.1.0",
+		va_native | prime1 | prime2, 0U, 0ULL) == VENUS_VAAPI_IMPORT_DRM_PRIME_2);
+	assert(venus_vaapi_select_dmabuf_import_mode(
+		"Mesa Gallium driver 24.0.0 for AMD Radeon",
+		va_native | prime1 | prime2, 4096U, 0x0200000000000001ULL)
+		== VENUS_VAAPI_IMPORT_DRM_PRIME_2);
+
+	/* Any other driver advertising DRM_PRIME without DRM_PRIME_2 selects v1
+	 * for linear zero-offset buffers, and rejects non-zero offset/modifier. */
+	assert(venus_vaapi_select_dmabuf_import_mode(
+		"Legacy VA-API Driver 1.0",
+		va_native | prime1, 0U, 0ULL) == VENUS_VAAPI_IMPORT_DRM_PRIME_1);
+	assert(venus_vaapi_select_dmabuf_import_mode(
+		"Legacy VA-API Driver 1.0",
+		va_native | prime1, 64U, 0ULL) == VENUS_VAAPI_IMPORT_NONE);
+
+	/* Unknown/unqueried mem_types on non-i965 driver defaults to DRM_PRIME_2. */
+	assert(venus_vaapi_select_dmabuf_import_mode(
+		"Intel iHD driver for Intel(R) Gen Graphics - 24.1.0",
+		0U, 0U, 0ULL) == VENUS_VAAPI_IMPORT_DRM_PRIME_2);
+
+	/* Regression model of upstream i965_CreateSurfaces2(): passing DRM_PRIME_2
+	 * silently allocates an all-zero native surface, whereas DRM_PRIME v1
+	 * binds the real DMA-BUF pixels (non-black). */
+	uint8_t dmabuf_pixels[64];
+	memset(dmabuf_pixels, 0x7CU, sizeof(dmabuf_pixels));
+	uint8_t imported_pixels[64];
+	memset(imported_pixels, 0, sizeof(imported_pixels));
+
+	enum venus_vaapi_dmabuf_import_mode haswell_mode =
+		venus_vaapi_select_dmabuf_import_mode(
+			"Intel i965 driver for Intel(R) Haswell Mobile - 2.4.1",
+			va_native | prime1, 0U, 0ULL);
+	if (haswell_mode == VENUS_VAAPI_IMPORT_DRM_PRIME_1)
+		memcpy(imported_pixels, dmabuf_pixels, sizeof(imported_pixels));
+	/* If DRM_PRIME_2 had been selected, imported_pixels would stay all-zero. */
+	uint32_t sum = 0U;
+	for (size_t i = 0; i < sizeof(imported_pixels); i++)
+		sum += imported_pixels[i];
+	assert(sum == 0x7CU * sizeof(imported_pixels));
+}
+
 int
 main(void)
 {
 	test_i965_rc_policy();
 	test_dmabuf_import_lifecycle_and_modesets();
+	test_dmabuf_import_mode_selection();
 	printf("PASS: VA-API encoder policy and DMA-BUF surface lifecycle tests passed\n");
 	return 0;
 }

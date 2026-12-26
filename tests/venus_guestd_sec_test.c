@@ -3090,6 +3090,19 @@ test_sec_64(const struct run_opts *opts)
 				    (er.encode_status != VENUS_VIDEO_ENC_STATUS_PACKET_READY ||
 				     er.packet_bytes == 0 || er.kms_frame_seq != 1U))
 					cap_enc_rc = VENUS_ERR_PROTO;
+				/* Verify non-black pixels reached the encoder (FNV-1a of 64x 0x5A) */
+				if (cap_enc_rc == VENUS_OK && er.packet_bytes >= 28U &&
+				    strcmp(ecaps.driver_name, "ci-vaapi-test-shim") == 0) {
+					uint32_t expected_hash = 2166136261U;
+					for (size_t hi = 0; hi < 64U; hi++) {
+						expected_hash ^= 0x5AU;
+						expected_hash *= 16777619U;
+					}
+					uint32_t got_hash = 0;
+					memcpy(&got_hash, (const uint8_t *)cap_out.host_ptr + 24, 4);
+					if (got_hash != expected_hash)
+						cap_enc_rc = VENUS_ERR_PROTO;
+				}
 				(void)venus_client_video_enc_session_destroy(cap, cap_sr.session_id);
 			}
 		}

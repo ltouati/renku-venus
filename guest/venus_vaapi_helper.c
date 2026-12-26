@@ -50,6 +50,11 @@
 #define VAAPI_VPP_SLOTS		2U
 #define VAAPI_ENC_IMPORT_SLOTS	VENUS_VAAPI_ENC_IMPORT_SLOTS
 
+_Static_assert(VENUS_VAAPI_MEM_TYPE_DRM_PRIME == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME,
+	"VENUS_VAAPI_MEM_TYPE_DRM_PRIME must match libva");
+_Static_assert(VENUS_VAAPI_MEM_TYPE_DRM_PRIME_2 == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+	"VENUS_VAAPI_MEM_TYPE_DRM_PRIME_2 must match libva");
+
 struct vaapi_ctx {
 	int drm_fd;
 	VADisplay va_dpy;
@@ -57,6 +62,7 @@ struct vaapi_ctx {
 	struct venus_vaapi_caps caps;
 	struct venus_vaapi_enc_caps enc_caps;
 	uint32_t enc_lp_mask;
+	uint32_t vpp_mem_types;
 	bool allow_sw_fallback;
 	bool has_vpp;
 	bool has_bgra_img_fmt;
@@ -313,6 +319,36 @@ probe_vaapi_image_formats(VADisplay dpy,
 	free(fmts);
 }
 
+static uint32_t
+probe_vaapi_vpp_mem_types(VADisplay dpy)
+{
+	VAConfigID cfg = VA_INVALID_ID;
+	if (vaCreateConfig(dpy, VAProfileNone, VAEntrypointVideoProc,
+	    NULL, 0, &cfg) != VA_STATUS_SUCCESS || cfg == VA_INVALID_ID)
+		return 0U;
+
+	unsigned int num_attribs = 0;
+	uint32_t mem_types = 0U;
+	if (vaQuerySurfaceAttributes(dpy, cfg, NULL, &num_attribs) == VA_STATUS_SUCCESS &&
+	    num_attribs > 0U && num_attribs <= 256U) {
+		unsigned int alloc_attribs = num_attribs;
+		VASurfaceAttrib *attribs = calloc(alloc_attribs, sizeof(*attribs));
+		if (attribs != NULL) {
+			if (vaQuerySurfaceAttributes(dpy, cfg, attribs, &num_attribs) == VA_STATUS_SUCCESS) {
+				for (unsigned int i = 0; i < num_attribs && i < alloc_attribs; i++) {
+					if (attribs[i].type == VASurfaceAttribMemoryType &&
+					    attribs[i].value.type == VAGenericValueTypeInteger) {
+						mem_types |= (uint32_t)attribs[i].value.value.i;
+					}
+				}
+			}
+			free(attribs);
+		}
+	}
+	vaDestroyConfig(dpy, cfg);
+	return mem_types;
+}
+
 __attribute__((visibility("default")))
 void *
 venus_vaapi_init(const char *drm_render_node, bool allow_sw_fallback,
@@ -366,6 +402,7 @@ venus_vaapi_init(const char *drm_render_node, bool allow_sw_fallback,
 				c->va_dpy = dpy;
 				c->hw_device_ctx = hw_ctx;
 				c->has_vpp = has_vpp;
+				c->vpp_mem_types = has_vpp ? probe_vaapi_vpp_mem_types(dpy) : 0U;
 				probe_vaapi_image_formats(dpy,
 					&c->has_bgra_img_fmt, &c->bgra_img_fmt,
 					&c->has_nv12_img_fmt, &c->nv12_img_fmt);
@@ -388,10 +425,11 @@ venus_vaapi_init(const char *drm_render_node, bool allow_sw_fallback,
 				snprintf(c->enc_caps.driver_name, sizeof(c->enc_caps.driver_name),
 					"%s", c->caps.driver_name);
 
-				fprintf(stderr, "venus_vaapi: VA-API %d.%d ready '%s' (dec=0x%x enc=0x%x lp=0x%x vpp=%d bgra_img=%d nv12_img=%d sse41=%d)\n",
+				fprintf(stderr, "venus_vaapi: VA-API %d.%d ready '%s' (dec=0x%x enc=0x%x lp=0x%x vpp=%d vpp_mem=0x%x bgra_img=%d nv12_img=%d sse41=%d)\n",
 					major, minor, c->caps.driver_name, c->caps.codec_mask,
 					c->enc_caps.codec_mask, c->enc_lp_mask,
-					c->has_vpp ? 1 : 0, c->has_bgra_img_fmt ? 1 : 0,
+					c->has_vpp ? 1 : 0, c->vpp_mem_types,
+					c->has_bgra_img_fmt ? 1 : 0,
 					c->has_nv12_img_fmt ? 1 : 0, c->has_sse41 ? 1 : 0);
 			} else {
 				vaTerminate(dpy);
@@ -1425,6 +1463,87 @@ enc_shm_upload_to_surface(struct vaapi_enc_session *s,
 	return true;
 }
 
+static VASurfaceID
+enc_create_surface_drm_prime2(VADisplay dpy, uint32_t rt_format,
+	uint32_t va_fourcc, uint32_t buf_size,
+	const struct venus_vaapi_enc_dmabuf_desc *dmabuf)
+{
+	VADRMPRIMESurfaceDescriptor prime;
+	memset(&prime, 0, sizeof(prime));
+	prime.fourcc = va_fourcc;
+	prime.width = dmabuf->width;
+	prime.height = dmabuf->height;
+	prime.num_objects = 1U;
+	prime.objects[0].fd = dmabuf->dmabuf_fd;
+	prime.objects[0].size = buf_size;
+	prime.objects[0].drm_format_modifier = dmabuf->drm_modifier;
+	prime.num_layers = 1U;
+	prime.layers[0].drm_format = dmabuf->drm_fourcc;
+	prime.layers[0].num_planes = 1U;
+	prime.layers[0].object_index[0] = 0U;
+	prime.layers[0].offset[0] = dmabuf->offset;
+	prime.layers[0].pitch[0] = dmabuf->pitch;
+
+	VASurfaceAttrib attribs[2];
+	memset(attribs, 0, sizeof(attribs));
+	attribs[0].type = VASurfaceAttribMemoryType;
+	attribs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
+	attribs[0].value.type = VAGenericValueTypeInteger;
+	attribs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
+
+	attribs[1].type = VASurfaceAttribExternalBufferDescriptor;
+	attribs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
+	attribs[1].value.type = VAGenericValueTypePointer;
+	attribs[1].value.value.p = &prime;
+
+	VASurfaceID surf = VA_INVALID_SURFACE;
+	if (vaCreateSurfaces(dpy, rt_format, dmabuf->width, dmabuf->height,
+	    &surf, 1, attribs, 2) != VA_STATUS_SUCCESS)
+		return VA_INVALID_SURFACE;
+	return surf;
+}
+
+static VASurfaceID
+enc_create_surface_drm_prime1(VADisplay dpy, uint32_t rt_format,
+	uint32_t va_fourcc, uint32_t buf_size,
+	const struct venus_vaapi_enc_dmabuf_desc *dmabuf)
+{
+	if (dmabuf->offset != 0U || dmabuf->drm_modifier != 0ULL)
+		return VA_INVALID_SURFACE;
+
+	uintptr_t prime_fd_handle = (uintptr_t)(intptr_t)dmabuf->dmabuf_fd;
+	VASurfaceAttribExternalBuffers extbuf;
+	memset(&extbuf, 0, sizeof(extbuf));
+	extbuf.pixel_format = va_fourcc;
+	extbuf.width = dmabuf->width;
+	extbuf.height = dmabuf->height;
+	extbuf.data_size = buf_size;
+	extbuf.num_planes = 1U;
+	extbuf.pitches[0] = dmabuf->pitch;
+	extbuf.offsets[0] = dmabuf->offset;
+	extbuf.buffers = &prime_fd_handle;
+	extbuf.num_buffers = 1U;
+	extbuf.flags = 0U;
+
+	VASurfaceAttrib attribs[2];
+	memset(attribs, 0, sizeof(attribs));
+	attribs[0].type = VASurfaceAttribMemoryType;
+	attribs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
+	attribs[0].value.type = VAGenericValueTypeInteger;
+	attribs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME;
+
+	attribs[1].type = VASurfaceAttribExternalBufferDescriptor;
+	attribs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
+	attribs[1].value.type = VAGenericValueTypePointer;
+	attribs[1].value.value.p = &extbuf;
+
+	VASurfaceID surf = VA_INVALID_SURFACE;
+	if (vaCreateSurfaces(dpy, rt_format, dmabuf->width, dmabuf->height,
+	    &surf, 1, attribs, 2) != VA_STATUS_SUCCESS)
+		return VA_INVALID_SURFACE;
+	return surf;
+}
+
 static bool
 enc_import_dmabuf(struct vaapi_enc_session *s,
 	const struct venus_vaapi_enc_dmabuf_desc *dmabuf,
@@ -1495,40 +1614,44 @@ enc_import_dmabuf(struct vaapi_enc_session *s,
 		return false;
 	}
 
-	VADRMPRIMESurfaceDescriptor prime;
-	memset(&prime, 0, sizeof(prime));
-	prime.fourcc = va_fourcc;
-	prime.width = dmabuf->width;
-	prime.height = dmabuf->height;
-	prime.num_objects = 1U;
-	prime.objects[0].fd = dmabuf->dmabuf_fd;
-	prime.objects[0].size = (dmabuf->size != 0)
+	uint32_t buf_size = (dmabuf->size != 0)
 		? dmabuf->size
 		: (uint32_t)((uint64_t)dmabuf->offset + plane_bytes);
-	prime.objects[0].drm_format_modifier = dmabuf->drm_modifier;
-	prime.num_layers = 1U;
-	prime.layers[0].drm_format = dmabuf->drm_fourcc;
-	prime.layers[0].num_planes = 1U;
-	prime.layers[0].object_index[0] = 0U;
-	prime.layers[0].offset[0] = dmabuf->offset;
-	prime.layers[0].pitch[0] = dmabuf->pitch;
 
-	VASurfaceAttrib attribs[2];
-	memset(attribs, 0, sizeof(attribs));
-	attribs[0].type = VASurfaceAttribMemoryType;
-	attribs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
-	attribs[0].value.type = VAGenericValueTypeInteger;
-	attribs[0].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
-
-	attribs[1].type = VASurfaceAttribExternalBufferDescriptor;
-	attribs[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
-	attribs[1].value.type = VAGenericValueTypePointer;
-	attribs[1].value.value.p = &prime;
+	enum venus_vaapi_dmabuf_import_mode mode = venus_vaapi_select_dmabuf_import_mode(
+		s->owner->caps.driver_name, s->owner->vpp_mem_types,
+		dmabuf->offset, dmabuf->drm_modifier);
 
 	VASurfaceID surf = VA_INVALID_SURFACE;
-	if (vaCreateSurfaces(dpy, rt_format, dmabuf->width, dmabuf->height,
-	    &surf, 1, attribs, 2) != VA_STATUS_SUCCESS || surf == VA_INVALID_SURFACE)
+	const char *used_mode = "none";
+	if (mode == VENUS_VAAPI_IMPORT_DRM_PRIME_1) {
+		surf = enc_create_surface_drm_prime1(dpy, rt_format, va_fourcc,
+			buf_size, dmabuf);
+		used_mode = "DRM_PRIME";
+	} else if (mode == VENUS_VAAPI_IMPORT_DRM_PRIME_2) {
+		surf = enc_create_surface_drm_prime2(dpy, rt_format, va_fourcc,
+			buf_size, dmabuf);
+		used_mode = "DRM_PRIME_2";
+		if (surf == VA_INVALID_SURFACE &&
+		    !venus_vaapi_is_i965_driver(s->owner->caps.driver_name) &&
+		    dmabuf->offset == 0U && dmabuf->drm_modifier == 0ULL) {
+			surf = enc_create_surface_drm_prime1(dpy, rt_format, va_fourcc,
+				buf_size, dmabuf);
+			used_mode = "DRM_PRIME";
+		}
+	}
+
+	if (surf == VA_INVALID_SURFACE) {
+		fprintf(stderr, "venus_vaapi: KMS DMA-BUF import failed slot=%u %ux%u fourcc=0x%x pitch=%u off=%u mod=0x%llx mode=%d\n",
+			dmabuf->slot, dmabuf->width, dmabuf->height,
+			dmabuf->drm_fourcc, dmabuf->pitch, dmabuf->offset,
+			(unsigned long long)dmabuf->drm_modifier, (int)mode);
 		return false;
+	}
+
+	fprintf(stderr, "venus_vaapi: imported KMS DMA-BUF slot=%u %ux%u fourcc=0x%x pitch=%u via %s\n",
+		dmabuf->slot, dmabuf->width, dmabuf->height,
+		dmabuf->drm_fourcc, dmabuf->pitch, used_mode);
 
 	imp->surface_id = (uint32_t)surf;
 	imp->generation = dmabuf->generation;

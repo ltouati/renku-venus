@@ -24,6 +24,16 @@
  * cutting pinned shmem usage by >60% on iGPU microVMs compared to 8 surfaces. */
 #define VENUS_VAAPI_ENC_POOL_SIZE	3U
 
+/* Matches VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME / _2 from <va/va_drmcommon.h>. */
+#define VENUS_VAAPI_MEM_TYPE_DRM_PRIME		0x20000000U
+#define VENUS_VAAPI_MEM_TYPE_DRM_PRIME_2	0x40000000U
+
+enum venus_vaapi_dmabuf_import_mode {
+	VENUS_VAAPI_IMPORT_NONE		= 0,
+	VENUS_VAAPI_IMPORT_DRM_PRIME_2	= 1,
+	VENUS_VAAPI_IMPORT_DRM_PRIME_1	= 2,
+};
+
 struct venus_vaapi_enc_rc_params {
 	bool is_i965;
 	bool use_vbr;            /* true => "VBR", false => "CBR" */
@@ -41,6 +51,36 @@ static inline bool
 venus_vaapi_is_i965_driver(const char *driver_name)
 {
 	return (driver_name != NULL && strstr(driver_name, "i965") != NULL);
+}
+
+static inline enum venus_vaapi_dmabuf_import_mode
+venus_vaapi_select_dmabuf_import_mode(const char *driver_name,
+	uint32_t vpp_mem_types, uint32_t offset, uint64_t drm_modifier)
+{
+	/* Intel gen7.5/legacy i965_drv_video.so (intel-vaapi-driver) does not
+	 * recognize VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 in
+	 * i965_CreateSurfaces2(): it silently leaves memory_type as
+	 * I965_SURFACE_MEM_NATIVE, allocates a blank zeroed BO, ignores the
+	 * DMA-BUF fd, and returns VA_STATUS_SUCCESS (producing all-black frames).
+	 * Always use DRM_PRIME v1 (VASurfaceAttribExternalBuffers) on i965 and
+	 * on any driver advertising DRM_PRIME without DRM_PRIME_2. */
+	if (venus_vaapi_is_i965_driver(driver_name)) {
+		return (offset == 0U && drm_modifier == 0ULL)
+			? VENUS_VAAPI_IMPORT_DRM_PRIME_1
+			: VENUS_VAAPI_IMPORT_NONE;
+	}
+
+	if (vpp_mem_types != 0U) {
+		if ((vpp_mem_types & VENUS_VAAPI_MEM_TYPE_DRM_PRIME_2) != 0U)
+			return VENUS_VAAPI_IMPORT_DRM_PRIME_2;
+		if ((vpp_mem_types & VENUS_VAAPI_MEM_TYPE_DRM_PRIME) != 0U) {
+			return (offset == 0U && drm_modifier == 0ULL)
+				? VENUS_VAAPI_IMPORT_DRM_PRIME_1
+				: VENUS_VAAPI_IMPORT_NONE;
+		}
+	}
+
+	return VENUS_VAAPI_IMPORT_DRM_PRIME_2;
 }
 
 static inline void
