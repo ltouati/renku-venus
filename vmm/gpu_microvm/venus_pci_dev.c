@@ -913,7 +913,9 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 				venus_peer_matches_image(peer_pid,
 					"/boot/system/servers/app_server") ||
 				venus_peer_matches_image(peer_pid,
-					"/boot/system/servers/media_addon_server")));
+					"/boot/system/servers/media_addon_server") ||
+				venus_peer_matches_image(peer_pid,
+					"/boot/system/apps/HaikuRemoteDesktop/HaikuRemoteDesktop")));
 		pthread_mutex_lock(&dev->lock);
 		if (!dev->ctrl_running || dev->clients[idx].fd != cfd) {
 			pthread_mutex_unlock(&dev->lock);
