@@ -358,6 +358,27 @@ struct VkMemoryGetFdInfoKHR {
 	VkFlags handleType;
 };
 
+#define VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO	1000113000
+#define VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR		1000115001
+#define VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT	0x00000002U
+
+struct VkExportFenceCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags handleTypes;
+};
+_Static_assert(offsetof(struct VkExportFenceCreateInfo, handleTypes) == 16,
+	"VkExportFenceCreateInfo.handleTypes offset must be 16");
+
+struct VkFenceGetFdInfoKHR {
+	int sType;
+	const void *pNext;
+	VkFence fence;
+	VkFlags handleType;
+};
+_Static_assert(offsetof(struct VkFenceGetFdInfoKHR, handleType) == 24,
+	"VkFenceGetFdInfoKHR.handleType offset must be 24");
+
 struct VkImageSubresource {
 	VkFlags aspectMask;
 	uint32_t mipLevel;
@@ -918,6 +939,8 @@ struct vk_funcs {
 		int *);
 	VkResult (*GetMemoryFdPropertiesKHR)(VkDevice, VkFlags, int,
 		struct VkMemoryFdPropertiesKHR *);
+	VkResult (*GetFenceFdKHR)(VkDevice, const struct VkFenceGetFdInfoKHR *,
+		int *);
 };
 
 /* -------------------------------------------------------------------------- */
@@ -1197,6 +1220,7 @@ struct guestd_state {
 	VkCommandPool vk_cmd_pool;
 	VkCommandBuffer vk_reusable_cmd[2];
 	VkFence vk_reusable_fence[2];
+	int vk_slot_sync_fd[2];
 	bool vk_slot_in_flight[2];
 	uint32_t vk_next_slot;
 	uint32_t vk_active_slot;
@@ -1205,6 +1229,7 @@ struct guestd_state {
 	bool vk_has_ext_mem_host;
 	bool vk_has_dmabuf_export;
 	bool vk_has_drm_modifier;
+	bool vk_has_sync_fd_export;
 	bool vk_has_video_decode;
 	bool vk_has_video_encode;
 	bool vk_has_kms_capture;
@@ -1576,6 +1601,8 @@ vk_find_host_staging_memory_type(
 static bool
 guestd_init_vulkan(struct guestd_state *g)
 {
+	g->vk_slot_sync_fd[0] = -1;
+	g->vk_slot_sync_fd[1] = -1;
 	struct vk_funcs *vk = &g->vk;
 	vk->lib = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
 	if (vk->lib == NULL)
@@ -1819,6 +1846,8 @@ guestd_init_vulkan(struct guestd_state *g)
 	bool has_bind_mem2 = false;
 	bool has_ycbcr_conv = false;
 	bool has_maint1 = false;
+	bool has_ext_fence = false;
+	bool has_ext_fence_fd = false;
 	if (vk->EnumerateDeviceExtensionProperties != NULL) {
 		uint32_t ext_cnt = 0;
 		if (vk->EnumerateDeviceExtensionProperties(g->vk_phys, NULL, &ext_cnt, NULL) == VK_SUCCESS &&
@@ -1850,6 +1879,10 @@ guestd_init_vulkan(struct guestd_state *g)
 							has_ycbcr_conv = true;
 						else if (strcmp(exts[e].extensionName, "VK_KHR_maintenance1") == 0)
 							has_maint1 = true;
+						else if (strcmp(exts[e].extensionName, "VK_KHR_external_fence") == 0)
+							has_ext_fence = true;
+						else if (strcmp(exts[e].extensionName, "VK_KHR_external_fence_fd") == 0)
+							has_ext_fence_fd = true;
 						else if (strcmp(exts[e].extensionName, "VK_KHR_video_decode_queue") == 0)
 							g->vk_has_video_decode = true;
 					}
@@ -1891,7 +1924,7 @@ guestd_init_vulkan(struct guestd_state *g)
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
 
-	const char *dev_exts[16];
+	const char *dev_exts[20];
 	uint32_t dev_ext_count = 0;
 	if (g->vk_has_ext_mem_host)
 		dev_exts[dev_ext_count++] = "VK_EXT_external_memory_host";
@@ -1904,6 +1937,12 @@ guestd_init_vulkan(struct guestd_state *g)
 			dev_exts[dev_ext_count++] = "VK_KHR_get_memory_requirements2";
 		if (has_dedicated_alloc)
 			dev_exts[dev_ext_count++] = "VK_KHR_dedicated_allocation";
+	}
+	bool want_sync_fd = has_ext_fence_fd;
+	if (want_sync_fd) {
+		if (has_ext_fence)
+			dev_exts[dev_ext_count++] = "VK_KHR_external_fence";
+		dev_exts[dev_ext_count++] = "VK_KHR_external_fence_fd";
 	}
 	uint32_t base_dmabuf_ext_count = dev_ext_count;
 	if (want_drm_modifier) {
@@ -1953,10 +1992,11 @@ guestd_init_vulkan(struct guestd_state *g)
 			created = (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) == VK_SUCCESS);
 		}
 		if (!created && dev_ext_count > 0) {
-			/* Retry without optional external-memory extensions */
+			/* Retry without optional external-memory/fence extensions */
 			g->vk_has_ext_mem_host = false;
 			want_dmabuf = false;
 			want_drm_modifier = false;
+			want_sync_fd = false;
 			dci.enabledExtensionCount = 0;
 			dci.ppEnabledExtensionNames = NULL;
 			created = (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) == VK_SUCCESS);
@@ -1985,6 +2025,12 @@ guestd_init_vulkan(struct guestd_state *g)
 		if (want_drm_modifier && vk->GetMemoryFdPropertiesKHR != NULL)
 			g->vk_has_drm_modifier = true;
 	}
+	if (want_sync_fd && vk->GetDeviceProcAddr != NULL) {
+		*(void **)(&vk->GetFenceFdKHR) =
+			vk->GetDeviceProcAddr(g->vk_device, "vkGetFenceFdKHR");
+		if (vk->GetFenceFdKHR != NULL)
+			g->vk_has_sync_fd_export = true;
+	}
 
 	vk->GetDeviceQueue(g->vk_device, g->vk_queue_family, 0, &g->vk_queue);
 
@@ -2005,28 +2051,50 @@ guestd_init_vulkan(struct guestd_state *g)
 	if (vk->AllocateCommandBuffers(g->vk_device, &cbai, g->vk_reusable_cmd) != VK_SUCCESS)
 		goto fail;
 
+	struct VkExportFenceCreateInfo efci;
+	memset(&efci, 0, sizeof(efci));
+	efci.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO;
+	efci.handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+
 	struct VkFenceCreateInfo fci;
 	memset(&fci, 0, sizeof(fci));
 	fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	if (g->vk_has_sync_fd_export)
+		fci.pNext = &efci;
 	for (uint32_t i = 0; i < 2; i++) {
-		if (vk->CreateFence(g->vk_device, &fci, NULL, &g->vk_reusable_fence[i]) != VK_SUCCESS)
-			goto fail;
+		g->vk_slot_sync_fd[i] = -1;
+		if (vk->CreateFence(g->vk_device, &fci, NULL, &g->vk_reusable_fence[i]) != VK_SUCCESS) {
+			if (g->vk_has_sync_fd_export) {
+				/* Driver rejected SYNC_FD exportable fence: disable and retry plain fence. */
+				g->vk_has_sync_fd_export = false;
+				fci.pNext = NULL;
+				if (vk->CreateFence(g->vk_device, &fci, NULL, &g->vk_reusable_fence[i]) != VK_SUCCESS)
+					goto fail;
+			} else {
+				goto fail;
+			}
+		}
 		g->vk_slot_in_flight[i] = false;
 	}
 	g->vk_next_slot = 0;
 	g->vk_active_slot = 0;
 
 	g->vk_ready = true;
-	fprintf(stderr, "venus_guestd: Vulkan ready on '%s' (API %u.%u.%u, dmabuf_export=%d)\n",
+	fprintf(stderr, "venus_guestd: Vulkan ready on '%s' (API %u.%u.%u, dmabuf_export=%d, sync_fd=%d)\n",
 		g->vk_props.deviceName,
 		g->vk_props.apiVersion >> 22,
 		(g->vk_props.apiVersion >> 12) & 0x3FFU,
 		g->vk_props.apiVersion & 0xFFFU,
-		g->vk_has_dmabuf_export ? 1 : 0);
+		g->vk_has_dmabuf_export ? 1 : 0,
+		g->vk_has_sync_fd_export ? 1 : 0);
 	return true;
 
 fail:
 	for (uint32_t i = 0; i < 2; i++) {
+		if (g->vk_slot_sync_fd[i] >= 0) {
+			close(g->vk_slot_sync_fd[i]);
+			g->vk_slot_sync_fd[i] = -1;
+		}
 		if (g->vk_reusable_fence[i] != NULL) {
 			vk->DestroyFence(g->vk_device, g->vk_reusable_fence[i], NULL);
 			g->vk_reusable_fence[i] = NULL;
@@ -2057,10 +2125,30 @@ guestd_vk_wait_slot(struct guestd_state *g, uint32_t slot)
 	struct vk_funcs *vk = &g->vk;
 	if (!g->vk_slot_in_flight[slot])
 		return VK_SUCCESS;
-	VkResult vr = vk->WaitForFences(g->vk_device, 1,
-		&g->vk_reusable_fence[slot], 1, 10000000000ULL);
-	if (vr != VK_SUCCESS && vk->DeviceWaitIdle != NULL)
-		(void)vk->DeviceWaitIdle(g->vk_device);
+	VkResult vr = VK_SUCCESS;
+	if (g->vk_slot_sync_fd[slot] >= 0) {
+		int sfd = g->vk_slot_sync_fd[slot];
+		g->vk_slot_sync_fd[slot] = -1;
+		struct pollfd pfd;
+		pfd.fd = sfd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		int prc;
+		do {
+			prc = poll(&pfd, 1, 10000);
+		} while (prc < 0 && errno == EINTR);
+		close(sfd);
+		if (prc <= 0) {
+			vr = -1;
+			if (vk->DeviceWaitIdle != NULL)
+				(void)vk->DeviceWaitIdle(g->vk_device);
+		}
+	} else {
+		vr = vk->WaitForFences(g->vk_device, 1,
+			&g->vk_reusable_fence[slot], 1, 10000000000ULL);
+		if (vr != VK_SUCCESS && vk->DeviceWaitIdle != NULL)
+			(void)vk->DeviceWaitIdle(g->vk_device);
+	}
 	g->vk_slot_in_flight[slot] = false;
 	return vr;
 }
@@ -2131,6 +2219,54 @@ guestd_vk_submit_reusable_async(struct guestd_state *g)
 	if (vr == VK_SUCCESS)
 		g->vk_slot_in_flight[slot] = true;
 	return vr;
+}
+
+
+static VkResult
+guestd_vk_submit_reusable_async_fd(struct guestd_state *g, int *out_in_fence_fd)
+{
+	if (out_in_fence_fd != NULL)
+		*out_in_fence_fd = -1;
+	VkResult vr = guestd_vk_submit_reusable_async(g);
+	if (vr != VK_SUCCESS)
+		return vr;
+	struct vk_funcs *vk = &g->vk;
+	uint32_t slot = g->vk_active_slot & 1U;
+	if (out_in_fence_fd != NULL && g->vk_has_sync_fd_export && vk->GetFenceFdKHR != NULL) {
+		struct VkFenceGetFdInfoKHR fgfi;
+		memset(&fgfi, 0, sizeof(fgfi));
+		fgfi.sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR;
+		fgfi.fence = g->vk_reusable_fence[slot];
+		fgfi.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+		int sync_fd = -1;
+		if (vk->GetFenceFdKHR(g->vk_device, &fgfi, &sync_fd) == VK_SUCCESS &&
+		    sync_fd >= 0) {
+			/*
+			 * SYNC_FD export has transference semantics (resets vk_reusable_fence[slot]).
+			 * Keep a duplicated CLOEXEC handle in vk_slot_sync_fd[slot] so the next
+			 * guestd_vk_wait_slot() waits on poll() instead of hanging on the reset fence.
+			 */
+			int dup_fd = fcntl(sync_fd, F_DUPFD_CLOEXEC, 0);
+			if (dup_fd >= 0) {
+				if (g->vk_slot_sync_fd[slot] >= 0)
+					close(g->vk_slot_sync_fd[slot]);
+				g->vk_slot_sync_fd[slot] = dup_fd;
+				*out_in_fence_fd = sync_fd;
+				return VK_SUCCESS;
+			}
+			/* dup failed after transference: wait synchronously on sync_fd */
+			struct pollfd pfd = { .fd = sync_fd, .events = POLLIN, .revents = 0 };
+			int prc;
+			do {
+				prc = poll(&pfd, 1, 10000);
+			} while (prc < 0 && errno == EINTR);
+			close(sync_fd);
+			g->vk_slot_in_flight[slot] = false;
+			return VK_SUCCESS;
+		}
+	}
+	/* Fallback if fence export failed: wait synchronously before DRM flip */
+	return guestd_vk_drain_in_flight(g);
 }
 
 
@@ -7077,6 +7213,10 @@ main(int argc, char **argv)
 		if (g.vk_device != NULL && g.vk.DeviceWaitIdle != NULL)
 			(void)g.vk.DeviceWaitIdle(g.vk_device);
 		for (uint32_t i = 0; i < 2; i++) {
+			if (g.vk_slot_sync_fd[i] >= 0) {
+				close(g.vk_slot_sync_fd[i]);
+				g.vk_slot_sync_fd[i] = -1;
+			}
 			if (g.vk_reusable_fence[i] != NULL)
 				g.vk.DestroyFence(g.vk_device, g.vk_reusable_fence[i], NULL);
 		}

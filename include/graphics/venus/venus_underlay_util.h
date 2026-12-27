@@ -246,6 +246,19 @@ venus_can_fullscreen_direct_bypass(bool dmabuf_ready, bool exact_1x,
 }
 
 /*
+ * Returns true when both Vulkan SYNC_FD fence export and DRM atomic primary
+ * plane IN_FENCE_FD are ready on an already-modeset output.
+ */
+static inline bool
+venus_kms_can_use_explicit_in_fence(bool vk_has_sync_fd,
+	bool drm_atomic_ready, bool drm_atomic_modeset_done,
+	uint32_t prop_plane_in_fence_fd)
+{
+	return vk_has_sync_fd && drm_atomic_ready && drm_atomic_modeset_done &&
+		prop_plane_in_fence_fd != 0U;
+}
+
+/*
  * Returns true when a KMS GPU present can submit asynchronously without
  * waiting on the Vulkan submit fence before drmModeAtomicCommit.
  * Plain Vulkan DMA-BUF exports (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)

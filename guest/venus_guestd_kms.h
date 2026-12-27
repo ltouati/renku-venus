@@ -362,6 +362,7 @@ struct kms_output {
 	uint32_t prop_plane_crtc_y;
 	uint32_t prop_plane_crtc_w;
 	uint32_t prop_plane_crtc_h;
+	uint32_t prop_plane_in_fence_fd;
 	uint32_t drm_mode_blob_id;
 	bool drm_atomic_modeset_done;
 	bool drm_flip_pending;
@@ -914,7 +915,7 @@ kms_probe_output_atomic(struct kms_state *k, struct kms_output *o,
 					bool is_primary = false;
 					uint32_t p_fb = 0, p_crtc = 0;
 					uint32_t p_sx = 0, p_sy = 0, p_sw = 0, p_sh = 0;
-					uint32_t p_cx = 0, p_cy = 0, p_cw = 0, p_ch = 0;
+					uint32_t p_cx = 0, p_cy = 0, p_cw = 0, p_ch = 0, p_in_fence = 0;
 					for (uint32_t pi = 0; pi < pp->count_props; pi++) {
 						struct kms_drm_prop *pr = k->fn_get_prop(
 							k->drm_fd, pp->props[pi]);
@@ -932,6 +933,7 @@ kms_probe_output_atomic(struct kms_state *k, struct kms_output *o,
 						else if (strcmp(pr->name, "CRTC_Y") == 0) p_cy = pr->prop_id;
 						else if (strcmp(pr->name, "CRTC_W") == 0) p_cw = pr->prop_id;
 						else if (strcmp(pr->name, "CRTC_H") == 0) p_ch = pr->prop_id;
+						else if (strcmp(pr->name, "IN_FENCE_FD") == 0) p_in_fence = pr->prop_id;
 						k->fn_free_prop(pr);
 					}
 					k->fn_free_obj_props(pp);
@@ -948,6 +950,7 @@ kms_probe_output_atomic(struct kms_state *k, struct kms_output *o,
 						o->prop_plane_crtc_y = p_cy;
 						o->prop_plane_crtc_w = p_cw;
 						o->prop_plane_crtc_h = p_ch;
+						o->prop_plane_in_fence_fd = p_in_fence;
 						if (p->formats != NULL) {
 							for (uint32_t fi = 0; fi < p->count_formats && fi < 64U; fi++) {
 								if (p->formats[fi] == KMS_DRM_FORMAT_XRGB2101010) {
@@ -2044,11 +2047,14 @@ fail:
 
 static bool
 kms_drm_flip_fb(struct kms_state *k, struct kms_output *o, uint32_t fb_id,
-	bool want_vsync)
+	bool want_vsync, int in_fence_fd)
 {
 	if (k == NULL || o == NULL || !k->drm_active || k->drm_fd < 0 ||
-	    fb_id == 0 || o->drm_crtc_id == 0 || o->drm_connector_id == 0)
+	    fb_id == 0 || o->drm_crtc_id == 0 || o->drm_connector_id == 0) {
+		if (in_fence_fd >= 0)
+			close(in_fence_fd);
 		return false;
+	}
 
 	if (o->drm_flip_pending)
 		kms_drain_drm_events_for(k, 50, o);
@@ -2114,6 +2120,11 @@ kms_drm_flip_fb(struct kms_state *k, struct kms_output *o, uint32_t fb_id,
 			}
 		} else {
 			flags = KMS_DRM_MODE_ATOMIC_NONBLOCK | KMS_DRM_MODE_PAGE_FLIP_EVENT;
+			if (in_fence_fd >= 0 && o->prop_plane_in_fence_fd != 0) {
+				add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+					o->prop_plane_in_fence_fd,
+					(uint64_t)(int64_t)in_fence_fd) < 0);
+			}
 		}
 		if (o->prop_crtc_vrr_enabled != 0 && o->output_id < VENUS_KMS_MAX_OUTPUTS) {
 			uint64_t vrr = (k->cfg.outputs[o->output_id].flags & VENUS_KMS_OUT_VRR_ENABLED)
@@ -2140,6 +2151,10 @@ kms_drm_flip_fb(struct kms_state *k, struct kms_output *o, uint32_t fb_id,
 			saved_errno = errno;
 		}
 		k->fn_atomic_free(areq);
+		if (in_fence_fd >= 0 && rc == 0) {
+			close(in_fence_fd);
+			in_fence_fd = -1;
+		}
 		if (rc == 0) {
 			bool was_initial = !o->drm_atomic_modeset_done;
 			o->drm_atomic_modeset_done = true;
@@ -2154,6 +2169,8 @@ kms_drm_flip_fb(struct kms_state *k, struct kms_output *o, uint32_t fb_id,
 			return true;
 		}
 		if (rc == -EBUSY || (rc < 0 && saved_errno == EBUSY)) {
+			if (in_fence_fd >= 0)
+				close(in_fence_fd);
 			return false;
 		}
 		fprintf(stderr, "venus_guestd: drmModeAtomicCommit out[%u] failed (rc=%d errno=%d); using legacy KMS\n",
@@ -2163,6 +2180,16 @@ kms_drm_flip_fb(struct kms_state *k, struct kms_output *o, uint32_t fb_id,
 	}
 
 legacy_flip:
+	if (in_fence_fd >= 0) {
+		/* Legacy KMS does not accept IN_FENCE_FD: wait for GPU copy before flip. */
+		struct pollfd pfd = { .fd = in_fence_fd, .events = POLLIN, .revents = 0 };
+		int prc;
+		do {
+			prc = poll(&pfd, 1, 1000);
+		} while (prc < 0 && errno == EINTR);
+		close(in_fence_fd);
+		in_fence_fd = -1;
+	}
 	if (!o->drm_crtc_set && k->fn_set_crtc != NULL) {
 		uint32_t conn_id = o->drm_connector_id;
 		if (k->fn_set_crtc(k->drm_fd, o->drm_crtc_id, fb_id, 0, 0,
@@ -4138,7 +4165,7 @@ kms_mirror_vk_to_output(struct guestd_state *g, struct kms_state *k,
 		slot->dirty_full = false;
 		slot->dirty_valid = false;
 		uint32_t flipped_idx = dst_out->dmabuf_next;
-		if (kms_drm_flip_fb(k, dst_out, slot->fb_id, want_vsync)) {
+		if (kms_drm_flip_fb(k, dst_out, slot->fb_id, want_vsync, -1)) {
 			pthread_mutex_lock(&k->scanout_lock);
 			slot->initialized = true;
 			dst_out->active_slot = flipped_idx;
@@ -4793,10 +4820,14 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			} /* end !fullscreen_bypass */
 			vr = vk->EndCommandBuffer(cb);
 		}
+		int flip_in_fence_fd = -1;
 		if (vr == VK_SUCCESS) {
-			if (venus_kms_can_async_submit(flip_slot != NULL, false,
+			bool can_in_fence = venus_kms_can_use_explicit_in_fence(
+				g->vk_has_sync_fd_export, o->drm_atomic_ready,
+				o->drm_atomic_modeset_done, o->prop_plane_in_fence_fd);
+			if (venus_kms_can_async_submit(flip_slot != NULL, can_in_fence,
 					want_crc, want_readback_to_drm)) {
-				vr = guestd_vk_submit_reusable_async(g);
+				vr = guestd_vk_submit_reusable_async_fd(g, &flip_in_fence_fd);
 			} else {
 				vr = guestd_vk_submit_reusable(g);
 			}
@@ -4821,7 +4852,9 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				flip_slot->dirty_valid = false;
 				bool want_vsync = (cmd.flags & VENUS_KMS_PRESENT_VSYNC) != 0;
 				uint32_t flipped_idx = o->dmabuf_next;
-				drm_flipped = kms_drm_flip_fb(k, o, flip_slot->fb_id, want_vsync);
+				drm_flipped = kms_drm_flip_fb(k, o, flip_slot->fb_id, want_vsync,
+					flip_in_fence_fd);
+				flip_in_fence_fd = -1;
 				if (drm_flipped) {
 					pthread_mutex_lock(&k->scanout_lock);
 					flip_slot->initialized = true;
@@ -4853,6 +4886,10 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				}
 			} else if (clamshell_blank_out0) {
 				kms_publish_kdl_scanout(g, k, -1, 0, 0, 0, 0);
+			}
+			if (flip_in_fence_fd >= 0) {
+				close(flip_in_fence_fd);
+				flip_in_fence_fd = -1;
 			}
 
 			/* Auto-mirror composited VRAM image to secondary DRM outputs */
