@@ -650,7 +650,7 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/venus-host-out /tmp/venus-host-cargo /tmp/venus-host-rustup
           docker pull --quiet "${CROSS_IMAGE}"
-          docker run --rm \
+          docker run --rm -i \
             -v "${GITHUB_WORKSPACE}:/src" \
             -v "/tmp/haiku-source:/haiku-src" \
             -v "/tmp/venus-host-out:/out" \
@@ -661,13 +661,12 @@ jobs:
             -e HOST_GID="$(id -g)" \
             -e CARGO_HOME=/cargo-home \
             -e RUSTUP_HOME=/rustup-home \
-            -e HOME=/tmp \
             -e TERM=dumb \
             "${CROSS_IMAGE}" \
-            bash -euo pipefail -c '
+            bash -euo pipefail <<'CONTAINER_EOF'
               git config --global --add safe.directory /src
               git config --global --add safe.directory /haiku-src
-              printf "tries = 10\nwaitretry = 5\ntimeout = 60\nretry_connrefused = on\n" > /tmp/.wgetrc
+              printf 'tries = 10\nwaitretry = 5\ntimeout = 60\nretry_connrefused = on\n' > "${HOME}/.wgetrc"
 
               if ! command -v python3 >/dev/null 2>&1 || ! command -v nm >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
                 DEBIAN_FRONTEND=noninteractive apt-get update -qq
@@ -686,7 +685,7 @@ jobs:
               # Install Rust nightly with rust-src (cached in /rustup-home)
               export PATH="/cargo-home/bin:$PATH"
               if ! command -v rustup >/dev/null 2>&1; then
-                curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
                   | sh -s -- -y --default-toolchain nightly --profile minimal --no-modify-path
               fi
               rustup toolchain install nightly --profile minimal --component rust-src
@@ -706,7 +705,7 @@ jobs:
                   cd "$OUT"
                   ../configure --cross-tools-prefix "${CROSS_PREFIX}-" --distro-compatibility default
                   jam -q -j"$(nproc)" \
-                    "<build>package" \
+                    '<build>package' \
                     libroot.so libbe.so libmedia.so libnvmm.so libnetwork.so libbsd.so \
                     kernel.so app_server haiku_version_glue.o ffmpeg
                 )
@@ -721,7 +720,7 @@ jobs:
 
               test -f "/out/renku_venus-${PKG_VERSION}-1-x86_64.hpkg"
               chown -R "${HOST_UID}:${HOST_GID}" /out /cargo-home /rustup-home "$OUT" /src/vmm/gpu_microvm_rs/target 2>/dev/null || true
-            '
+          CONTAINER_EOF
           ls -lh /tmp/venus-host-out/renku_venus-*.hpkg
 
       - name: Upload host .hpkg artifact
