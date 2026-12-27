@@ -3723,9 +3723,12 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 		g->virgl.resource_unref(vres);
 	}
 	bool had_scanout = (b->scanout_token != 0);
+	bool need_exact_lock = ((b->exact_res_id && b->shm_offset != 0) ||
+		b->sync_shadow != NULL);
 	if (had_scanout)
 		pthread_mutex_lock(&g->vk_lock);
-	pthread_mutex_lock(&g->exact_sync_lock);
+	if (need_exact_lock)
+		pthread_mutex_lock(&g->exact_sync_lock);
 	b->virgl_map = NULL;
 	b->virgl_map_size = 0;
 	if (b->sync_shadow != NULL) {
@@ -3740,8 +3743,9 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	b->use_virgl = false;
 	b->scanout_token = 0;
 	b->scanout_delegate_pid = 0;
-	b->in_use = false;
-	pthread_mutex_unlock(&g->exact_sync_lock);
+	__atomic_store_n(&b->in_use, false, __ATOMIC_RELEASE);
+	if (need_exact_lock)
+		pthread_mutex_unlock(&g->exact_sync_lock);
 	if (had_scanout)
 		pthread_mutex_unlock(&g->vk_lock);
 }
@@ -4096,7 +4100,7 @@ guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_fil
 	for (size_t step = 0; step < GUESTD_MAX_BLOBS; step++) {
 		size_t i = (start_idx + step) % GUESTD_MAX_BLOBS;
 		struct guest_blob_entry *b = &g->blobs[i];
-		if (!b->in_use || !b->exact_res_id ||
+		if (!__atomic_load_n(&b->in_use, __ATOMIC_ACQUIRE) || !b->exact_res_id ||
 		    b->virgl_map == NULL || b->shm_offset == 0 ||
 		    b->size == 0 || b->size > b->virgl_map_size)
 			continue;
@@ -4779,10 +4783,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					}
 				}
 				if (status == VENUS_OK) {
-					pthread_mutex_lock(&g->exact_sync_lock);
+					bool need_exact_lock = (slot->exact_res_id &&
+						slot->shm_offset != 0 && slot->virgl_map != NULL);
+					if (need_exact_lock)
+						pthread_mutex_lock(&g->exact_sync_lock);
 					slot->use_virgl = want_virgl;
-					slot->in_use = true;
-					pthread_mutex_unlock(&g->exact_sync_lock);
+					__atomic_store_n(&slot->in_use, true, __ATOMIC_RELEASE);
+					if (need_exact_lock)
+						pthread_mutex_unlock(&g->exact_sync_lock);
 				}
 			}
 			send_generic_reply(g, req, status);
@@ -4882,7 +4890,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					send_generic_reply(g, req, VENUS_ERR_INVALID);
 					break;
 				}
-				bool lock_exact = (b->exact_res_id || b->sync_shadow != NULL);
+				bool lock_exact = ((b->exact_res_id && b->shm_offset != 0) ||
+					b->sync_shadow != NULL);
 				if (lock_exact)
 					pthread_mutex_lock(&g->exact_sync_lock);
 				uint8_t *shm_ptr = g->shm_base + sync_shm_off;
