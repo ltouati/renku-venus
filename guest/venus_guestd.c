@@ -3699,8 +3699,13 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 		return;
 	guestd_blob_release_scanout_vk(g, b, true);
 	if (b->export_fd >= 0) {
-		close(b->export_fd);
+		pthread_mutex_lock(&g->vk_lock);
+		int drop_efd = b->export_fd;
 		b->export_fd = -1;
+		b->export_fd_type = 0;
+		pthread_mutex_unlock(&g->vk_lock);
+		if (drop_efd >= 0)
+			close(drop_efd);
 	}
 	if (b->use_virgl && g->virgl.active) {
 		uint32_t vres = guestd_blob_virgl_id(b);
@@ -5098,8 +5103,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				break;
 			}
 			(void)fcntl(efd, F_SETFD, FD_CLOEXEC);
+			pthread_mutex_lock(&g->vk_lock);
 			b->export_fd = efd;
 			b->export_fd_type = fd_type;
+			pthread_mutex_unlock(&g->vk_lock);
 			if (!guestd_blob_import_scanout(g, b, &cmd)) {
 				pthread_mutex_lock(&g->vk_lock);
 				int fail_efd = b->export_fd;
