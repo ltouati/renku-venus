@@ -9,6 +9,7 @@ use vm_device::bus::MmioAddress;
 use vm_device::device_manager::IoManager;
 use vmm::devices::pci::PciDevice;
 use vmm::system::backend::HypervisorBackend;
+use vmm::system::machine::MachineHandleGuard;
 use vmm::system::vmachine::vcpu::VcpuInjector;
 
 pub const VENUS_PCI_SLOT: u8 = 1;
@@ -272,7 +273,7 @@ impl Drop for ShmBacking {
 
 struct BridgeCallbacks<B: HypervisorBackend> {
     backend: Arc<B>,
-    mach: Arc<B::MachineHandle>,
+    mach: Arc<MachineHandleGuard<B>>,
     has_iommu: bool,
     watchdog_tripped: Arc<AtomicBool>,
     dma_uncertain: Arc<AtomicBool>,
@@ -411,7 +412,7 @@ pub struct VenusPciBridge<B: HypervisorBackend> {
     _callbacks: Box<BridgeCallbacks<B>>,
     _bar2_shm: ShmBacking,
     backend: Arc<B>,
-    mach: Arc<B::MachineHandle>,
+    mach: Arc<MachineHandleGuard<B>>,
     bar2_gpa: u64,
     bar2_iommu_mapped: bool,
     watchdog_tripped: Arc<AtomicBool>,
@@ -429,7 +430,7 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
     /// `mach` must be a valid initialized machine handle for `backend`.
     pub unsafe fn new(
         backend: Arc<B>,
-        mach: Arc<B::MachineHandle>,
+        mach: Arc<MachineHandleGuard<B>>,
         shm_size: u64,
         has_iommu: bool,
         watchdog_tripped: Arc<AtomicBool>,
@@ -695,7 +696,10 @@ mod tests {
     #[test]
     fn test_venus_bridge_pci_and_bar0_mmio() {
         let backend = Arc::new(TestBackend::new());
-        let mach = Arc::new(unsafe { NvmmMachineHandle::zeroed() });
+        let mach = Arc::new(MachineHandleGuard::new(
+            unsafe { NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        ));
         let wd = Arc::new(AtomicBool::new(false));
         let dma = Arc::new(AtomicBool::new(false));
 
@@ -738,7 +742,10 @@ mod tests {
     fn test_venus_bridge_iommu_unmap_failure_sets_dma_uncertain() {
         let backend = Arc::new(TestBackend::new());
         backend.fail_iommu_unmap.store(true, Ordering::Relaxed);
-        let mach = Arc::new(unsafe { NvmmMachineHandle::zeroed() });
+        let mach = Arc::new(MachineHandleGuard::new(
+            unsafe { NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        ));
         let wd = Arc::new(AtomicBool::new(false));
         let dma = Arc::new(AtomicBool::new(false));
 
