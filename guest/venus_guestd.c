@@ -1218,8 +1218,15 @@ struct guestd_state {
 	pthread_mutex_t bar0_lock;
 	pthread_mutex_t vk_lock;
 	pthread_mutex_t blob_sync_locks[GUESTD_MAX_BLOBS];
+	uint64_t exact_eligible_mask[GUESTD_MAX_BLOBS / 64U];
 	size_t sync_shadow_total_bytes;
 	size_t last_rhit_idx;
+	uint64_t exact_stat_u_calls;
+	uint64_t exact_stat_u_ns;
+	uint64_t exact_stat_u_scan_bytes;
+	uint64_t exact_stat_u_dirty_bytes;
+	uint64_t exact_stat_r_calls;
+	uint64_t exact_stat_r_ns;
 	int exact_sync_listen_fd;
 	pthread_t exact_sync_thread;
 	bool exact_sync_thread_started;
@@ -2824,6 +2831,18 @@ guestd_blob_sync_lock(struct guestd_state *g, const struct guest_blob_entry *b)
 	return &g->blob_sync_locks[(size_t)(b - g->blobs)];
 }
 
+static inline void
+guestd_exact_mask_set(struct guestd_state *g, const struct guest_blob_entry *b,
+	bool eligible)
+{
+	size_t idx = (size_t)(b - g->blobs);
+	uint64_t bit = 1ULL << (idx & 63U);
+	if (eligible)
+		__atomic_fetch_or(&g->exact_eligible_mask[idx >> 6], bit, __ATOMIC_RELEASE);
+	else
+		__atomic_fetch_and(&g->exact_eligible_mask[idx >> 6], ~bit, __ATOMIC_RELEASE);
+}
+
 static bool
 guestd_sync_exact_host3d_blobs_ex(struct guestd_state *g, uint32_t ch_filter,
 	uint32_t ctx_filter, bool prefer_to_device,
@@ -3709,6 +3728,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	}
 	if (b->use_virgl && g->virgl.active) {
 		uint32_t vres = guestd_blob_virgl_id(b);
+		guestd_exact_mask_set(g, b, false);
 		pthread_mutex_t *bsl = guestd_blob_sync_lock(g, b);
 		pthread_mutex_lock(bsl);
 		bool had_map = (b->virgl_map != NULL);
@@ -3752,6 +3772,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	b->use_virgl = false;
 	b->scanout_token = 0;
 	b->scanout_delegate_pid = 0;
+	guestd_exact_mask_set(g, b, false);
 	__atomic_store_n(&b->dmabuf_scanout, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&b->in_use, false, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(bsl);
@@ -4102,154 +4123,190 @@ guestd_sync_exact_host3d_blobs_ex(struct guestd_state *g, uint32_t ch_filter,
 	uint32_t ctx_filter, bool prefer_to_device,
 	uint64_t size_filter, uint32_t max_dirty_blobs)
 {
+	uint64_t t0_ns = monotonic_ns();
+	uint64_t scan_bytes = 0ULL;
+	uint64_t dirty_bytes = 0ULL;
+	uint32_t scanned_blobs = 0U;
 	bool any_active = false;
 	uint32_t dirty_blobs_found = 0;
-	size_t start_idx = (!prefer_to_device && max_dirty_blobs > 0)
-		? ((__atomic_load_n(&g->last_rhit_idx, __ATOMIC_RELAXED) + 1U) % GUESTD_MAX_BLOBS) : 0U;
-	for (size_t step = 0; step < GUESTD_MAX_BLOBS; step++) {
-		size_t i = (start_idx + step) % GUESTD_MAX_BLOBS;
-		struct guest_blob_entry *b = &g->blobs[i];
-		if (!__atomic_load_n(&b->in_use, __ATOMIC_ACQUIRE))
-			continue;
-		pthread_mutex_t *bsl = &g->blob_sync_locks[i];
-		pthread_mutex_lock(bsl);
-		if (!__atomic_load_n(&b->in_use, __ATOMIC_ACQUIRE) || !b->exact_res_id ||
-		    b->virgl_map == NULL || b->shm_offset == 0 ||
-		    b->size == 0 || b->size > b->virgl_map_size ||
-		    __atomic_load_n(&b->dmabuf_scanout, __ATOMIC_ACQUIRE)) {
-			pthread_mutex_unlock(bsl);
-			continue;
-		}
-		if ((size_filter != 0ULL && b->size != size_filter) ||
-		    (ch_filter != 0xFFFFFFFFU && b->owner_ch != ch_filter) ||
-		    (ctx_filter != 0 && b->ctx_id != ctx_filter) ||
-		    b->owner_ch > VENUS_MAX_CLIENT_CHANNELS) {
-			pthread_mutex_unlock(bsl);
-			continue;
-		}
-		struct guestd_channel *ch = &g->channels[b->owner_ch];
-		if (ch->shm_base == NULL || b->shm_offset > ch->shm_size ||
-		    b->size > ch->shm_size - b->shm_offset) {
-			pthread_mutex_unlock(bsl);
-			continue;
-		}
-		if (!prefer_to_device &&
-		    b->virgl_map_info != 0U && b->virgl_map_info != 1U) {
-			pthread_mutex_unlock(bsl);
-			continue;
-		}
-		any_active = true;
-		uint8_t *shm_base = ch->shm_base + b->shm_offset;
-		uint8_t *gpu_base = (uint8_t *)b->virgl_map;
-		if (b->sync_shadow == NULL || b->sync_shadow_size < (size_t)b->size) {
-			if (prefer_to_device)
-				memcpy(gpu_base, shm_base, (size_t)b->size);
-			else
-				memcpy(shm_base, gpu_base, (size_t)b->size);
-			pthread_mutex_unlock(bsl);
-			continue;
-		}
-		uint8_t *ref_base = b->sync_shadow;
-		bool stop_scan = false;
-		if (prefer_to_device) {
-			/*
-			 * Guest -> GPU ('U', before vkQueueSubmit):
-			 * Fast-skip untouched 64 KiB chunks, then coalesce dirty
-			 * 4 KiB page runs into a single WC write.
-			 */
-			uint64_t off = 0;
-			while (off < b->size) {
-				size_t chunk = (b->size - off < 65536ULL)
-					? (size_t)(b->size - off) : 65536U;
-				if (memcmp(shm_base + off, ref_base + off, chunk) == 0) {
-					off += chunk;
-					continue;
-				}
-				uint64_t chunk_end = off + chunk;
-				while (off < chunk_end) {
-					size_t len = (b->size - off < 4096ULL)
-						? (size_t)(b->size - off) : 4096U;
-					if (memcmp(shm_base + off, ref_base + off, len) != 0) {
-						uint64_t run_end = off + len;
-						while (run_end < b->size) {
-							size_t nlen = (b->size - run_end < 4096ULL)
-								? (size_t)(b->size - run_end) : 4096U;
-							if (memcmp(shm_base + run_end, ref_base + run_end, nlen) == 0)
-								break;
-							run_end += nlen;
-						}
-						size_t rlen = (size_t)(run_end - off);
-						/* Single-snapshot L1-tiled copy via private ref_base so a concurrent
-						 * guest write to shm_base can never land in ref_base without
-						 * also being written to gpu_base (which would cause the next
-						 * memcmp(shm, ref)==0 to skip uploading the new pixels). */
-						guestd_snapshot_copy_tiled(
-							gpu_base + off, ref_base + off,
-							shm_base + off, rlen);
-						off = run_end;
-						if (off >= chunk_end)
-							break;
+	size_t start_word = (!prefer_to_device && max_dirty_blobs > 0)
+		? (((__atomic_load_n(&g->last_rhit_idx, __ATOMIC_RELAXED) + 1U) % GUESTD_MAX_BLOBS) >> 6)
+		: 0U;
+	const size_t nwords = GUESTD_MAX_BLOBS / 64U;
+	bool stop_scan = false;
+	for (size_t wstep = 0; wstep < nwords && !stop_scan; wstep++) {
+		size_t w = (start_word + wstep) % nwords;
+		uint64_t mask = __atomic_load_n(&g->exact_eligible_mask[w], __ATOMIC_ACQUIRE);
+		while (mask != 0ULL && !stop_scan) {
+			unsigned bit = (unsigned)__builtin_ctzll(mask);
+			mask &= (mask - 1ULL);
+			size_t i = (w << 6) + bit;
+			struct guest_blob_entry *b = &g->blobs[i];
+			pthread_mutex_t *bsl = &g->blob_sync_locks[i];
+			pthread_mutex_lock(bsl);
+			if (!__atomic_load_n(&b->in_use, __ATOMIC_ACQUIRE) || !b->exact_res_id ||
+			    b->virgl_map == NULL || b->shm_offset == 0 ||
+			    b->size == 0 || b->size > b->virgl_map_size ||
+			    __atomic_load_n(&b->dmabuf_scanout, __ATOMIC_ACQUIRE)) {
+				pthread_mutex_unlock(bsl);
+				continue;
+			}
+			if ((size_filter != 0ULL && b->size != size_filter) ||
+			    (ch_filter != 0xFFFFFFFFU && b->owner_ch != ch_filter) ||
+			    (ctx_filter != 0 && b->ctx_id != ctx_filter) ||
+			    b->owner_ch > VENUS_MAX_CLIENT_CHANNELS) {
+				pthread_mutex_unlock(bsl);
+				continue;
+			}
+			struct guestd_channel *ch = &g->channels[b->owner_ch];
+			if (ch->shm_base == NULL || b->shm_offset > ch->shm_size ||
+			    b->size > ch->shm_size - b->shm_offset) {
+				pthread_mutex_unlock(bsl);
+				continue;
+			}
+			if (!prefer_to_device &&
+			    b->virgl_map_info != 0U && b->virgl_map_info != 1U) {
+				pthread_mutex_unlock(bsl);
+				continue;
+			}
+			any_active = true;
+			scanned_blobs++;
+			scan_bytes += b->size;
+			uint8_t *shm_base = ch->shm_base + b->shm_offset;
+			uint8_t *gpu_base = (uint8_t *)b->virgl_map;
+			if (b->sync_shadow == NULL || b->sync_shadow_size < (size_t)b->size) {
+				if (prefer_to_device)
+					memcpy(gpu_base, shm_base, (size_t)b->size);
+				else
+					memcpy(shm_base, gpu_base, (size_t)b->size);
+				dirty_bytes += b->size;
+				pthread_mutex_unlock(bsl);
+				continue;
+			}
+			uint8_t *ref_base = b->sync_shadow;
+			if (prefer_to_device) {
+				/*
+				 * Guest -> GPU ('U', before vkQueueSubmit):
+				 * Fast-skip untouched 64 KiB chunks, then coalesce dirty
+				 * 4 KiB page runs into a single WC write.
+				 */
+				uint64_t off = 0;
+				while (off < b->size) {
+					size_t chunk = (b->size - off < 65536ULL)
+						? (size_t)(b->size - off) : 65536U;
+					if (memcmp(shm_base + off, ref_base + off, chunk) == 0) {
+						off += chunk;
 						continue;
 					}
-					off += len;
-				}
-			}
-		} else {
-			/*
-			 * GPU -> Guest ('R', after fence/wait on CACHED blobs only):
-			 * Fast-skip untouched 64 KiB chunks by checking gpu vs ref
-			 * first (1 memcmp instead of 2). Only copy pages where the
-			 * guest has NOT concurrently dirtied shm_base (sp == rp).
-			 */
-			bool blob_dirty_r = false;
-			uint64_t off = 0;
-			while (off < b->size) {
-				size_t chunk = (b->size - off < 65536ULL)
-					? (size_t)(b->size - off) : 65536U;
-				if (memcmp(gpu_base + off, ref_base + off, chunk) == 0) {
-					off += chunk;
-					continue;
-				}
-				uint64_t chunk_end = off + chunk;
-				while (off < chunk_end) {
-					size_t len = (b->size - off < 4096ULL)
-						? (size_t)(b->size - off) : 4096U;
-					if (memcmp(gpu_base + off, ref_base + off, len) != 0 &&
-					    memcmp(shm_base + off, ref_base + off, len) == 0) {
-						uint64_t run_end = off + len;
-						while (run_end < b->size) {
-							size_t nlen = (b->size - run_end < 4096ULL)
-								? (size_t)(b->size - run_end) : 4096U;
-							if (memcmp(gpu_base + run_end, ref_base + run_end, nlen) == 0 ||
-							    memcmp(shm_base + run_end, ref_base + run_end, nlen) != 0)
+					uint64_t chunk_end = off + chunk;
+					while (off < chunk_end) {
+						size_t len = (b->size - off < 4096ULL)
+							? (size_t)(b->size - off) : 4096U;
+						if (memcmp(shm_base + off, ref_base + off, len) != 0) {
+							uint64_t run_end = off + len;
+							while (run_end < b->size) {
+								size_t nlen = (b->size - run_end < 4096ULL)
+									? (size_t)(b->size - run_end) : 4096U;
+								if (memcmp(shm_base + run_end, ref_base + run_end, nlen) == 0)
+									break;
+								run_end += nlen;
+							}
+							size_t rlen = (size_t)(run_end - off);
+							/* Single-snapshot L1-tiled copy via private ref_base so a concurrent
+							 * guest write to shm_base can never land in ref_base without
+							 * also being written to gpu_base (which would cause the next
+							 * memcmp(shm, ref)==0 to skip uploading the new pixels). */
+							guestd_snapshot_copy_tiled(
+								gpu_base + off, ref_base + off,
+								shm_base + off, rlen);
+							dirty_bytes += (uint64_t)rlen;
+							off = run_end;
+							if (off >= chunk_end)
 								break;
-							run_end += nlen;
+							continue;
 						}
-						size_t rlen = (size_t)(run_end - off);
-						/* Single-snapshot L1-tiled copy via private ref_base (avoids double
-						 * reads from WC gpu_base and keeps ref_base == shm_base). */
-						guestd_snapshot_copy_tiled(
-							shm_base + off, ref_base + off,
-							gpu_base + off, rlen);
-						blob_dirty_r = true;
-						off = run_end;
-						if (off >= chunk_end)
-							break;
+						off += len;
+					}
+				}
+			} else {
+				/*
+				 * GPU -> Guest ('R', after fence/wait on CACHED blobs only):
+				 * Fast-skip untouched 64 KiB chunks by checking gpu vs ref
+				 * first (1 memcmp instead of 2). Only copy pages where the
+				 * guest has NOT concurrently dirtied shm_base (sp == rp).
+				 */
+				bool blob_dirty_r = false;
+				uint64_t off = 0;
+				while (off < b->size) {
+					size_t chunk = (b->size - off < 65536ULL)
+						? (size_t)(b->size - off) : 65536U;
+					if (memcmp(gpu_base + off, ref_base + off, chunk) == 0) {
+						off += chunk;
 						continue;
 					}
-					off += len;
+					uint64_t chunk_end = off + chunk;
+					while (off < chunk_end) {
+						size_t len = (b->size - off < 4096ULL)
+							? (size_t)(b->size - off) : 4096U;
+						if (memcmp(gpu_base + off, ref_base + off, len) != 0 &&
+						    memcmp(shm_base + off, ref_base + off, len) == 0) {
+							uint64_t run_end = off + len;
+							while (run_end < b->size) {
+								size_t nlen = (b->size - run_end < 4096ULL)
+									? (size_t)(b->size - run_end) : 4096U;
+								if (memcmp(gpu_base + run_end, ref_base + run_end, nlen) == 0 ||
+								    memcmp(shm_base + run_end, ref_base + run_end, nlen) != 0)
+									break;
+								run_end += nlen;
+							}
+							size_t rlen = (size_t)(run_end - off);
+							/* Single-snapshot L1-tiled copy via private ref_base (avoids double
+							 * reads from WC gpu_base and keeps ref_base == shm_base). */
+							guestd_snapshot_copy_tiled(
+								shm_base + off, ref_base + off,
+								gpu_base + off, rlen);
+							dirty_bytes += (uint64_t)rlen;
+							blob_dirty_r = true;
+							off = run_end;
+							if (off >= chunk_end)
+								break;
+							continue;
+						}
+						off += len;
+					}
+				}
+				if (blob_dirty_r) {
+					__atomic_store_n(&g->last_rhit_idx, i, __ATOMIC_RELAXED);
+					dirty_blobs_found++;
+					if (max_dirty_blobs > 0 && dirty_blobs_found >= max_dirty_blobs)
+						stop_scan = true;
 				}
 			}
-			if (blob_dirty_r) {
-				__atomic_store_n(&g->last_rhit_idx, i, __ATOMIC_RELAXED);
-				dirty_blobs_found++;
-				if (max_dirty_blobs > 0 && dirty_blobs_found >= max_dirty_blobs)
-					stop_scan = true;
-			}
+			pthread_mutex_unlock(bsl);
 		}
-		pthread_mutex_unlock(bsl);
-		if (stop_scan)
-			break;
+	}
+	uint64_t elapsed_ns = monotonic_ns() - t0_ns;
+	if (prefer_to_device) {
+		uint64_t u_calls = __atomic_add_fetch(&g->exact_stat_u_calls, 1ULL, __ATOMIC_RELAXED);
+		uint64_t u_ns = __atomic_add_fetch(&g->exact_stat_u_ns, elapsed_ns, __ATOMIC_RELAXED);
+		uint64_t u_scan = __atomic_add_fetch(&g->exact_stat_u_scan_bytes, scan_bytes, __ATOMIC_RELAXED);
+		uint64_t u_dirty = __atomic_add_fetch(&g->exact_stat_u_dirty_bytes, dirty_bytes, __ATOMIC_RELAXED);
+		if (u_calls == 500ULL || (u_calls > 0ULL && (u_calls % 5000ULL) == 0ULL)) {
+			uint64_t r_calls = __atomic_load_n(&g->exact_stat_r_calls, __ATOMIC_RELAXED);
+			uint64_t r_ns = __atomic_load_n(&g->exact_stat_r_ns, __ATOMIC_RELAXED);
+			fprintf(stderr,
+				"venus_guestd: exact_sync stats: U=%llu (avg=%.2fms scan=%.1fMiB dirty=%.1fKiB blobs=%u) R=%llu (avg=%.2fms)\n",
+				(unsigned long long)u_calls,
+				(double)u_ns / ((double)u_calls * 1e6),
+				(double)u_scan / ((double)u_calls * 1048576.0),
+				(double)u_dirty / ((double)u_calls * 1024.0),
+				scanned_blobs,
+				(unsigned long long)r_calls,
+				r_calls ? ((double)r_ns / ((double)r_calls * 1e6)) : 0.0);
+		}
+	} else {
+		__atomic_add_fetch(&g->exact_stat_r_calls, 1ULL, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&g->exact_stat_r_ns, elapsed_ns, __ATOMIC_RELAXED);
 	}
 	return any_active;
 }
@@ -4787,6 +4844,11 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				if (status == VENUS_OK) {
 					slot->use_virgl = want_virgl;
 					__atomic_store_n(&slot->in_use, true, __ATOMIC_RELEASE);
+					if (slot->exact_res_id && slot->virgl_map != NULL &&
+					    slot->shm_offset != 0 && slot->size > 0 &&
+					    slot->size <= slot->virgl_map_size) {
+						guestd_exact_mask_set(g, slot, true);
+					}
 				}
 			}
 			send_generic_reply(g, req, status);
@@ -5130,9 +5192,11 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				drop_efd = b->export_fd;
 				b->export_fd = -1;
 			}
-			__atomic_store_n(&b->dmabuf_scanout,
-				(fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF),
+			bool is_dmabuf_scanout = (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF);
+			__atomic_store_n(&b->dmabuf_scanout, is_dmabuf_scanout,
 				__ATOMIC_RELEASE);
+			if (is_dmabuf_scanout)
+				guestd_exact_mask_set(g, b, false);
 			if ((cmd.flags & VENUS_BLOB_EXPORT_FLAG_DELEGATE_PID) != 0U)
 				b->scanout_delegate_pid = cmd.flags & VENUS_BLOB_EXPORT_DELEGATE_PID_MASK;
 			else
