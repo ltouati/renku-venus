@@ -53,6 +53,7 @@
 #include <graphics/venus/venus_protocol.h>
 #include <graphics/venus/venus_ring.h>
 #include <graphics/venus/venus_vk_wire.h>
+#include "../guest/venus_seccomp.h"
 
 enum sec_status {
 	SEC_HARDENED = 0,
@@ -3497,6 +3498,56 @@ test_sec_65(const struct run_opts *opts)
 /* Entry Point                                                                */
 /* -------------------------------------------------------------------------- */
 
+static void *
+seccomp_tsync_sibling(void *arg)
+{
+	volatile int *stop = (volatile int *)arg;
+	while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE))
+		usleep(1000);
+	return NULL;
+}
+
+static bool
+verify_guestd_seccomp_kcmp_and_tsync_fallback(void)
+{
+#if defined(__linux__) && defined(__x86_64__) && defined(__NR_kcmp)
+	pid_t pid = fork();
+	if (pid < 0)
+		return false;
+	if (pid == 0) {
+		volatile int stop = 0;
+		pthread_t th;
+		if (pthread_create(&th, NULL, seccomp_tsync_sibling, (void *)&stop) != 0)
+			_exit(10);
+		/* Sibling lacks NO_NEW_PRIVS -> TSYNC returns positive TID; must fall
+		 * back to prctl(PR_SET_SECCOMP) and return true. */
+		bool ok = guestd_install_seccomp_filter();
+		/* Mesa/libdrm require kcmp(KCMP_FILE) for DRM/DMA-BUF FD deduplication. */
+		long krc = syscall(__NR_kcmp, getpid(), getpid(), 0, 0, 0);
+		int kerr = errno;
+		/* Denied syscalls (e.g. ptrace) must still fail with EPERM. */
+		errno = 0;
+		long prc = syscall(__NR_ptrace, 0, 0, 0, 0);
+		int perr = errno;
+		__atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+		pthread_join(th, NULL);
+		if (!ok)
+			_exit(11);
+		if (krc != 0 && kerr == EPERM)
+			_exit(12);
+		if (prc != -1 || perr != EPERM)
+			_exit(13);
+		_exit(0);
+	}
+	int st = 0;
+	if (waitpid(pid, &st, 0) != pid)
+		return false;
+	return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+#else
+	return true;
+#endif
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3570,6 +3621,11 @@ main(int argc, char **argv)
 	if (ran == 0) {
 		fprintf(stderr, "No matching finding for --only %s\n", opts.only ? opts.only : "");
 		return 2;
+	}
+
+	if (opts.only == NULL && !verify_guestd_seccomp_kcmp_and_tsync_fallback()) {
+		fprintf(stderr, "FAIL: guestd seccomp kcmp/TSYNC fallback regression check failed\n");
+		return 1;
 	}
 
 	return (opts.strict && reproduced > 0) ? 1 : 0;
