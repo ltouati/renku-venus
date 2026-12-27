@@ -68,8 +68,8 @@ trap cleanup_remote EXIT
 # Tiny stdlib-only Python CDP helper pushed to guest /tmp: waits for page load
 # and auto-clicks Google/YouTube GDPR consent buttons if shown.
 install_cdp_helper() {
-	ssh "$HOST" "rsl -- sh -c 'cat > /tmp/venus_cdp_helper.py <<\"PYEOF\"
-import base64, hashlib, json, os, socket, struct, sys, time, urllib.request
+	ssh "$HOST" "rsl -- tee /tmp/venus_cdp_helper.py >/dev/null" <<'PYEOF'
+import base64, json, os, socket, struct, sys, time, urllib.request
 
 port = int(sys.argv[1])
 timeout_s = float(sys.argv[2])
@@ -77,32 +77,32 @@ deadline = time.time() + timeout_s
 
 def get_page_ws():
     try:
-        with urllib.request.urlopen(f\"http://127.0.0.1:{port}/json/list\", timeout=2) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as r:
             for t in json.loads(r.read().decode()):
-                if t.get(\"type\") == \"page\" and t.get(\"webSocketDebuggerUrl\"):
-                    return t[\"webSocketDebuggerUrl\"]
+                if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                    return t["webSocketDebuggerUrl"]
     except Exception:
         return None
     return None
 
 def ws_eval(ws_url, expr):
-    rest = ws_url.split(\"ws://\", 1)[1]
-    hostport, path = rest.split(\"/\", 1)
-    host, p = hostport.split(\":\")
+    rest = ws_url.split("ws://", 1)[1]
+    hostport, path = rest.split("/", 1)
+    host, p = hostport.split(":")
     s = socket.create_connection((host, int(p)), timeout=5)
     key = base64.b64encode(os.urandom(16)).decode()
-    req = (f\"GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nUpgrade: websocket\r\n\"
-           f\"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n\"
-           f\"Sec-WebSocket-Version: 13\r\n\r\n\")
+    req = (f"GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nUpgrade: websocket\r\n"
+           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+           f"Sec-WebSocket-Version: 13\r\n\r\n")
     s.sendall(req.encode())
-    buf = b\"\"
-    while b\"\r\n\r\n\" not in buf:
+    buf = b""
+    while b"\r\n\r\n" not in buf:
         c = s.recv(4096)
         if not c:
             break
         buf += c
-    payload = json.dumps({\"id\": 1, \"method\": \"Runtime.evaluate\",
-                          \"params\": {\"expression\": expr, \"returnByValue\": True}}).encode()
+    payload = json.dumps({"id": 1, "method": "Runtime.evaluate",
+                          "params": {"expression": expr, "returnByValue": True}}).encode()
     mask = os.urandom(4)
     hdr = bytearray([0x81])
     n = len(payload)
@@ -110,51 +110,50 @@ def ws_eval(ws_url, expr):
         hdr.append(0x80 | n)
     elif n < 65536:
         hdr.append(0x80 | 126)
-        hdr.extend(struct.pack(\"!H\", n))
+        hdr.extend(struct.pack("!H", n))
     else:
         hdr.append(0x80 | 127)
-        hdr.extend(struct.pack(\"!Q\", n))
+        hdr.extend(struct.pack("!Q", n))
     hdr.extend(mask)
     s.sendall(bytes(hdr) + bytes(payload[i] ^ mask[i & 3] for i in range(n)))
     s.settimeout(3)
-    data = b\"\"
+    data = b""
     try:
         while True:
             chunk = s.recv(65536)
             if not chunk:
                 break
             data += chunk
-            if b\"\\\"id\\\":1\" in data:
+            if b'"id":1' in data:
                 break
     except Exception:
         pass
     s.close()
-    return data.decode(errors=\"ignore\")
+    return data.decode(errors="ignore")
 
-consent_js = \"\"\"(() => {
-  const keys = [\"tout accepter\", \"accept all\", \"i agree\", \"j'accepte\", \"tout refuser\", \"reject all\"];
-  for (const el of document.querySelectorAll(\"button, input[type=submit], [role=button]\")) {
-    const t = (el.innerText || el.value || el.getAttribute(\"aria-label\") || \"\").trim().toLowerCase();
-    if (keys.some(k => t === k || t.includes(k))) { el.click(); return \"clicked:\" + t; }
+consent_js = """(() => {
+  const keys = ["tout accepter", "accept all", "i agree", "j'accepte", "tout refuser", "reject all"];
+  for (const el of document.querySelectorAll("button, input[type=submit], [role=button]")) {
+    const t = (el.innerText || el.value || el.getAttribute("aria-label") || "").trim().toLowerCase();
+    if (keys.some(k => t === k || t.includes(k))) { el.click(); return "clicked:" + t; }
   }
-  return \"state:\" + document.readyState;
-})()\"\"\"
+  return "state:" + document.readyState;
+})()"""
 
 clicked = False
 while time.time() < deadline:
     ws = get_page_ws()
     if ws:
         res = ws_eval(ws, consent_js)
-        if \"clicked:\" in res:
+        if "clicked:" in res:
             clicked = True
             time.sleep(3)
             continue
-        if \"state:complete\" in res:
+        if "state:complete" in res:
             break
     time.sleep(1)
-print(\"cdp_done clicked=%s\" % clicked)
+print("cdp_done clicked=%s" % clicked)
 PYEOF
-'"
 }
 
 run_case() {
