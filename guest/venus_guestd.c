@@ -1216,7 +1216,7 @@ struct guestd_state {
 	int kms_wake_pipe[2];
 	pthread_mutex_t bar0_lock;
 	pthread_mutex_t vk_lock;
-	pthread_mutex_t exact_sync_lock;
+	pthread_mutex_t blob_sync_locks[GUESTD_MAX_BLOBS];
 	size_t sync_shadow_total_bytes;
 	size_t last_rhit_idx;
 	int exact_sync_listen_fd;
@@ -2817,16 +2817,22 @@ guestd_snapshot_copy_tiled(uint8_t *dst, uint8_t *ref,
 	}
 }
 
+static inline pthread_mutex_t *
+guestd_blob_sync_lock(struct guestd_state *g, const struct guest_blob_entry *b)
+{
+	return &g->blob_sync_locks[(size_t)(b - g->blobs)];
+}
+
 static bool
-guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_filter,
+guestd_sync_exact_host3d_blobs_ex(struct guestd_state *g, uint32_t ch_filter,
 	uint32_t ctx_filter, bool prefer_to_device,
 	uint64_t size_filter, uint32_t max_dirty_blobs);
 
 static bool
-guestd_sync_exact_host3d_blobs_locked(struct guestd_state *g, uint32_t ch_filter,
+guestd_sync_exact_host3d_blobs(struct guestd_state *g, uint32_t ch_filter,
 	uint32_t ctx_filter, bool prefer_to_device)
 {
-	return guestd_sync_exact_host3d_blobs_ex_locked(g, ch_filter, ctx_filter,
+	return guestd_sync_exact_host3d_blobs_ex(g, ch_filter, ctx_filter,
 		prefer_to_device, 0ULL, 0U);
 }
 
@@ -2893,16 +2899,14 @@ guestd_exact_sync_thread_main(void *arg)
 				memcpy(&r_count_hint, extra, 4);
 				memcpy(&r_size_hint, extra + 4, 4);
 			}
-			pthread_mutex_lock(&g->exact_sync_lock);
 			if (op == 'U') {
-				(void)guestd_sync_exact_host3d_blobs_locked(g, 0xFFFFFFFFU, 0, true);
+				(void)guestd_sync_exact_host3d_blobs(g, 0xFFFFFFFFU, 0, true);
 			} else if (op == 'R') {
-				(void)guestd_sync_exact_host3d_blobs_locked(g, 0xFFFFFFFFU, 0, false);
+				(void)guestd_sync_exact_host3d_blobs(g, 0xFFFFFFFFU, 0, false);
 			} else if (op == 'r') {
-				(void)guestd_sync_exact_host3d_blobs_ex_locked(g, 0xFFFFFFFFU, 0, false,
+				(void)guestd_sync_exact_host3d_blobs_ex(g, 0xFFFFFFFFU, 0, false,
 					(uint64_t)r_size_hint, r_count_hint);
 			}
-			pthread_mutex_unlock(&g->exact_sync_lock);
 			char ack = 'K';
 			if (send(clients[i], &ack, 1, MSG_NOSIGNAL) != 1) {
 				close(clients[i]);
@@ -3699,7 +3703,8 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	}
 	if (b->use_virgl && g->virgl.active) {
 		uint32_t vres = guestd_blob_virgl_id(b);
-		pthread_mutex_lock(&g->exact_sync_lock);
+		pthread_mutex_t *bsl = guestd_blob_sync_lock(g, b);
+		pthread_mutex_lock(bsl);
 		bool had_map = (b->virgl_map != NULL);
 		b->virgl_map = NULL;
 		b->virgl_map_size = 0;
@@ -3710,7 +3715,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 			g->sync_shadow_total_bytes = 0;
 		b->sync_shadow = NULL;
 		b->sync_shadow_size = 0;
-		pthread_mutex_unlock(&g->exact_sync_lock);
+		pthread_mutex_unlock(bsl);
 		free(old_shadow);
 		if (had_map && g->virgl.resource_unmap != NULL) {
 			(void)g->virgl.resource_unmap(vres);
@@ -3723,12 +3728,10 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 		g->virgl.resource_unref(vres);
 	}
 	bool had_scanout = (b->scanout_token != 0);
-	bool need_exact_lock = ((b->exact_res_id && b->shm_offset != 0) ||
-		b->sync_shadow != NULL);
+	pthread_mutex_t *bsl = guestd_blob_sync_lock(g, b);
 	if (had_scanout)
 		pthread_mutex_lock(&g->vk_lock);
-	if (need_exact_lock)
-		pthread_mutex_lock(&g->exact_sync_lock);
+	pthread_mutex_lock(bsl);
 	b->virgl_map = NULL;
 	b->virgl_map_size = 0;
 	if (b->sync_shadow != NULL) {
@@ -3744,8 +3747,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	b->scanout_token = 0;
 	b->scanout_delegate_pid = 0;
 	__atomic_store_n(&b->in_use, false, __ATOMIC_RELEASE);
-	if (need_exact_lock)
-		pthread_mutex_unlock(&g->exact_sync_lock);
+	pthread_mutex_unlock(bsl);
 	if (had_scanout)
 		pthread_mutex_unlock(&g->vk_lock);
 }
@@ -4089,36 +4091,45 @@ guestd_handle_gpu_policy(struct guestd_state *g,
 
 
 static bool
-guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_filter,
+guestd_sync_exact_host3d_blobs_ex(struct guestd_state *g, uint32_t ch_filter,
 	uint32_t ctx_filter, bool prefer_to_device,
 	uint64_t size_filter, uint32_t max_dirty_blobs)
 {
 	bool any_active = false;
 	uint32_t dirty_blobs_found = 0;
 	size_t start_idx = (!prefer_to_device && max_dirty_blobs > 0)
-		? ((g->last_rhit_idx + 1U) % GUESTD_MAX_BLOBS) : 0U;
+		? ((__atomic_load_n(&g->last_rhit_idx, __ATOMIC_RELAXED) + 1U) % GUESTD_MAX_BLOBS) : 0U;
 	for (size_t step = 0; step < GUESTD_MAX_BLOBS; step++) {
 		size_t i = (start_idx + step) % GUESTD_MAX_BLOBS;
 		struct guest_blob_entry *b = &g->blobs[i];
+		if (!__atomic_load_n(&b->in_use, __ATOMIC_ACQUIRE))
+			continue;
+		pthread_mutex_t *bsl = &g->blob_sync_locks[i];
+		pthread_mutex_lock(bsl);
 		if (!__atomic_load_n(&b->in_use, __ATOMIC_ACQUIRE) || !b->exact_res_id ||
 		    b->virgl_map == NULL || b->shm_offset == 0 ||
-		    b->size == 0 || b->size > b->virgl_map_size)
+		    b->size == 0 || b->size > b->virgl_map_size) {
+			pthread_mutex_unlock(bsl);
 			continue;
-		if (size_filter != 0ULL && b->size != size_filter)
+		}
+		if ((size_filter != 0ULL && b->size != size_filter) ||
+		    (ch_filter != 0xFFFFFFFFU && b->owner_ch != ch_filter) ||
+		    (ctx_filter != 0 && b->ctx_id != ctx_filter) ||
+		    b->owner_ch > VENUS_MAX_CLIENT_CHANNELS) {
+			pthread_mutex_unlock(bsl);
 			continue;
-		if (ch_filter != 0xFFFFFFFFU && b->owner_ch != ch_filter)
-			continue;
-		if (ctx_filter != 0 && b->ctx_id != ctx_filter)
-			continue;
-		if (b->owner_ch > VENUS_MAX_CLIENT_CHANNELS)
-			continue;
+		}
 		struct guestd_channel *ch = &g->channels[b->owner_ch];
 		if (ch->shm_base == NULL || b->shm_offset > ch->shm_size ||
-		    b->size > ch->shm_size - b->shm_offset)
+		    b->size > ch->shm_size - b->shm_offset) {
+			pthread_mutex_unlock(bsl);
 			continue;
+		}
 		if (!prefer_to_device &&
-		    b->virgl_map_info != 0U && b->virgl_map_info != 1U)
+		    b->virgl_map_info != 0U && b->virgl_map_info != 1U) {
+			pthread_mutex_unlock(bsl);
 			continue;
+		}
 		any_active = true;
 		uint8_t *shm_base = ch->shm_base + b->shm_offset;
 		uint8_t *gpu_base = (uint8_t *)b->virgl_map;
@@ -4127,9 +4138,11 @@ guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_fil
 				memcpy(gpu_base, shm_base, (size_t)b->size);
 			else
 				memcpy(shm_base, gpu_base, (size_t)b->size);
+			pthread_mutex_unlock(bsl);
 			continue;
 		}
 		uint8_t *ref_base = b->sync_shadow;
+		bool stop_scan = false;
 		if (prefer_to_device) {
 			/*
 			 * Guest -> GPU ('U', before vkQueueSubmit):
@@ -4220,24 +4233,17 @@ guestd_sync_exact_host3d_blobs_ex_locked(struct guestd_state *g, uint32_t ch_fil
 				}
 			}
 			if (blob_dirty_r) {
-				g->last_rhit_idx = i;
+				__atomic_store_n(&g->last_rhit_idx, i, __ATOMIC_RELAXED);
 				dirty_blobs_found++;
 				if (max_dirty_blobs > 0 && dirty_blobs_found >= max_dirty_blobs)
-					break;
+					stop_scan = true;
 			}
 		}
+		pthread_mutex_unlock(bsl);
+		if (stop_scan)
+			break;
 	}
 	return any_active;
-}
-
-static bool
-guestd_sync_exact_host3d_blobs(struct guestd_state *g, uint32_t ch_filter,
-	uint32_t ctx_filter, bool prefer_to_device)
-{
-	pthread_mutex_lock(&g->exact_sync_lock);
-	bool any = guestd_sync_exact_host3d_blobs_locked(g, ch_filter, ctx_filter, prefer_to_device);
-	pthread_mutex_unlock(&g->exact_sync_lock);
-	return any;
 }
 
 static int
@@ -4743,17 +4749,11 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 									if (exact_res_id && !detached &&
 									    cmd.size > 0 && cmd.size <= (32ULL << 20) &&
 									    guestd_shm_range_valid(g, cmd.shm_offset, cmd.size)) {
-										bool budget_ok = false;
-										pthread_mutex_lock(&g->exact_sync_lock);
 										if (g->sync_shadow_total_bytes <= k_max_total_shadow &&
 										    (size_t)cmd.size <= k_max_total_shadow - g->sync_shadow_total_bytes) {
-											g->sync_shadow_total_bytes += (size_t)cmd.size;
-											budget_ok = true;
-										}
-										pthread_mutex_unlock(&g->exact_sync_lock);
-										if (budget_ok) {
 											sh = (uint8_t *)calloc(1, (size_t)cmd.size);
 											if (sh != NULL) {
+												g->sync_shadow_total_bytes += (size_t)cmd.size;
 												if (mi == 0U || mi == 1U) {
 													memcpy(sh, vmap, (size_t)cmd.size);
 													memcpy(g->shm_base + cmd.shm_offset, vmap, (size_t)cmd.size);
@@ -4761,23 +4761,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 													memset(g->shm_base + cmd.shm_offset, 0, (size_t)cmd.size);
 												}
 												sh_size = (size_t)cmd.size;
-											} else {
-												pthread_mutex_lock(&g->exact_sync_lock);
-												if (g->sync_shadow_total_bytes >= (size_t)cmd.size)
-													g->sync_shadow_total_bytes -= (size_t)cmd.size;
-												else
-													g->sync_shadow_total_bytes = 0;
-												pthread_mutex_unlock(&g->exact_sync_lock);
 											}
 										}
 									}
-									pthread_mutex_lock(&g->exact_sync_lock);
 									slot->virgl_map = vmap;
 									slot->virgl_map_size = vsize;
 									slot->virgl_map_info = mi;
 									slot->sync_shadow = sh;
 									slot->sync_shadow_size = sh_size;
-									pthread_mutex_unlock(&g->exact_sync_lock);
 								} else if (g->virgl.resource_unmap != NULL) {
 									(void)g->virgl.resource_unmap(vres);
 								}
@@ -4786,14 +4777,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					}
 				}
 				if (status == VENUS_OK) {
-					bool need_exact_lock = (slot->exact_res_id &&
-						slot->shm_offset != 0 && slot->virgl_map != NULL);
-					if (need_exact_lock)
-						pthread_mutex_lock(&g->exact_sync_lock);
 					slot->use_virgl = want_virgl;
 					__atomic_store_n(&slot->in_use, true, __ATOMIC_RELEASE);
-					if (need_exact_lock)
-						pthread_mutex_unlock(&g->exact_sync_lock);
 				}
 			}
 			send_generic_reply(g, req, status);
@@ -4895,20 +4880,24 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				}
 				bool lock_exact = ((b->exact_res_id && b->shm_offset != 0) ||
 					b->sync_shadow != NULL);
-				if (lock_exact)
-					pthread_mutex_lock(&g->exact_sync_lock);
+				pthread_mutex_t *bsl = lock_exact ? guestd_blob_sync_lock(g, b) : NULL;
+				if (bsl != NULL)
+					pthread_mutex_lock(bsl);
 				uint8_t *shm_ptr = g->shm_base + sync_shm_off;
 				uint8_t *dev_ptr = (uint8_t *)b->virgl_map + cmd.offset;
+				bool have_shadow = (b->sync_shadow != NULL &&
+					cmd.offset <= b->sync_shadow_size &&
+					cmd.size <= b->sync_shadow_size - cmd.offset);
+				uint8_t *sh_ptr = have_shadow ? (b->sync_shadow + cmd.offset) : NULL;
 				if (dir == VENUS_BLOB_SYNC_TO_DEVICE) {
-					memcpy(dev_ptr, shm_ptr, (size_t)cmd.size);
-					if (b->sync_shadow != NULL &&
-					    cmd.offset <= b->sync_shadow_size &&
-					    cmd.size <= b->sync_shadow_size - cmd.offset) {
-						memcpy(b->sync_shadow + cmd.offset, shm_ptr,
-							(size_t)cmd.size);
+					if (sh_ptr != NULL) {
+						guestd_snapshot_copy_tiled(dev_ptr, sh_ptr,
+							shm_ptr, (size_t)cmd.size);
+					} else {
+						memcpy(dev_ptr, shm_ptr, (size_t)cmd.size);
 					}
-					if (lock_exact)
-						pthread_mutex_unlock(&g->exact_sync_lock);
+					if (bsl != NULL)
+						pthread_mutex_unlock(bsl);
 					send_generic_reply(g, req, VENUS_OK);
 				} else if (want_dirty && !explicit_shm && b->shm_offset != 0) {
 					uint64_t dirty_rsp[2] = { 0, 0 };
@@ -4920,8 +4909,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 							chunk = VENUS_PAGE_SIZE;
 						if (memcmp(shm_ptr + off, dev_ptr + off,
 								(size_t)chunk) != 0) {
-							memcpy(shm_ptr + off, dev_ptr + off,
-								(size_t)chunk);
+							if (sh_ptr != NULL) {
+								guestd_snapshot_copy_tiled(
+									shm_ptr + off, sh_ptr + off,
+									dev_ptr + off, (size_t)chunk);
+							} else {
+								memcpy(shm_ptr + off, dev_ptr + off,
+									(size_t)chunk);
+							}
 							if (!any_dirty) {
 								dirty_rsp[0] = cmd.offset + off;
 								any_dirty = true;
@@ -4930,14 +4925,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 						}
 						off += chunk;
 					}
-					if (b->sync_shadow != NULL &&
-					    cmd.offset <= b->sync_shadow_size &&
-					    cmd.size <= b->sync_shadow_size - cmd.offset) {
-						memcpy(b->sync_shadow + cmd.offset, shm_ptr,
-							(size_t)cmd.size);
-					}
-					if (lock_exact)
-						pthread_mutex_unlock(&g->exact_sync_lock);
+					if (bsl != NULL)
+						pthread_mutex_unlock(bsl);
 					if ((req->flags & VENUS_MSG_FLAG_SYNC) != 0) {
 						struct venus_msg_header rsp;
 						memset(&rsp, 0, sizeof(rsp));
@@ -4949,15 +4938,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 							(uint32_t)sizeof(dirty_rsp));
 					}
 				} else {
-					memcpy(shm_ptr, dev_ptr, (size_t)cmd.size);
-					if (b->sync_shadow != NULL &&
-					    cmd.offset <= b->sync_shadow_size &&
-					    cmd.size <= b->sync_shadow_size - cmd.offset) {
-						memcpy(b->sync_shadow + cmd.offset, shm_ptr,
-							(size_t)cmd.size);
+					if (sh_ptr != NULL) {
+						guestd_snapshot_copy_tiled(shm_ptr, sh_ptr,
+							dev_ptr, (size_t)cmd.size);
+					} else {
+						memcpy(shm_ptr, dev_ptr, (size_t)cmd.size);
 					}
-					if (lock_exact)
-						pthread_mutex_unlock(&g->exact_sync_lock);
+					if (bsl != NULL)
+						pthread_mutex_unlock(bsl);
 					if (want_dirty && (req->flags & VENUS_MSG_FLAG_SYNC) != 0) {
 						uint64_t dirty_rsp[2] = {
 							cmd.offset, cmd.offset + cmd.size
@@ -6876,7 +6864,8 @@ main(int argc, char **argv)
 	g.rr_next_ch = 1U;
 	pthread_mutex_init(&g.bar0_lock, NULL);
 	pthread_mutex_init(&g.vk_lock, NULL);
-	pthread_mutex_init(&g.exact_sync_lock, NULL);
+	for (uint32_t i = 0; i < GUESTD_MAX_BLOBS; i++)
+		pthread_mutex_init(&g.blob_sync_locks[i], NULL);
 	g.exact_sync_listen_fd = -1;
 	for (uint32_t i = 0; i < VENUS_MAX_CHANNELS; i++) {
 		g.channels[i].channel_id = i;
@@ -7013,7 +7002,8 @@ main(int argc, char **argv)
 		guestd_teardown_channel(&g, ch);
 		pthread_mutex_destroy(&g.channels[ch].g2h_lock);
 	}
-	pthread_mutex_destroy(&g.exact_sync_lock);
+	for (uint32_t i = 0; i < GUESTD_MAX_BLOBS; i++)
+		pthread_mutex_destroy(&g.blob_sync_locks[i]);
 	pthread_mutex_destroy(&g.vk_lock);
 	pthread_mutex_destroy(&g.bar0_lock);
 	g.rvk = NULL;
