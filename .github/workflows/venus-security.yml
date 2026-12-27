@@ -614,23 +614,23 @@ jobs:
         id: source_rev
         run: |
           set -euo pipefail
-          SHA="$(git ls-remote https://github.com/ltouati/Source.git refs/heads/main | awk '{print $1}')"
+          SHA="$(git ls-remote https://github.com/ltouati/Source.git refs/heads/renku-reverse-venus | awk '{print $1}')"
           test -n "$SHA"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
-          echo "Resolved ltouati/Source main=${SHA}"
+          echo "Resolved ltouati/Source renku-reverse-venus=${SHA}"
 
       - name: Shallow-clone RenkuOS Source (headers & sysroot build)
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch main https://github.com/ltouati/Source.git /tmp/haiku-source
+          git clone --depth=1 --branch renku-reverse-venus https://github.com/ltouati/Source.git /tmp/haiku-source
 
       - name: Cache Haiku x86_64 host sysroot objects
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/haiku-source/generated.x86_64
-          key: renku-venus-haiku-sysroot-x86_64-v1-${{ steps.source_rev.outputs.sha }}
+          key: renku-venus-haiku-sysroot-x86_64-v2-${{ steps.source_rev.outputs.sha }}
           restore-keys: |
-            renku-venus-haiku-sysroot-x86_64-v1-
+            renku-venus-haiku-sysroot-x86_64-v2-
 
       - name: Cache Cargo & Rustup for host gpu_microvm cross-build
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
