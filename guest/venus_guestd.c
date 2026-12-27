@@ -1000,6 +1000,7 @@ struct guest_blob_entry {
 	bool in_use;
 	bool use_virgl;
 	bool exact_res_id;
+	bool dmabuf_scanout;
 	uint32_t owner_ch;
 	uint32_t resource_id;
 	uint32_t ctx_id;
@@ -3746,6 +3747,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	b->use_virgl = false;
 	b->scanout_token = 0;
 	b->scanout_delegate_pid = 0;
+	__atomic_store_n(&b->dmabuf_scanout, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&b->in_use, false, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(bsl);
 	if (had_scanout)
@@ -4108,7 +4110,8 @@ guestd_sync_exact_host3d_blobs_ex(struct guestd_state *g, uint32_t ch_filter,
 		pthread_mutex_lock(bsl);
 		if (!__atomic_load_n(&b->in_use, __ATOMIC_ACQUIRE) || !b->exact_res_id ||
 		    b->virgl_map == NULL || b->shm_offset == 0 ||
-		    b->size == 0 || b->size > b->virgl_map_size) {
+		    b->size == 0 || b->size > b->virgl_map_size ||
+		    __atomic_load_n(&b->dmabuf_scanout, __ATOMIC_ACQUIRE)) {
 			pthread_mutex_unlock(bsl);
 			continue;
 		}
@@ -5109,11 +5112,20 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 				break;
 			}
-			/* SEC-59: Close export_fd immediately after successful import so
-			 * kms_worker never blocks in poll() while holding g->vk_lock. */
+			/* SEC-59: Close non-DMABUF export FDs immediately after import;
+			 * retain DMABUF export_fd (FD_CLOEXEC, capped per client, closed on
+			 * destroy/re-export) so kms_worker can wait on dma_resv write fences
+			 * outside g->vk_lock before scanning out 3D overlays. */
 			pthread_mutex_lock(&g->vk_lock);
-			int drop_efd = b->export_fd;
-			b->export_fd = -1;
+			int drop_efd = -1;
+			if (b->export_fd >= 0 &&
+			    b->export_fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF) {
+				drop_efd = b->export_fd;
+				b->export_fd = -1;
+			}
+			__atomic_store_n(&b->dmabuf_scanout,
+				(fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF),
+				__ATOMIC_RELEASE);
 			if ((cmd.flags & VENUS_BLOB_EXPORT_FLAG_DELEGATE_PID) != 0U)
 				b->scanout_delegate_pid = cmd.flags & VENUS_BLOB_EXPORT_DELEGATE_PID_MASK;
 			else

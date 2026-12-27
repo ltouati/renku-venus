@@ -2131,6 +2131,14 @@ kms_drm_flip_fb(struct kms_state *k, struct kms_output *o, uint32_t fb_id,
 		errno = 0;
 		int rc = k->fn_atomic_commit(k->drm_fd, areq, flags, NULL);
 		int saved_errno = errno;
+		if (rc == -EBUSY || (rc < 0 && saved_errno == EBUSY)) {
+			/* Previous flip still pending on CRTC: drain vblank and retry once
+			 * so we never drop the new frame or advance active_slot falsely. */
+			kms_drain_drm_events_for(k, 50, o);
+			errno = 0;
+			rc = k->fn_atomic_commit(k->drm_fd, areq, flags, NULL);
+			saved_errno = errno;
+		}
 		k->fn_atomic_free(areq);
 		if (rc == 0) {
 			bool was_initial = !o->drm_atomic_modeset_done;
@@ -2146,8 +2154,7 @@ kms_drm_flip_fb(struct kms_state *k, struct kms_output *o, uint32_t fb_id,
 			return true;
 		}
 		if (rc == -EBUSY || (rc < 0 && saved_errno == EBUSY)) {
-			kms_drain_drm_events_for(k, 50, o);
-			return true;
+			return false;
 		}
 		fprintf(stderr, "venus_guestd: drmModeAtomicCommit out[%u] failed (rc=%d errno=%d); using legacy KMS\n",
 			o->output_id, rc, saved_errno);
@@ -3389,6 +3396,42 @@ kms_wait_dmabuf_write_fence(int dmabuf_fd, uint32_t fd_type)
 	} while (rc < 0 && errno == EINTR);
 }
 
+/* Snapshot and dup() overlay DMA-BUF export FDs under g->vk_lock, then wait on
+ * their dma_resv write fences OUTSIDE g->vk_lock so cross-instance GPU renders
+ * finish before scanout without ever stalling concurrent Vulkan clients. */
+static void
+kms_wait_overlay_dmabuf_fences(struct guestd_state *g,
+	const struct venus_cmd_kms_present_frame *cmd)
+{
+	if (g == NULL || cmd == NULL || cmd->overlay_count == 0U)
+		return;
+	int wait_fds[VENUS_KMS_MAX_OVERLAYS];
+	uint32_t wait_count = 0U;
+
+	pthread_mutex_lock(&g->vk_lock);
+	for (uint32_t i = 0; i < cmd->overlay_count && i < VENUS_KMS_MAX_OVERLAYS; i++) {
+		const struct venus_kms_overlay_rect *ov = &cmd->overlays[i];
+		if ((ov->flags & VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN) == 0U ||
+		    ov->dst_w == 0U || ov->dst_h == 0U)
+			continue;
+		struct guest_blob_entry *sb =
+			guestd_find_scanout_blob(g, ov->owner_ch, ov->vk_image_id);
+		if (sb != NULL &&
+		    sb->export_fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF &&
+		    sb->export_fd >= 0) {
+			int dup_fd = fcntl(sb->export_fd, F_DUPFD_CLOEXEC, 0);
+			if (dup_fd >= 0)
+				wait_fds[wait_count++] = dup_fd;
+		}
+	}
+	pthread_mutex_unlock(&g->vk_lock);
+
+	for (uint32_t i = 0; i < wait_count; i++) {
+		kms_wait_dmabuf_write_fence(wait_fds[i], VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF);
+		close(wait_fds[i]);
+	}
+}
+
 static uint32_t
 kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 	struct kms_output *o, const struct venus_cmd_kms_present_frame *cmd,
@@ -3423,7 +3466,6 @@ kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 			if (sb != NULL && sb->scanout_vk_buf != 0 &&
 			    sb->scanout_vk_img != 0 &&
 			    sb->scanout_width > 0 && sb->scanout_height > 0) {
-				kms_wait_dmabuf_write_fence(sb->export_fd, sb->export_fd_type);
 				copy_vk_buf = sb->scanout_vk_buf;
 				copy_vk_img = sb->scanout_vk_img;
 				copy_w = sb->scanout_width;
@@ -4404,6 +4446,8 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			underlay_count, top_overlay_count, do_underlay_blend,
 			first_u_dst_x, first_u_dst_y, first_u_dst_w, first_u_dst_h,
 			cmd.desktop_width, cmd.desktop_height);
+
+		kms_wait_overlay_dmabuf_fences(g, &cmd);
 
 		pthread_mutex_lock(&g->vk_lock);
 		bool had_in_flight = guestd_vk_has_in_flight(g);
