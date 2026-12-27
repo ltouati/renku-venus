@@ -3722,7 +3722,9 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 		}
 		g->virgl.resource_unref(vres);
 	}
-	pthread_mutex_lock(&g->vk_lock);
+	bool had_scanout = (b->scanout_token != 0);
+	if (had_scanout)
+		pthread_mutex_lock(&g->vk_lock);
 	pthread_mutex_lock(&g->exact_sync_lock);
 	b->virgl_map = NULL;
 	b->virgl_map_size = 0;
@@ -3740,7 +3742,8 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	b->scanout_delegate_pid = 0;
 	b->in_use = false;
 	pthread_mutex_unlock(&g->exact_sync_lock);
-	pthread_mutex_unlock(&g->vk_lock);
+	if (had_scanout)
+		pthread_mutex_unlock(&g->vk_lock);
 }
 
 
@@ -4776,12 +4779,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					}
 				}
 				if (status == VENUS_OK) {
-					pthread_mutex_lock(&g->vk_lock);
 					pthread_mutex_lock(&g->exact_sync_lock);
 					slot->use_virgl = want_virgl;
 					slot->in_use = true;
 					pthread_mutex_unlock(&g->exact_sync_lock);
-					pthread_mutex_unlock(&g->vk_lock);
 				}
 			}
 			send_generic_reply(g, req, status);
@@ -5108,23 +5109,18 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 				break;
 			}
-			/* SEC-59: Close non-DMABUF export FDs immediately after import;
-			 * retain DMABUF export_fd (already FD_CLOEXEC, capped at 8/client,
-			 * closed in guestd_destroy_blob_entry) for dma_resv write-fence sync. */
-			pthread_mutex_lock(&g->vk_lock);
-			int drop_efd = -1;
-			if (b->export_fd >= 0 &&
-			    b->export_fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF) {
-				drop_efd = b->export_fd;
+			/* SEC-59: Close export_fd immediately after successful import so
+			 * kms_worker never blocks in poll() while holding g->vk_lock. */
+			if (b->export_fd >= 0) {
+				close(b->export_fd);
 				b->export_fd = -1;
 			}
+			pthread_mutex_lock(&g->vk_lock);
 			if ((cmd.flags & VENUS_BLOB_EXPORT_FLAG_DELEGATE_PID) != 0U)
 				b->scanout_delegate_pid = cmd.flags & VENUS_BLOB_EXPORT_DELEGATE_PID_MASK;
 			else
 				b->scanout_delegate_pid = 0;
 			pthread_mutex_unlock(&g->vk_lock);
-			if (drop_efd >= 0)
-				close(drop_efd);
 			rsp.resource_id = b->resource_id;
 			rsp.scanout_token = b->scanout_token;
 			rsp.fd_type = fd_type;

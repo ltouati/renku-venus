@@ -136,8 +136,6 @@ vaapi_worker_install_seccomp_filter(void)
 		SECCOMP_FILTER_FLAG_TSYNC, &prog) == 0) {
 		return true;
 	}
-	if (errno != ENOSYS)
-		return false;
 #endif
 	return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
 }
@@ -214,9 +212,6 @@ guestd_install_seccomp_filter(void)
 #ifdef __NR_pidfd_getfd
 		VSEC_DENY_SYSCALL(__NR_pidfd_getfd),
 #endif
-#ifdef __NR_kcmp
-		VSEC_DENY_SYSCALL(__NR_kcmp),
-#endif
 #ifdef __NR_fsopen
 		VSEC_DENY_SYSCALL(__NR_fsopen),
 #endif
@@ -272,8 +267,6 @@ guestd_install_seccomp_filter(void)
 		SECCOMP_FILTER_FLAG_TSYNC, &prog) == 0) {
 		return true;
 	}
-	if (errno != ENOSYS)
-		return false;
 #endif
 	return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
 }
