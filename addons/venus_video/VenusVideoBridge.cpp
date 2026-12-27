@@ -302,6 +302,8 @@ VenusVideoBridge::_EnsureBitstreamCapacity(size_t needed)
 	if (api.blob_create(fClient, fCtxId, VENUS_BLOB_MEM_GUEST,
 			VENUS_BLOB_FLAG_MAPPABLE, 0, allocSize, b) != 0
 		|| b->host_ptr == NULL) {
+		if (b->resource_id != 0)
+			api.blob_destroy(fClient, fCtxId, b);
 		delete b;
 		return false;
 	}
@@ -333,6 +335,8 @@ VenusVideoBridge::_EnsureOutputCapacity(size_t needed)
 	if (api.blob_create(fClient, fCtxId, VENUS_BLOB_MEM_GUEST,
 			VENUS_BLOB_FLAG_MAPPABLE, 0, allocSize, b) != 0
 		|| b->host_ptr == NULL) {
+		if (b->resource_id != 0)
+			api.blob_destroy(fClient, fCtxId, b);
 		delete b;
 		return false;
 	}
@@ -381,6 +385,8 @@ VenusVideoBridge::DecodePacket(const uint8_t* data, size_t size, int64_t pts,
 	bool wantBgra32, bool exportScanout, bool skipCpuCopy, AVFrame* outFrame,
 	bool* outFrameReady, uint32* outScanoutToken, bool* outSkippedCpuCopy)
 {
+	if (outFrameReady == NULL)
+		return B_BAD_VALUE;
 	*outFrameReady = false;
 	if (outScanoutToken != NULL)
 		*outScanoutToken = 0;
@@ -388,7 +394,7 @@ VenusVideoBridge::DecodePacket(const uint8_t* data, size_t size, int64_t pts,
 		*outSkippedCpuCopy = false;
 	if (fClient == NULL || fSessionId == 0 || outFrame == NULL)
 		return B_NO_INIT;
-	if (size > VENUS_VIDEO_MAX_PACKET_SIZE)
+	if (size > VENUS_VIDEO_MAX_PACKET_SIZE || (size > 0 && data == NULL))
 		return B_BAD_VALUE;
 
 	if (size > 0 && !_EnsureBitstreamCapacity(size))
@@ -463,6 +469,8 @@ VenusVideoBridge::FlushDrain(bool wantBgra32, bool exportScanout,
 	bool skipCpuCopy, AVFrame* outFrame, bool* outFrameReady,
 	uint32* outScanoutToken, bool* outSkippedCpuCopy)
 {
+	if (outFrameReady == NULL)
+		return B_BAD_VALUE;
 	*outFrameReady = false;
 	if (outScanoutToken != NULL)
 		*outScanoutToken = 0;
@@ -565,7 +573,8 @@ VenusVideoBridge::DecodePacket(const uint8_t*, size_t, int64_t, bool, bool,
 	bool, AVFrame*, bool* outFrameReady, uint32* outScanoutToken,
 	bool* outSkippedCpuCopy)
 {
-	*outFrameReady = false;
+	if (outFrameReady != NULL)
+		*outFrameReady = false;
 	if (outScanoutToken != NULL)
 		*outScanoutToken = 0;
 	if (outSkippedCpuCopy != NULL)
@@ -577,7 +586,8 @@ status_t
 VenusVideoBridge::FlushDrain(bool, bool, bool, AVFrame*, bool* outFrameReady,
 	uint32* outScanoutToken, bool* outSkippedCpuCopy)
 {
-	*outFrameReady = false;
+	if (outFrameReady != NULL)
+		*outFrameReady = false;
 	if (outScanoutToken != NULL)
 		*outScanoutToken = 0;
 	if (outSkippedCpuCopy != NULL)

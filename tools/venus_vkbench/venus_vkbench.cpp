@@ -478,7 +478,12 @@ main(int argc, char **argv)
 
 	uint32_t pd_count = 1;
 	VkPhysicalDevice phys = NULL;
-	vkEnumeratePhysicalDevices(inst, &pd_count, &phys);
+	VkResult pdr = vkEnumeratePhysicalDevices(inst, &pd_count, &phys);
+	if ((pdr != VK_SUCCESS && pdr != VK_INCOMPLETE) || pd_count == 0 || phys == NULL) {
+		fprintf(stderr, "venus_vkbench: vkEnumeratePhysicalDevices failed (rc=%d)\n",
+			(int)pdr);
+		return 1;
+	}
 	VkPhysicalDeviceProperties props;
 	VkPhysicalDeviceMemoryProperties mp;
 	vkGetPhysicalDeviceProperties(phys, &props);
@@ -541,7 +546,11 @@ main(int argc, char **argv)
 	VkImage sc_imgs[4] = {};
 	VkImageView sc_views[4] = {};
 	VkFramebuffer sc_fbs[4] = {};
-	vkGetSwapchainImagesKHR(dev, swapchain, &img_cnt, sc_imgs);
+	if (vkGetSwapchainImagesKHR(dev, swapchain, &img_cnt, sc_imgs) != VK_SUCCESS
+	    || img_cnt == 0 || img_cnt > 4U) {
+		fprintf(stderr, "venus_vkbench: vkGetSwapchainImagesKHR failed\n");
+		return 1;
+	}
 
 	VkAttachmentDescription color_att = {};
 	color_att.format = VK_FORMAT_B8G8R8A8_UNORM;
@@ -604,6 +613,10 @@ main(int argc, char **argv)
 		vmr.size = sizeof(kCrystalVerts);
 	uint32_t vmt = find_mem_type(&mp, vmr.memoryTypeBits,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	if (vmt == UINT32_MAX) {
+		fprintf(stderr, "venus_vkbench: no host-visible memory type\n");
+		return 1;
+	}
 	VkMemoryAllocateInfo vmai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, vmr.size, vmt };
 	if (vkAllocateMemory(dev, &vmai, NULL, &vbo_mem) != VK_SUCCESS) {
 		fprintf(stderr, "venus_vkbench: vkAllocateMemory failed\n");
@@ -752,7 +765,11 @@ main(int argc, char **argv)
 	for (uint32_t f = 0; f < frames; f++) {
 		uint64_t tf0 = now_ns();
 		uint32_t img_idx = 0;
-		vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, 0, 0, &img_idx);
+		if (vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, 0, 0, &img_idx) != VK_SUCCESS
+		    || img_idx >= img_cnt) {
+			fprintf(stderr, "venus_vkbench: vkAcquireNextImageKHR failed on frame %u\n", f);
+			return 1;
+		}
 
 		VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
 			NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
@@ -816,6 +833,8 @@ main(int argc, char **argv)
 
 #ifdef __HAIKU__
 		if (!headless && haiku_win != NULL && haiku_bmp != NULL
+			&& haiku_bmp->IsValid() && haiku_bmp->Bits() != NULL
+			&& haiku_bmp->BitsLength() > 0
 			&& frame_info.pixels != NULL && haiku_win->Lock()) {
 			size_t copy_bytes = (size_t)frame_info.stride * (size_t)frame_info.height;
 			size_t bmp_bytes = (size_t)haiku_bmp->BitsLength();
@@ -849,8 +868,8 @@ main(int argc, char **argv)
 	double fps = (total_s > 0.0) ? ((double)frames / total_s) : 0.0;
 	qsort(frame_ms, frames, sizeof(double), cmp_double);
 	double p50 = frame_ms[frames / 2];
-	double p95 = frame_ms[(frames * 95) / 100];
-	double p99 = frame_ms[(frames * 99) / 100];
+	double p95 = frame_ms[((uint64_t)frames * 95ULL) / 100ULL];
+	double p99 = frame_ms[((uint64_t)frames * 99ULL) / 100ULL];
 
 	printf("venus_vkbench: [PASS] Rendered %u frames (%ux%u) in %.3fs -> %.1f FPS "
 		"(p50=%.2fms p95=%.2fms p99=%.2fms, crc 0x%08x -> 0x%08x)\n",

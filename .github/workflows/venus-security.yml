@@ -44,17 +44,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
       - name: Cache Cargo registry & target
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -75,7 +75,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -107,7 +107,7 @@ jobs:
 
       - name: Upload Mode C security logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: venus-mode-c-logs-${{ github.run_id }}
           path: |
@@ -123,14 +123,14 @@ jobs:
     steps:
       - name: Restore cached Venus-enabled virglrenderer
         id: cache-virglrenderer
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/venus-virglrenderer-slim
           key: venus-virglrenderer-v1-${{ env.VIRGLRENDERER_VERSION }}-u2404-${{ runner.os }}
 
       - name: Restore cached slim VA-API-only FFmpeg
         id: cache-slim-ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/venus-ffmpeg-slim
           key: venus-ffmpeg-slim-v2-${{ env.FFMPEG_VERSION }}-${{ runner.os }}
@@ -218,7 +218,7 @@ jobs:
           - vendor: virtio
             config: guest/linux_microvm_virtio.config
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -238,14 +238,14 @@ jobs:
           fi
 
       - name: Restore cached Venus-enabled virglrenderer
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/venus-virglrenderer-slim
           key: venus-virglrenderer-v1-${{ env.VIRGLRENDERER_VERSION }}-u2404-${{ runner.os }}
           fail-on-cache-miss: true
 
       - name: Restore cached slim VA-API-only FFmpeg
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/venus-ffmpeg-slim
           key: venus-ffmpeg-slim-v2-${{ env.FFMPEG_VERSION }}-${{ runner.os }}
@@ -262,7 +262,7 @@ jobs:
 
       - name: Restore cached guest kernel & renku_venus.ko (${{ matrix.vendor }})
         id: cache-guest-kernel
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/venus-guest-kernel-out
           key: venus-guest-kernel-v4-nobmi2-${{ matrix.vendor }}-${{ env.LINUX_VERSION }}-${{ hashFiles(matrix.config, 'guest/kmod/renku_venus.c', 'guest/kmod/Makefile') }}
@@ -378,7 +378,7 @@ jobs:
           ls -lh /tmp/venus-guest-image/
 
       - name: Upload guest image artifact (${{ matrix.vendor }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: venus-guest-image-${{ matrix.vendor }}
           path: |
@@ -396,12 +396,12 @@ jobs:
       matrix:
         vendor: [ intel, amd, nvidia, virtio ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Download guest image artifact (${{ matrix.vendor }})
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: venus-guest-image-${{ matrix.vendor }}
           path: /tmp/venus-guest-image
@@ -426,7 +426,7 @@ jobs:
 
       - name: Upload Mode B2 serial & security logs (${{ matrix.vendor }})
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: venus-mode-b2-logs-${{ matrix.vendor }}-${{ github.run_id }}
           path: |
@@ -439,14 +439,14 @@ jobs:
   package-hpkg:
     name: Build Haiku .hpkg package
     runs-on: ubuntu-24.04
-    needs: [ mode-c-host-tests, build-guest, mode-b2-qemu ]
+    needs: [ mode-c-host-tests, gpu-microvm-rs, build-guest, mode-b2-qemu ]
     timeout-minutes: 20
     outputs:
       version: ${{ steps.version.outputs.version }}
       prev_tag: ${{ steps.version.outputs.prev_tag }}
       should_release: ${{ steps.version.outputs.should_release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -462,6 +462,10 @@ jobs:
           SHOULD_RELEASE="true"
 
           if [ -n "$OVERRIDE_VERSION" ]; then
+            if ! printf '%s' "$OVERRIDE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "Invalid version override: $OVERRIDE_VERSION" >&2
+              exit 1
+            fi
             NEXT_VERSION="$OVERRIDE_VERSION"
           elif [ -z "$PREV_TAG" ]; then
             NEXT_VERSION="0.0.1"
@@ -487,7 +491,7 @@ jobs:
           echo "Version: ${NEXT_VERSION} (previous tag: ${PREV_TAG:-<none>}, should_release=${SHOULD_RELEASE})"
 
       - name: Download guest image artifacts (intel, amd, nvidia, virtio)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: venus-guest-image-*
           path: /tmp/venus-guest-images
@@ -503,7 +507,7 @@ jobs:
 
       - name: Restore cached Haiku host 'package' tool
         id: cache-haiku-pkg-tool
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             /tmp/haiku-host-tools
@@ -588,7 +592,7 @@ jobs:
           cat "$OUT_DIR/SHA256SUMS.txt"
 
       - name: Upload .hpkg artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: renku-venus-hpkg-${{ steps.version.outputs.version }}
           path: |
@@ -601,18 +605,20 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [ package-hpkg ]
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.mode || 'strict') == 'strict')) &&
       needs.package-hpkg.outputs.should_release == 'true'
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Download .hpkg artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: renku-venus-hpkg-${{ needs.package-hpkg.outputs.version }}
           path: /tmp/venus-release-assets
@@ -659,7 +665,7 @@ jobs:
           cat "$NOTES"
 
       - name: Create tag and publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.package-hpkg.outputs.version }}
           name: "RenkuOS Reverse Venus ${{ needs.package-hpkg.outputs.version }}"

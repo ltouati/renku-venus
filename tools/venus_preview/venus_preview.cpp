@@ -256,6 +256,11 @@ main(int argc, char **argv)
 	}
 
 	const struct venus_rsp_hello *info = venus_client_info(client);
+	if (info == NULL) {
+		fprintf(stderr, "venus_preview: missing server hello info\n");
+		venus_client_disconnect(client);
+		return 1;
+	}
 	printf("Connected to Reverse Venus guest: backend='%s' device='%s' "
 		"vk=%u.%u.%u features=0x%x\n",
 		info->backend_name, info->device_name,
@@ -276,12 +281,14 @@ main(int argc, char **argv)
 
 	struct venus_blob fb_blob;
 	memset(&fb_blob, 0, sizeof(fb_blob));
+	uint64_t fb_bytes = (uint64_t)width * (uint64_t)height * 4ULL;
 	rc = venus_client_blob_create(client, ctx_id, VENUS_BLOB_MEM_GUEST,
-		VENUS_BLOB_FLAG_MAPPABLE, 0, (uint64_t)width * height * 4ULL,
-		&fb_blob);
-	if (rc < 0) {
+		VENUS_BLOB_FLAG_MAPPABLE, 0, fb_bytes, &fb_blob);
+	if (rc < 0 || fb_blob.host_ptr == NULL || fb_blob.size < fb_bytes) {
 		fprintf(stderr, "venus_preview: blob_create failed: %s\n",
-			venus_strerror(rc));
+			venus_strerror(rc < 0 ? rc : VENUS_ERR_NOMEM));
+		if (fb_blob.resource_id != 0)
+			(void)venus_client_blob_destroy(client, ctx_id, &fb_blob);
 		venus_client_ctx_destroy(client, ctx_id);
 		venus_client_disconnect(client);
 		return 1;

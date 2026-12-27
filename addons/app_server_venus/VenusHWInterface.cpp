@@ -10,6 +10,7 @@
 
 #include <Autolock.h>
 #include <algorithm>
+#include <cmath>
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
@@ -1167,6 +1168,8 @@ VenusHWInterface::DPMSCapabilities()
 status_t
 VenusHWInterface::SetBrightness(float brightness)
 {
+	if (!std::isfinite(brightness))
+		return B_BAD_VALUE;
 	if (brightness < 0.0f)
 		brightness = 0.0f;
 	if (brightness > 1.0f)
@@ -1647,6 +1650,17 @@ VenusHWInterface::_PresentWithOptionalCursor(int32 x, int32 y, uint32 w,
 
 	int32 cw = clip.right - clip.left + 1;
 	int32 ch = clip.bottom - clip.top + 1;
+	uint32 crsBpr = fCursorAndDragBitmap->BytesPerRow();
+	color_space crsCs = fCursorAndDragBitmap->ColorSpace();
+	int32 crsBitsLen = fCursorAndDragBitmap->BitsLength();
+	if ((crsCs != B_RGBA32 && crsCs != B_RGB32)
+		|| crsBitsLen <= 0
+		|| clip.top < cf.top || clip.left < cf.left
+		|| (size_t)(clip.right - cf.left + 1) * 4U > crsBpr
+		|| (size_t)(clip.bottom - cf.top + 1) * crsBpr > (size_t)crsBitsLen) {
+		return _PresentDirtyRect(x, y, w, h, vsync);
+	}
+
 	uint8* backup = new(std::nothrow) uint8[(size_t)cw * (size_t)ch * 4U];
 	if (backup == NULL)
 		return _PresentDirtyRect(x, y, w, h, vsync);
@@ -1654,7 +1668,7 @@ VenusHWInterface::_PresentWithOptionalCursor(int32 x, int32 y, uint32 w,
 	uint32 fbBpr = fFrontBuffer.BytesPerRow();
 	uint8* fbBase = (uint8*)fFrontBuffer.Bits()
 		+ (size_t)clip.top * fbBpr + (size_t)clip.left * 4U;
-	uint32 crsBpr = fCursorAndDragBitmap->BytesPerRow();
+
 	const uint8* crsBase = (const uint8*)fCursorAndDragBitmap->Bits()
 		+ (size_t)(clip.top - cf.top) * crsBpr
 		+ (size_t)(clip.left - cf.left) * 4U;
@@ -1666,9 +1680,12 @@ VenusHWInterface::_PresentWithOptionalCursor(int32 x, int32 y, uint32 w,
 		memcpy(save, dst, (size_t)cw * 4U);
 		for (int32 col = 0; col < cw; col++) {
 			int invAlpha = 255 - crs[3];
-			dst[0] = (uint8)(((int)(dst[0] * invAlpha + 255) >> 8) + crs[0]);
-			dst[1] = (uint8)(((int)(dst[1] * invAlpha + 255) >> 8) + crs[1]);
-			dst[2] = (uint8)(((int)(dst[2] * invAlpha + 255) >> 8) + crs[2]);
+			int b0 = ((int)(dst[0] * invAlpha + 255) >> 8) + crs[0];
+			int b1 = ((int)(dst[1] * invAlpha + 255) >> 8) + crs[1];
+			int b2 = ((int)(dst[2] * invAlpha + 255) >> 8) + crs[2];
+			dst[0] = (uint8)(b0 > 255 ? 255 : b0);
+			dst[1] = (uint8)(b1 > 255 ? 255 : b1);
+			dst[2] = (uint8)(b2 > 255 ? 255 : b2);
 			dst[3] = 255;
 			dst += 4;
 			crs += 4;

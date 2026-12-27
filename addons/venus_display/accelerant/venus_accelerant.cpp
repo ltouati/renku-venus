@@ -193,8 +193,11 @@ publish_shared_snapshot_locked(struct venus_accelerant_state* st)
 /* Caller MUST hold ipc_lock and NOT hold state_lock. */
 static bool
 ensure_desktop_blob_ipc_locked(struct venus_accelerant_state* st,
-	uint32_t width, uint32_t height, uint32_t pageCount)
+	uint32_t width, uint32_t height, uint32_t pageCount,
+	struct venus_blob* outDeferredOldBlob = NULL)
 {
+	if (outDeferredOldBlob != NULL)
+		memset(outDeferredOldBlob, 0, sizeof(*outDeferredOldBlob));
 	if (!venus_mode_dims_valid(width, height) || pageCount == 0
 		|| pageCount > 2U) {
 		return false;
@@ -230,8 +233,12 @@ ensure_desktop_blob_ipc_locked(struct venus_accelerant_state* st,
 	st->desktop_shm_offset = nextBlob.shm_offset;
 	pthread_mutex_unlock(&st->state_lock);
 
-	if (oldBlob.resource_id != 0)
-		(void)venus_client_blob_destroy(st->client, st->ctx_id, &oldBlob);
+	if (oldBlob.resource_id != 0) {
+		if (outDeferredOldBlob != NULL)
+			*outDeferredOldBlob = oldBlob;
+		else
+			(void)venus_client_blob_destroy(st->client, st->ctx_id, &oldBlob);
+	}
 	return true;
 }
 
@@ -241,7 +248,7 @@ static bool
 ensure_capture_blob_ipc_locked(struct venus_accelerant_state* st,
 	uint64_t needed)
 {
-	if (needed == 0 || needed > (64ULL << 20))
+	if (needed == 0 || needed > VENUS_DISPLAY_CAPTURE_MAX_BYTES)
 		return false;
 	if (st->capture_blob.resource_id != 0 && st->capture_blob.size >= needed
 		&& st->capture_blob.host_ptr != NULL) {
@@ -277,7 +284,7 @@ static void push_cursor_ipc_locked(struct venus_accelerant_state* st,
 static bool
 try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 {
-	const char* sock = getenv("RENKU_VENUS_SOCKET");
+	const char* sock = (geteuid() != 0) ? getenv("RENKU_VENUS_SOCKET") : NULL;
 	if (sock == NULL || sock[0] != '/')
 		sock = VENUS_CTRL_DEFAULT_SOCKET;
 
@@ -371,29 +378,25 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 	struct venus_blob oldCapture = st->capture_blob;
 	struct venus_blob oldCursor = st->cursor_blob;
 	struct venus_blob oldDesktop = st->desktop_blob;
+	bool disconnectOld = false;
 
 	if (st->fb_owner_client == NULL) {
 		st->fb_owner_client = oldClient;
 	} else if (oldClient != NULL && oldClient != st->fb_owner_client) {
-		if (oldCapture.resource_id != 0)
-			(void)venus_client_blob_destroy(oldClient, oldCtx, &oldCapture);
-		if (oldCursor.resource_id != 0)
-			(void)venus_client_blob_destroy(oldClient, oldCtx, &oldCursor);
-		if (oldDesktop.resource_id != 0)
-			(void)venus_client_blob_destroy(oldClient, oldCtx, &oldDesktop);
-		if (oldCtx != 0)
-			(void)venus_client_ctx_destroy(oldClient, oldCtx);
-		venus_client_disconnect(oldClient);
+		disconnectOld = true;
 	}
 
+	uint64_t nextHotplug = venus_client_kms_hotplug_seq(nextClient);
+
+	/* Swap st->client under state_lock BEFORE disconnecting oldClient so
+	 * concurrent venus_validate_layer_buffer() readers never dereference a
+	 * freed client pointer. */
+	pthread_mutex_lock(&st->state_lock);
 	st->client = nextClient;
 	st->ctx_id = nextCtx;
 	st->desktop_blob = nextDesktop;
 	st->cursor_blob = nextCursor;
 	memset(&st->capture_blob, 0, sizeof(st->capture_blob));
-	uint64_t nextHotplug = venus_client_kms_hotplug_seq(nextClient);
-
-	pthread_mutex_lock(&st->state_lock);
 	st->kms_config = nextCfg;
 	st->last_hotplug_seq = nextHotplug;
 	st->desktop_host_ptr = nextDesktop.host_ptr;
@@ -413,6 +416,18 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 	float bright = st->brightness;
 	pthread_mutex_unlock(&st->state_lock);
 
+	if (disconnectOld) {
+		if (oldCapture.resource_id != 0)
+			(void)venus_client_blob_destroy(oldClient, oldCtx, &oldCapture);
+		if (oldCursor.resource_id != 0)
+			(void)venus_client_blob_destroy(oldClient, oldCtx, &oldCursor);
+		if (oldDesktop.resource_id != 0)
+			(void)venus_client_blob_destroy(oldClient, oldCtx, &oldDesktop);
+		if (oldCtx != 0)
+			(void)venus_client_ctx_destroy(oldClient, oldCtx);
+		venus_client_disconnect(oldClient);
+	}
+
 	/* Re-apply mode + backlight brightness so eDP panels (e.g. Haswell MacBook) wake up live. */
 	struct venus_cmd_kms_set_mode mcmd;
 	memset(&mcmd, 0, sizeof(mcmd));
@@ -422,7 +437,7 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 	mcmd.height = h;
 	mcmd.refresh_mhz = refresh;
 	mcmd.vrr_enable = 0xFFFFFFFFU;
-	mcmd.brightness_milli = (uint32_t)(bright * 1000.0f + 0.5f);
+	mcmd.brightness_milli = venus_brightness_to_milli(bright);
 	if (mcmd.brightness_milli == 0)
 		mcmd.brightness_milli = 1000U;
 	(void)venus_client_kms_set_mode(nextClient, &mcmd);
@@ -809,7 +824,7 @@ venus_init_accelerant(int fd)
 		goto fail;
 
 	{
-		const char* sock = getenv("RENKU_VENUS_SOCKET");
+		const char* sock = (geteuid() != 0) ? getenv("RENKU_VENUS_SOCKET") : NULL;
 		if (sock == NULL || sock[0] != '/')
 			sock = VENUS_CTRL_DEFAULT_SOCKET;
 
@@ -1021,11 +1036,18 @@ venus_get_accelerant_device_info(accelerant_device_info* adi)
 	strlcpy(adi->name, "RenkuOS Reverse Venus Display", sizeof(adi->name));
 
 	pthread_mutex_lock(&st->state_lock);
-	const char* drv = st->is_clone
-		? ((st->shared_info != NULL && st->shared_info->driver_name[0])
-			? st->shared_info->driver_name : "venus-kms")
-		: (st->driver_name[0] ? st->driver_name : "venus-kms");
-	strlcpy(adi->chipset, drv, sizeof(adi->chipset));
+	char drvBuf[32];
+	if (st->is_clone) {
+		if (st->shared_info != NULL) {
+			memcpy(drvBuf, st->shared_info->driver_name, sizeof(drvBuf));
+			drvBuf[sizeof(drvBuf) - 1] = '\0';
+		} else {
+			drvBuf[0] = '\0';
+		}
+	} else {
+		strlcpy(drvBuf, st->driver_name, sizeof(drvBuf));
+	}
+	strlcpy(adi->chipset, drvBuf[0] ? drvBuf : "venus-kms", sizeof(adi->chipset));
 	pthread_mutex_unlock(&st->state_lock);
 
 	strlcpy(adi->serial_no, "None", sizeof(adi->serial_no));
@@ -1175,10 +1197,17 @@ venus_set_display_mode(display_mode* modeToSet)
 		return B_NO_INIT;
 	}
 
-	if (!ensure_desktop_blob_ipc_locked(st, w, h, pageCount)) {
+	pthread_mutex_lock(&st->state_lock);
+	void* prevFbBacking = st->fb_backing_ptr;
+	bool prevNeedsFbCopy = st->needs_fb_copy;
+	pthread_mutex_unlock(&st->state_lock);
+
+	struct venus_blob deferredOldBlob;
+	memset(&deferredOldBlob, 0, sizeof(deferredOldBlob));
+	if (!ensure_desktop_blob_ipc_locked(st, w, h, pageCount, &deferredOldBlob)) {
 		if (pageCount > 1U) {
 			pageCount = 1U;
-			if (!ensure_desktop_blob_ipc_locked(st, w, h, 1U)) {
+			if (!ensure_desktop_blob_ipc_locked(st, w, h, 1U, &deferredOldBlob)) {
 				pthread_mutex_unlock(&st->ipc_lock);
 				return B_NO_MEMORY;
 			}
@@ -1202,9 +1231,24 @@ venus_set_display_mode(display_mode* modeToSet)
 
 	int rc = venus_client_kms_set_mode(st->client, &cmd);
 	if (rc != 0) {
+		if (deferredOldBlob.resource_id != 0) {
+			struct venus_blob failedBlob = st->desktop_blob;
+			st->desktop_blob = deferredOldBlob;
+			pthread_mutex_lock(&st->state_lock);
+			st->desktop_host_ptr = deferredOldBlob.host_ptr;
+			st->fb_backing_ptr = prevFbBacking;
+			st->needs_fb_copy = prevNeedsFbCopy;
+			st->desktop_resource_id = deferredOldBlob.resource_id;
+			st->desktop_shm_offset = deferredOldBlob.shm_offset;
+			pthread_mutex_unlock(&st->state_lock);
+			if (failedBlob.resource_id != 0)
+				(void)venus_client_blob_destroy(st->client, st->ctx_id, &failedBlob);
+		}
 		pthread_mutex_unlock(&st->ipc_lock);
 		return B_ERROR;
 	}
+	if (deferredOldBlob.resource_id != 0)
+		(void)venus_client_blob_destroy(st->client, st->ctx_id, &deferredOldBlob);
 
 	modeToSet->space = B_RGB32;
 	modeToSet->virtual_width = (uint16)w;
@@ -1540,7 +1584,8 @@ venus_set_cursor_shape(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 	}
 
 	pthread_mutex_lock(&st->ipc_lock);
-	if (st->cursor_blob.host_ptr == NULL) {
+	if (st->cursor_blob.host_ptr == NULL
+		|| st->cursor_blob.size < sizeof(st->cursor_pixels)) {
 		pthread_mutex_unlock(&st->ipc_lock);
 		return B_NO_INIT;
 	}
@@ -1590,7 +1635,8 @@ venus_set_cursor_bitmap(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 	}
 
 	pthread_mutex_lock(&st->ipc_lock);
-	if (st->cursor_blob.host_ptr == NULL) {
+	if (st->cursor_blob.host_ptr == NULL
+		|| st->cursor_blob.size < sizeof(st->cursor_pixels)) {
 		pthread_mutex_unlock(&st->ipc_lock);
 		return B_NO_INIT;
 	}
@@ -2243,10 +2289,14 @@ venus_capture_frame(const renku_acc_capture_request* request)
 	cmd.dst_shm_offset = st->capture_blob.shm_offset;
 
 	int rc = venus_client_kms_capture_frame(st->client, &cmd, &rsp);
+	uint32_t capStride = (rsp.stride != 0) ? rsp.stride : rowBytes;
+	uint64_t capTotal = (uint64_t)capStride * (uint64_t)curH;
 	if (rc == 0 && rsp.width == curW && rsp.height == curH
-		&& rsp.bytes_written >= needed) {
+		&& capStride >= rowBytes && (capStride & 3U) == 0
+		&& capTotal <= st->capture_blob.size
+		&& rsp.bytes_written >= capTotal) {
 		bool copied = venus_copy_capture_subrect(request->buffer,
-			request->bytes_per_row, st->capture_blob.host_ptr, rowBytes,
+			request->bytes_per_row, st->capture_blob.host_ptr, capStride,
 			curW, curH, capX, capY, capW, capH);
 		pthread_mutex_unlock(&st->ipc_lock);
 		return copied ? B_OK : B_BAD_VALUE;

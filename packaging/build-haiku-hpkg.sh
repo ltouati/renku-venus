@@ -14,13 +14,34 @@ HAIKU_TOP="${HAIKU_TOP:?Set HAIKU_TOP to RenkuOS/Source checkout}"
 HAIKU_OUT="${HAIKU_OUT:-$HAIKU_TOP/generated.x86_64}"
 CROSS="${CROSS:-$HAIKU_OUT/cross-tools-x86_64/bin/x86_64-unknown-haiku}"
 VERSION="${VERSION:-0.1.0}"
+if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([~-][A-Za-z0-9._]+)?$'; then
+  echo "Invalid VERSION: $VERSION" >&2
+  exit 1
+fi
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/build/haiku_hpkg}"
+
+find_latest_pkg_dir() {
+  local pattern="$1"
+  local match=""
+  local dirs=()
+  shopt -s nullglob
+  # shellcheck disable=SC2206
+  dirs=( $pattern/ )
+  shopt -u nullglob
+  if [ "${#dirs[@]}" -eq 0 ]; then
+    echo "Missing build package directory matching: $pattern" >&2
+    exit 1
+  fi
+  match="$(printf '%s\n' "${dirs[@]%/}" | sort -V | tail -n 1)"
+  [ -d "$match" ] || { echo "Not a directory: $match" >&2; exit 1; }
+  printf '%s\n' "$match"
+}
 
 CC="${CROSS}-gcc"
 CXX="${CROSS}-g++"
 PACKAGE_TOOL="$HAIKU_OUT/objects/linux/x86_64/release/tools/package/package"
-GCC_SYSLIBS="$(ls -d "$HAIKU_OUT"/build_packages/gcc_syslibs-13* | sort -V | tail -n 1)"
-FFMPEG_PKG="$(ls -d "$HAIKU_OUT"/build_packages/ffmpeg6-* | sort -V | tail -n 1)"
+GCC_SYSLIBS="$(find_latest_pkg_dir "$HAIKU_OUT/build_packages/gcc_syslibs-13*")"
+FFMPEG_PKG="$(find_latest_pkg_dir "$HAIKU_OUT/build_packages/ffmpeg6-*")"
 
 OBJ="$OUT_DIR/obj"
 STAGE="$OUT_DIR/stage"
@@ -131,7 +152,7 @@ NVMM_LIB="$HAIKU_OUT/objects/haiku/x86_64/release/libs/nvmm"
   CC_x86_64_unknown_haiku="$CC" \
   AR_x86_64_unknown_haiku="${CROSS}-ar" \
   RENKU_EXTRA_C_INCLUDES="$HAIKU_HDR/compatibility/bsd:$HAIKU_TOP/src/libs/nvmm:$HAIKU_TOP/src/libs/nvmm/driver/include:$HAIKU_HDR/libs/nvmm:$HAIKU_HDR/os:$HAIKU_HDR/os/support:$HAIKU_HDR/os/kernel:$HAIKU_HDR/os/drivers:$HAIKU_HDR/os/storage:$HAIKU_HDR/os/app:$HAIKU_HDR/private:$HAIKU_HDR/private/system:$HAIKU_HDR/private/system/arch/x86_64:$HAIKU_HDR/private/device:$HAIKU_HDR/private/kernel:$HAIKU_HDR/private/shared:$HAIKU_HDR/posix:$HAIKU_HDR/glibc:$HAIKU_HDR" \
-  RUSTFLAGS="-C linker=$CC -C link-arg=-B$DEVEL_LIB -C link-arg=-L$DEVEL_LIB -C link-arg=-L$SYS_LIB -C link-arg=-L$GCC_SYSLIBS/lib -C link-arg=-L$NVMM_LIB -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/system/libnetwork -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/libs/bsd -C link-arg=-lnvmm -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
+  RUSTFLAGS="-C linker=$CC -C link-arg=-Wl,-z,relro,-z,now -C link-arg=-B$DEVEL_LIB -C link-arg=-L$DEVEL_LIB -C link-arg=-L$SYS_LIB -C link-arg=-L$GCC_SYSLIBS/lib -C link-arg=-L$NVMM_LIB -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/system/libnetwork -C link-arg=-L$HAIKU_OUT/objects/haiku/x86_64/release/libs/bsd -C link-arg=-lnvmm -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
   cargo +nightly build --release -Z build-std=std,panic_abort --target x86_64-unknown-haiku
 )
 cp "$REPO_ROOT/vmm/gpu_microvm_rs/target/x86_64-unknown-haiku/release/gpu_microvm" \
@@ -174,6 +195,7 @@ echo "=== [6/8] venus_audio.media_addon ==="
 "$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
   "${INC_NOBSD[@]}" \
   -I"$REPO_ROOT/addons/venus_audio" \
+  -Wl,-soname,venus_audio.media_addon -Wl,--no-undefined \
   "$REPO_ROOT/addons/venus_audio/VenusAudioAddOn.cpp" \
   "$REPO_ROOT/addons/venus_audio/VenusAudioNode.cpp" \
   "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lvenus_transport -lmedia -lbe -lroot -lstdc++ \
@@ -196,7 +218,7 @@ cp "$REPO_ROOT"/include/graphics/venus/*.h "$STAGE/develop/headers/graphics/venu
 
 
 echo "=== [7b/8] venus_display kernel driver ==="
-GCC_SYSLIBS_DEVEL="$(ls -d "$HAIKU_OUT"/build_packages/gcc_syslibs_devel-* | sort -V | tail -n 1)"
+GCC_SYSLIBS_DEVEL="$(find_latest_pkg_dir "$HAIKU_OUT/build_packages/gcc_syslibs_devel-*")"
 CRT_DIR="$(dirname "$("$CC" -print-file-name=crtbeginS.o)")"
 "$CC" -c "$REPO_ROOT/addons/venus_display/driver/venus_display.c" \
   -O2 -Wall -Wextra -Werror -fno-strict-aliasing -fno-delete-null-pointer-checks \
