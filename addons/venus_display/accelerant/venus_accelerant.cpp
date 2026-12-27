@@ -1915,15 +1915,20 @@ venus_validate_layer_buffer(renku_acc_buffer_handle buffer, team_id team)
 		return B_BAD_VALUE;
 
 	/* Channel directory lookup is lock-free read-only SHM; holding state_lock
-	 * prevents teardown UAF without ever blocking app_server on VSync IPC. */
+	 * prevents teardown UAF without ever blocking app_server on VSync IPC.
+	 * VN-H1: refuse to overwrite a live owner's cache entry from another team. */
 	pthread_mutex_lock(&st->state_lock);
 	uint32_t ch = (st->client != NULL)
 		? venus_client_find_channel_for_pid(st->client, (uint32_t)team)
 		: 0;
-	if (ch != 0)
-		venus_owner_cache_put(&st->owner_cache, (uint32_t)buffer, ch);
+	uint32_t activeMask = (st->client != NULL)
+		? venus_client_active_channel_mask(st->client)
+		: 0U;
+	bool accepted = (ch != 0)
+		&& venus_owner_cache_put_guarded(&st->owner_cache, (uint32_t)buffer,
+			ch, activeMask);
 	pthread_mutex_unlock(&st->state_lock);
-	return (ch != 0) ? B_OK : B_PERMISSION_DENIED;
+	return accepted ? B_OK : B_PERMISSION_DENIED;
 }
 
 
@@ -1967,8 +1972,10 @@ venus_commit_layers(const renku_acc_layer* layers, uint32 count,
 
 	pthread_mutex_lock(&st->state_lock);
 	for (uint32 i = 0; i < count; i++) {
-		inputs[i].owner_ch = venus_owner_cache_get(&st->owner_cache,
-			(uint32_t)inputs[i].buffer);
+		uint32_t tok = (uint32_t)inputs[i].buffer;
+		inputs[i].owner_ch = venus_owner_cache_get(&st->owner_cache, tok);
+		if (inputs[i].owner_ch != 0U)
+			venus_owner_cache_touch(&st->owner_cache, tok);
 	}
 	pthread_mutex_unlock(&st->state_lock);
 
@@ -2036,6 +2043,8 @@ venus_capture_frame(const renku_acc_capture_request* request)
 				sizeof(renku_acc_capture_request), request->layer_buffer,
 				request->layer_flags, request->width, request->height,
 				&st->owner_cache, &tok, &ownerCh, &wireFlags);
+			if (validLayer)
+				venus_owner_cache_touch(&st->owner_cache, tok);
 		}
 		pthread_mutex_unlock(&st->state_lock);
 
@@ -2072,11 +2081,17 @@ venus_capture_frame(const renku_acc_capture_request* request)
 		lcmd.reserved = tok;
 
 		int lrc = venus_client_kms_capture_frame(st->client, &lcmd, &lrsp);
+		uint64_t rspBytes = (uint64_t)lrsp.stride * (uint64_t)request->height;
 		if (lrc == 0 && lrsp.width == request->width
 			&& lrsp.height == request->height
-			&& lrsp.bytes_written >= lNeeded) {
+			&& lrsp.stride >= lRowBytes
+			&& (lrsp.stride & 3U) == 0U
+			&& lrsp.stride <= (4096U * 4U)
+			&& rspBytes >= lNeeded
+			&& rspBytes <= st->capture_blob.size
+			&& (uint64_t)lrsp.bytes_written >= rspBytes) {
 			bool copied = venus_copy_capture_subrect(request->buffer,
-				request->bytes_per_row, st->capture_blob.host_ptr, lRowBytes,
+				request->bytes_per_row, st->capture_blob.host_ptr, lrsp.stride,
 				request->width, request->height, 0U, 0U,
 				request->width, request->height);
 			pthread_mutex_unlock(&st->ipc_lock);

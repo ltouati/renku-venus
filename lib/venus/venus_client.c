@@ -861,6 +861,17 @@ venus_client_channel_flags(const struct venus_client *c)
 
 
 uint32_t
+venus_client_active_channel_mask(const struct venus_client *c)
+{
+	if (c == NULL || c->hdr == NULL)
+		return 0U;
+	if (c->hdr->channel_dir.magic != VENUS_CHAN_DIR_MAGIC)
+		return 0U;
+	return venus_atomic_load_acq(&c->hdr->channel_dir.active_mask);
+}
+
+
+uint32_t
 venus_client_find_channel_for_pid(const struct venus_client *c, uint32_t pid)
 {
 	if (c == NULL || c->hdr == NULL || pid == 0)

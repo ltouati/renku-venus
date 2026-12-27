@@ -3273,7 +3273,7 @@ guestd_find_overlay_img(struct guestd_state *g, uint32_t owner_ch,
 		struct guestd_channel *c = &g->channels[owner_ch];
 		if (c->active && c->rvk != NULL) {
 			struct rvk_img_entry *im = rvk_find_img(c->rvk, vk_image_id);
-			if (im != NULL && im->shareable)
+			if (im != NULL && im->shareable && im->mem_id != 0 && !im->mem_invalid)
 				return im;
 		}
 		if (!g->loopback) {
@@ -3285,7 +3285,7 @@ guestd_find_overlay_img(struct guestd_state *g, uint32_t owner_ch,
 					continue;
 				struct rvk_img_entry *im =
 					rvk_find_img(g->channels[ch].rvk, vk_image_id);
-				if (im != NULL && im->shareable)
+				if (im != NULL && im->shareable && im->mem_id != 0 && !im->mem_invalid)
 					return im;
 			}
 		}
@@ -3294,7 +3294,7 @@ guestd_find_overlay_img(struct guestd_state *g, uint32_t owner_ch,
 	/* SEC-50: Never wildcard-scan ch 1..15 when owner_ch == 0; ch0 only. */
 	if (owner_ch == 0 && g->channels[0].rvk != NULL) {
 		struct rvk_img_entry *im = rvk_find_img(g->channels[0].rvk, vk_image_id);
-		if (im != NULL && im->shareable)
+		if (im != NULL && im->shareable && im->mem_id != 0 && !im->mem_invalid)
 			return im;
 	}
 	return NULL;

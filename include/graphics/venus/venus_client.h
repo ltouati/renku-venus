@@ -47,6 +47,7 @@ uint32_t venus_client_channel_id(const struct venus_client *client);
 uint32_t venus_client_channel_flags(const struct venus_client *client);
 uint32_t venus_client_find_channel_for_pid(const struct venus_client *client,
 	uint32_t pid);
+uint32_t venus_client_active_channel_mask(const struct venus_client *client);
 
 void venus_client_disconnect(struct venus_client *client);
 

@@ -378,6 +378,27 @@ test_async_overlay_present_and_owner_cache(void)
 	CHECK(venus_owner_cache_get(&cache, 0x9000U + VENUS_OWNER_CACHE_SIZE + 8U)
 		== ((VENUS_OWNER_CACHE_SIZE + 8U) % 15U) + 1U);
 	CHECK(venus_owner_cache_get(&cache, 0x9001U) == 0U);
+
+	/* VN-H1: live-owner poisoning resistance & LRU retention */
+	venus_owner_cache_init(&cache);
+	uint32_t live_mask = (1U << 3) | (1U << 7);
+	CHECK(venus_owner_cache_put_guarded(&cache, 0xCAFE0001U, 3U, live_mask));
+	/* Attacker on live ch 7 cannot overwrite ch 3's live token */
+	CHECK(!venus_owner_cache_put_guarded(&cache, 0xCAFE0001U, 7U, live_mask));
+	CHECK(venus_owner_cache_get(&cache, 0xCAFE0001U) == 3U);
+	/* Once ch 3 dies (cleared from active_mask), ch 7 can reclaim the token */
+	CHECK(venus_owner_cache_put_guarded(&cache, 0xCAFE0001U, 7U, (1U << 7)));
+	CHECK(venus_owner_cache_get(&cache, 0xCAFE0001U) == 7U);
+
+	/* LRU: touching oldest active entry protects it when cache is full */
+	venus_owner_cache_init(&cache);
+	uint32_t all_live = 0xFFFFFFFEU;
+	for (uint32_t i = 0; i < VENUS_OWNER_CACHE_SIZE; i++)
+		CHECK(venus_owner_cache_put_guarded(&cache, 0xB000U + i, (i % 15U) + 1U, all_live));
+	venus_owner_cache_touch(&cache, 0xB000U);
+	CHECK(venus_owner_cache_put_guarded(&cache, 0xBFFFU, 2U, all_live));
+	CHECK(venus_owner_cache_get(&cache, 0xB000U) == 1U);
+	CHECK(venus_owner_cache_get(&cache, 0xB001U) == 0U);
 }
 
 

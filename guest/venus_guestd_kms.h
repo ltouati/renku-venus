@@ -2854,11 +2854,15 @@ kms_ensure_preview_target(struct guestd_state *g, struct kms_state *k,
 	}
 	if (!kms_ensure_staging_buffer(g, k, (VkDeviceSize)w * (VkDeviceSize)h * 4ULL))
 		return false;
-	if (k->preview_img != 0 && k->preview_w >= w && k->preview_h >= h)
+	uint64_t cur_px = (uint64_t)k->preview_w * (uint64_t)k->preview_h;
+	uint64_t req_px = (uint64_t)w * (uint64_t)h;
+	bool should_shrink = (k->preview_img != 0 && cur_px > (1024ULL * 1024ULL)
+		&& cur_px > req_px * 4ULL);
+	if (k->preview_img != 0 && k->preview_w >= w && k->preview_h >= h && !should_shrink)
 		return true;
 
-	uint32_t alloc_w = (w > k->preview_w) ? w : k->preview_w;
-	uint32_t alloc_h = (h > k->preview_h) ? h : k->preview_h;
+	uint32_t alloc_w = should_shrink ? w : ((w > k->preview_w) ? w : k->preview_w);
+	uint32_t alloc_h = should_shrink ? h : ((h > k->preview_h) ? h : k->preview_h);
 	kms_destroy_preview_vk(g, k);
 
 	struct vk_funcs *vk = &g->vk;
@@ -4951,7 +4955,10 @@ guestd_handle_kms_capture_scanout(struct guestd_state *g,
 	uint32_t owner_ch = cmd->output_id;
 	uint32_t scanout_token = cmd->reserved;
 
-	if (scanout_token == 0U || cmd->width == 0U || cmd->height == 0U ||
+	const uint32_t kKnownCaptureFlags = VENUS_KMS_CAPTURE_SCANOUT_TOKEN
+		| VENUS_KMS_CAPTURE_FORMAT_RGBA8888;
+	if ((cmd->flags & ~kKnownCaptureFlags) != 0U ||
+	    scanout_token == 0U || cmd->width == 0U || cmd->height == 0U ||
 	    cmd->width > 4096U || cmd->height > 4096U ||
 	    (cmd->stride & 3U) != 0U ||
 	    (uint64_t)cmd->stride < (uint64_t)cmd->width * 4ULL) {
@@ -4967,6 +4974,7 @@ guestd_handle_kms_capture_scanout(struct guestd_state *g,
 	}
 
 	if (!g->vk_ready || g->vk.CmdBlitImage == NULL ||
+	    g->vk.CmdCopyBufferToImage == NULL ||
 	    !kms_ensure_preview_target(g, k, cmd->width, cmd->height)) {
 		send_generic_reply(g, req, VENUS_ERR_NOMEM);
 		return;
@@ -4974,6 +4982,23 @@ guestd_handle_kms_capture_scanout(struct guestd_state *g,
 
 	struct vk_funcs *vk = &g->vk;
 	pthread_mutex_lock(&g->vk_lock);
+
+	/* M9: wait on DMA-BUF write fence outside global g->vk_lock so a 16ms
+	 * poll() never stalls concurrent Vulkan clients. Dup the fd first so
+	 * blob teardown while unlocked cannot close/recycle the waited fd. */
+	struct guest_blob_entry *sb =
+		guestd_find_scanout_blob(g, owner_ch, scanout_token);
+	if (sb != NULL && sb->export_fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF
+		&& sb->export_fd >= 0) {
+		int wait_fd = dup(sb->export_fd);
+		if (wait_fd >= 0) {
+			pthread_mutex_unlock(&g->vk_lock);
+			kms_wait_dmabuf_write_fence(wait_fd, VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF);
+			close(wait_fd);
+			pthread_mutex_lock(&g->vk_lock);
+			sb = guestd_find_scanout_blob(g, owner_ch, scanout_token);
+		}
+	}
 
 	VkBuffer copy_vk_buf = 0;
 	VkImage copy_vk_img = 0;
@@ -4983,11 +5008,8 @@ guestd_handle_kms_capture_scanout(struct guestd_state *g,
 	bool need_general_barrier = false;
 	bool found = false;
 
-	struct guest_blob_entry *sb =
-		guestd_find_scanout_blob(g, owner_ch, scanout_token);
 	if (sb != NULL && sb->scanout_vk_buf != 0 && sb->scanout_vk_img != 0 &&
 	    sb->scanout_width > 0 && sb->scanout_height > 0) {
-		kms_wait_dmabuf_write_fence(sb->export_fd, sb->export_fd_type);
 		copy_vk_buf = sb->scanout_vk_buf;
 		copy_vk_img = sb->scanout_vk_img;
 		copy_w = sb->scanout_width;
@@ -5036,9 +5058,9 @@ guestd_handle_kms_capture_scanout(struct guestd_state *g,
 		}
 	}
 
-	if (!found) {
+	if (!found || copy_w == 0U || copy_h == 0U || copy_w > 16384U || copy_h > 16384U) {
 		pthread_mutex_unlock(&g->vk_lock);
-		send_generic_reply(g, req, VENUS_ERR_NOENT);
+		send_generic_reply(g, req, found ? VENUS_ERR_INVALID : VENUS_ERR_NOENT);
 		return;
 	}
 
@@ -5192,6 +5214,10 @@ guestd_handle_kms_capture_frame(struct guestd_state *g,
 
 	if ((cmd.flags & VENUS_KMS_CAPTURE_SCANOUT_TOKEN) != 0U) {
 		guestd_handle_kms_capture_scanout(g, req, &cmd);
+		return;
+	}
+	if (cmd.flags != 0U) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
 		return;
 	}
 

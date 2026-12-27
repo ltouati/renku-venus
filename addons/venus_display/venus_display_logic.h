@@ -288,15 +288,18 @@ venus_damage_consume_for_present(struct venus_damage_state* st,
 }
 
 #define VENUS_OWNER_CACHE_SIZE 64U
+#define VENUS_LAYER_FLAG_RGBA8888 (1U << 3)
 
 struct venus_owner_cache_entry {
 	uint32_t	buffer;
 	uint32_t	owner_ch;
+	uint64_t	last_used;
 };
 
 struct venus_owner_cache {
 	struct venus_owner_cache_entry	entries[VENUS_OWNER_CACHE_SIZE];
 	uint32_t						next_slot;
+	uint64_t						lru_clock;
 };
 
 static inline void
@@ -307,24 +310,92 @@ venus_owner_cache_init(struct venus_owner_cache* cache)
 	memset(cache, 0, sizeof(*cache));
 }
 
+/*
+ * Guarded LRU insert/update (VN-H1):
+ * - Refuses to overwrite an existing buffer->owner_ch mapping while the
+ *   existing owner_ch is still active in `active_mask`, preventing cross-process
+ *   owner_cache poisoning DoS.
+ * - Prefers empty slots, then dead-channel slots, then least-recently-used.
+ */
+static inline bool
+venus_owner_cache_put_guarded(struct venus_owner_cache* cache, uint32_t buffer,
+	uint32_t owner_ch, uint32_t active_mask)
+{
+	if (cache == NULL || buffer == 0 || owner_ch == 0
+		|| owner_ch > VENUS_DISPLAY_MAX_OWNER_CH) {
+		return false;
+	}
+	for (uint32_t i = 0; i < VENUS_OWNER_CACHE_SIZE; i++) {
+		if (cache->entries[i].buffer == buffer) {
+			uint32_t prev_ch = cache->entries[i].owner_ch;
+			if (prev_ch != owner_ch && prev_ch < 32U
+				&& (active_mask & (1U << prev_ch)) != 0U) {
+				return false;
+			}
+			cache->entries[i].owner_ch = owner_ch;
+			cache->entries[i].last_used = ++cache->lru_clock;
+			return true;
+		}
+	}
+
+	uint32_t victim = VENUS_OWNER_CACHE_SIZE;
+	for (uint32_t i = 0; i < VENUS_OWNER_CACHE_SIZE; i++) {
+		if (cache->entries[i].buffer == 0U) {
+			victim = i;
+			break;
+		}
+	}
+	if (victim == VENUS_OWNER_CACHE_SIZE && active_mask != 0U) {
+		/* Prefer evicting an entry belonging to a disconnected channel. */
+		uint64_t best_dead_ts = UINT64_MAX;
+		for (uint32_t i = 0; i < VENUS_OWNER_CACHE_SIZE; i++) {
+			uint32_t ech = cache->entries[i].owner_ch;
+			if (ech == 0U || ech >= 32U
+				|| (active_mask & (1U << ech)) == 0U) {
+				if (cache->entries[i].last_used < best_dead_ts) {
+					best_dead_ts = cache->entries[i].last_used;
+					victim = i;
+				}
+			}
+		}
+	}
+	if (victim == VENUS_OWNER_CACHE_SIZE) {
+		uint64_t min_ts = UINT64_MAX;
+		for (uint32_t i = 0; i < VENUS_OWNER_CACHE_SIZE; i++) {
+			if (cache->entries[i].last_used < min_ts) {
+				min_ts = cache->entries[i].last_used;
+				victim = i;
+			}
+		}
+	}
+	if (victim >= VENUS_OWNER_CACHE_SIZE)
+		victim = cache->next_slot % VENUS_OWNER_CACHE_SIZE;
+
+	cache->entries[victim].buffer = buffer;
+	cache->entries[victim].owner_ch = owner_ch;
+	cache->entries[victim].last_used = ++cache->lru_clock;
+	cache->next_slot = (victim + 1U) % VENUS_OWNER_CACHE_SIZE;
+	return true;
+}
+
 static inline void
 venus_owner_cache_put(struct venus_owner_cache* cache, uint32_t buffer,
 	uint32_t owner_ch)
 {
-	if (cache == NULL || buffer == 0 || owner_ch == 0
-		|| owner_ch > VENUS_DISPLAY_MAX_OWNER_CH) {
+	(void)venus_owner_cache_put_guarded(cache, buffer, owner_ch, 0U);
+}
+
+static inline void
+venus_owner_cache_touch(struct venus_owner_cache* cache, uint32_t buffer)
+{
+	if (cache == NULL || buffer == 0)
 		return;
-	}
 	for (uint32_t i = 0; i < VENUS_OWNER_CACHE_SIZE; i++) {
 		if (cache->entries[i].buffer == buffer) {
-			cache->entries[i].owner_ch = owner_ch;
+			cache->entries[i].last_used = ++cache->lru_clock;
 			return;
 		}
 	}
-	uint32_t slot = cache->next_slot % VENUS_OWNER_CACHE_SIZE;
-	cache->entries[slot].buffer = buffer;
-	cache->entries[slot].owner_ch = owner_ch;
-	cache->next_slot = (slot + 1U) % VENUS_OWNER_CACHE_SIZE;
 }
 
 static inline uint32_t
@@ -650,7 +721,7 @@ venus_capture_resolve_layer(uint32_t req_size, size_t v3_size,
 		return false;
 
 	uint32_t wf = VENUS_KMS_CAPTURE_SCANOUT_TOKEN;
-	if ((layer_flags & (1U << 3)) != 0U)
+	if ((layer_flags & VENUS_LAYER_FLAG_RGBA8888) != 0U)
 		wf |= VENUS_KMS_CAPTURE_FORMAT_RGBA8888;
 	*out_token = tok;
 	*out_owner_ch = ch;
