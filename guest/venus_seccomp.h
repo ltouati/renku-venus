@@ -52,6 +52,9 @@ vaapi_worker_install_seccomp_filter(void)
 		/* Load syscall number */
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
 			(uint32_t)offsetof(struct seccomp_data, nr)),
+		/* Reject x32 ABI syscalls (nr >= __X32_SYSCALL_BIT) */
+		BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000U, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
 
 		/* Core IPC & I/O */
 		VSEC_ALLOW_SYSCALL(__NR_read),
@@ -128,6 +131,14 @@ vaapi_worker_install_seccomp_filter(void)
 	struct sock_fprog prog;
 	prog.len = (unsigned short)(sizeof(filter) / sizeof(filter[0]));
 	prog.filter = filter;
+#if defined(__NR_seccomp) && defined(SECCOMP_SET_MODE_FILTER) && defined(SECCOMP_FILTER_FLAG_TSYNC)
+	if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
+		SECCOMP_FILTER_FLAG_TSYNC, &prog) == 0) {
+		return true;
+	}
+	if (errno != ENOSYS)
+		return false;
+#endif
 	return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
 }
 
@@ -152,6 +163,9 @@ guestd_install_seccomp_filter(void)
 
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
 			(uint32_t)offsetof(struct seccomp_data, nr)),
+		/* Reject x32 ABI syscalls (nr >= __X32_SYSCALL_BIT) */
+		BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000U, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
 
 		VSEC_DENY_SYSCALL(__NR_execve),
 #ifdef __NR_execveat
@@ -191,6 +205,36 @@ guestd_install_seccomp_filter(void)
 #ifdef __NR_io_uring_setup
 		VSEC_DENY_SYSCALL(__NR_io_uring_setup),
 #endif
+#ifdef __NR_io_uring_enter
+		VSEC_DENY_SYSCALL(__NR_io_uring_enter),
+#endif
+#ifdef __NR_io_uring_register
+		VSEC_DENY_SYSCALL(__NR_io_uring_register),
+#endif
+#ifdef __NR_pidfd_getfd
+		VSEC_DENY_SYSCALL(__NR_pidfd_getfd),
+#endif
+#ifdef __NR_kcmp
+		VSEC_DENY_SYSCALL(__NR_kcmp),
+#endif
+#ifdef __NR_fsopen
+		VSEC_DENY_SYSCALL(__NR_fsopen),
+#endif
+#ifdef __NR_fsconfig
+		VSEC_DENY_SYSCALL(__NR_fsconfig),
+#endif
+#ifdef __NR_fsmount
+		VSEC_DENY_SYSCALL(__NR_fsmount),
+#endif
+#ifdef __NR_move_mount
+		VSEC_DENY_SYSCALL(__NR_move_mount),
+#endif
+#ifdef __NR_open_tree
+		VSEC_DENY_SYSCALL(__NR_open_tree),
+#endif
+#ifdef __NR_mount_setattr
+		VSEC_DENY_SYSCALL(__NR_mount_setattr),
+#endif
 		VSEC_DENY_SYSCALL(__NR_perf_event_open),
 		VSEC_DENY_SYSCALL(__NR_unshare),
 		VSEC_DENY_SYSCALL(__NR_setns),
@@ -223,6 +267,14 @@ guestd_install_seccomp_filter(void)
 	struct sock_fprog prog;
 	prog.len = (unsigned short)(sizeof(filter) / sizeof(filter[0]));
 	prog.filter = filter;
+#if defined(__NR_seccomp) && defined(SECCOMP_SET_MODE_FILTER) && defined(SECCOMP_FILTER_FLAG_TSYNC)
+	if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
+		SECCOMP_FILTER_FLAG_TSYNC, &prog) == 0) {
+		return true;
+	}
+	if (errno != ENOSYS)
+		return false;
+#endif
 	return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
 }
 

@@ -165,8 +165,18 @@ bundle_vendor_firmware() {
 }
 
 if [ "$FIRMWARE_ONLY" = "1" ]; then
+	if [ -L "$OUT_CPIO" ]; then
+		echo "ERROR: refusing symlinked output '$OUT_CPIO'" >&2
+		exit 1
+	fi
 	bundle_vendor_firmware "${HW_VENDOR:-all}"
-	(cd "$STAGE" && find . | sort | cpio -o -H newc --quiet | gzip -9) > "$OUT_CPIO"
+	OUT_DIR="$(dirname "$OUT_CPIO")"
+	mkdir -p "$OUT_DIR"
+	TMP_CPIO="$(mktemp "$OUT_DIR/.venus-fw.XXXXXX")"
+	trap 'rm -rf "$STAGE" "$TMP_CPIO"' EXIT
+	(cd "$STAGE" && find . | sort | cpio -o -H newc --quiet | gzip -9) > "$TMP_CPIO"
+	chmod 0644 "$TMP_CPIO"
+	mv -f "$TMP_CPIO" "$OUT_CPIO"
 	exit 0
 fi
 

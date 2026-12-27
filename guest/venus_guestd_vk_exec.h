@@ -45,6 +45,9 @@ struct rvk_buf_entry {
 	uint64_t size;
 	uint32_t mem_id;
 	uint64_t mem_offset;
+	uint64_t mem_req_size;
+	uint64_t mem_req_align;
+	uint32_t mem_req_type_bits;
 };
 
 struct rvk_img_entry {
@@ -58,6 +61,9 @@ struct rvk_img_entry {
 	uint32_t format;
 	uint32_t mem_id;
 	uint64_t mem_offset;
+	uint64_t mem_req_size;
+	uint64_t mem_req_align;
+	uint32_t mem_req_type_bits;
 };
 
 struct rvk_handle_entry {
@@ -1085,6 +1091,9 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 			slot->size = c.size;
 			slot->mem_id = 0;
 			slot->mem_offset = 0;
+			slot->mem_req_size = mr.size;
+			slot->mem_req_align = mr.alignment;
+			slot->mem_req_type_bits = mr.memoryTypeBits;
 
 			struct {
 				uint64_t size;
@@ -1122,7 +1131,13 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 			struct rvk_mem_entry *m = rvk_find_mem(s, c.mem_id);
 			if (b == NULL || m == NULL || m->deferred_free ||
 			    b->mem_id != 0 || c.mem_offset > m->size ||
-			    b->size > m->size - c.mem_offset) {
+			    ((b->mem_req_size > b->size ? b->mem_req_size : b->size) >
+			     m->size - c.mem_offset) ||
+			    (b->mem_req_align > 1ULL &&
+			     (c.mem_offset % b->mem_req_align) != 0ULL) ||
+			    (b->mem_req_type_bits != 0U &&
+			     m->mem_type_index < 32U &&
+			     (b->mem_req_type_bits & (1U << m->mem_type_index)) == 0U)) {
 				rsp_vr = -13;
 				break;
 			}
@@ -1202,6 +1217,9 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 			slot->format = c.format;
 			slot->mem_id = 0;
 			slot->mem_offset = 0;
+			slot->mem_req_size = mr.size;
+			slot->mem_req_align = mr.alignment;
+			slot->mem_req_type_bits = mr.memoryTypeBits;
 
 			struct {
 				uint64_t size;
@@ -1238,7 +1256,13 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 			struct rvk_img_entry *im = rvk_find_img(s, c.hdr.obj_id);
 			struct rvk_mem_entry *m = rvk_find_mem(s, c.mem_id);
 			if (im == NULL || m == NULL || m->deferred_free ||
-			    im->mem_id != 0 || c.mem_offset > m->size) {
+			    im->mem_id != 0 || c.mem_offset > m->size ||
+			    im->mem_req_size > m->size - c.mem_offset ||
+			    (im->mem_req_align > 1ULL &&
+			     (c.mem_offset % im->mem_req_align) != 0ULL) ||
+			    (im->mem_req_type_bits != 0U &&
+			     m->mem_type_index < 32U &&
+			     (im->mem_req_type_bits & (1U << m->mem_type_index)) == 0U)) {
 				rsp_vr = -13;
 				break;
 			}

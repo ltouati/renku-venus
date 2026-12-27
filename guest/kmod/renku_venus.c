@@ -87,6 +87,19 @@ renku_venus_dev_release(struct kref *kref)
 	struct renku_venus_dev *vdev = container_of(kref,
 		struct renku_venus_dev, refcount);
 
+	if (vdev->pdev != NULL) {
+		if (vdev->bar4_claimed) {
+			pci_release_region(vdev->pdev, 4);
+			vdev->bar4_claimed = false;
+		}
+		if (vdev->bar2_claimed) {
+			pci_release_region(vdev->pdev, 2);
+			vdev->bar2_claimed = false;
+		}
+		pci_disable_device(vdev->pdev);
+		pci_dev_put(vdev->pdev);
+		vdev->pdev = NULL;
+	}
 	kfree(vdev);
 }
 
@@ -699,7 +712,7 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 
 	kref_init(&vdev->refcount);
-	vdev->pdev = pdev;
+	vdev->pdev = pci_dev_get(pdev);
 	vdev->bar2_phys = bar2_phys;
 	vdev->bar2_size = bar2_size;
 	vdev->bar4_phys = bar4_phys;
@@ -734,12 +747,7 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			pci_free_irq_vectors(pdev);
 		}
 		pci_clear_master(pdev);
-		if (vdev->bar4_claimed)
-			pci_release_region(pdev, 4);
-		if (vdev->bar2_claimed)
-			pci_release_region(pdev, 2);
 		kref_put(&vdev->refcount, renku_venus_dev_release);
-		pci_disable_device(pdev);
 		return -EBUSY;
 	}
 	g_venus_dev = vdev;
@@ -757,12 +765,7 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			pci_free_irq_vectors(pdev);
 		}
 		pci_clear_master(pdev);
-		if (vdev->bar4_claimed)
-			pci_release_region(pdev, 4);
-		if (vdev->bar2_claimed)
-			pci_release_region(pdev, 2);
 		kref_put(&vdev->refcount, renku_venus_dev_release);
-		pci_disable_device(pdev);
 		return rc;
 	}
 
@@ -793,18 +796,9 @@ renku_venus_remove(struct pci_dev *pdev)
 			pci_free_irq_vectors(pdev);
 		}
 		pci_clear_master(pdev);
-		if (vdev->bar4_claimed) {
-			pci_release_region(pdev, 4);
-			vdev->bar4_claimed = false;
-		}
-		if (vdev->bar2_claimed) {
-			pci_release_region(pdev, 2);
-			vdev->bar2_claimed = false;
-		}
 		kref_put(&vdev->refcount, renku_venus_dev_release);
 	}
 	pci_set_drvdata(pdev, NULL);
-	pci_disable_device(pdev);
 }
 
 static const struct pci_device_id renku_venus_ids[] = {

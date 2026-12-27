@@ -1258,7 +1258,7 @@ static void
 on_signal(int sig)
 {
 	(void)sig;
-	g_quit = 1;
+	__atomic_store_n(&g_quit, 1, __ATOMIC_RELEASE);
 }
 
 
@@ -1375,7 +1375,7 @@ guestd_push_g2h_ch(struct guestd_state *g, uint32_t ch,
 	int max_tries = (ch == 0) ? 200 : 4;
 	useconds_t backoff_us = (ch == 0) ? 200U : 100U;
 
-	while (tries++ < max_tries && !g_quit) {
+	while (tries++ < max_tries && !__atomic_load_n(&g_quit, __ATOMIC_ACQUIRE)) {
 		pthread_mutex_lock(&c->g2h_lock);
 		if (ch > 0 && venus_atomic_load_rlx(c->g2h.head) != c->g2h_head_shadow) {
 			pthread_mutex_unlock(&c->g2h_lock);
@@ -2837,7 +2837,7 @@ guestd_exact_sync_thread_main(void *arg)
 	int clients[64];
 	size_t nclients = 0;
 
-	while (!g_quit) {
+	while (!__atomic_load_n(&g_quit, __ATOMIC_ACQUIRE)) {
 		struct pollfd pfds[65];
 		pfds[0].fd = g->exact_sync_listen_fd;
 		pfds[0].events = POLLIN;
@@ -2851,7 +2851,7 @@ guestd_exact_sync_thread_main(void *arg)
 		if (prc <= 0)
 			continue;
 		if ((pfds[0].revents & POLLIN) != 0) {
-			int cfd = accept(g->exact_sync_listen_fd, NULL, NULL);
+			int cfd = accept4(g->exact_sync_listen_fd, NULL, NULL, SOCK_CLOEXEC);
 			if (cfd >= 0) {
 				if (nclients < 64) {
 					clients[nclients++] = cfd;
@@ -2915,6 +2915,24 @@ guestd_exact_sync_thread_main(void *arg)
 	for (size_t i = 0; i < nclients; i++)
 		close(clients[i]);
 	return NULL;
+}
+
+static void
+guestd_stop_exact_sync_server(struct guestd_state *g)
+{
+	if (g == NULL)
+		return;
+	__atomic_store_n(&g_quit, 1, __ATOMIC_RELEASE);
+	if (g->exact_sync_listen_fd >= 0)
+		shutdown(g->exact_sync_listen_fd, SHUT_RDWR);
+	if (g->exact_sync_thread_started) {
+		pthread_join(g->exact_sync_thread, NULL);
+		g->exact_sync_thread_started = false;
+	}
+	if (g->exact_sync_listen_fd >= 0) {
+		close(g->exact_sync_listen_fd);
+		g->exact_sync_listen_fd = -1;
+	}
 }
 
 static void
@@ -3704,6 +3722,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 		}
 		g->virgl.resource_unref(vres);
 	}
+	pthread_mutex_lock(&g->vk_lock);
 	pthread_mutex_lock(&g->exact_sync_lock);
 	b->virgl_map = NULL;
 	b->virgl_map_size = 0;
@@ -3721,6 +3740,7 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 	b->scanout_delegate_pid = 0;
 	b->in_use = false;
 	pthread_mutex_unlock(&g->exact_sync_lock);
+	pthread_mutex_unlock(&g->vk_lock);
 }
 
 
@@ -4756,8 +4776,12 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					}
 				}
 				if (status == VENUS_OK) {
+					pthread_mutex_lock(&g->vk_lock);
+					pthread_mutex_lock(&g->exact_sync_lock);
 					slot->use_virgl = want_virgl;
 					slot->in_use = true;
+					pthread_mutex_unlock(&g->exact_sync_lock);
+					pthread_mutex_unlock(&g->vk_lock);
 				}
 			}
 			send_generic_reply(g, req, status);
@@ -4857,10 +4881,21 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					send_generic_reply(g, req, VENUS_ERR_INVALID);
 					break;
 				}
+				bool lock_exact = (b->exact_res_id || b->sync_shadow != NULL);
+				if (lock_exact)
+					pthread_mutex_lock(&g->exact_sync_lock);
 				uint8_t *shm_ptr = g->shm_base + sync_shm_off;
 				uint8_t *dev_ptr = (uint8_t *)b->virgl_map + cmd.offset;
 				if (dir == VENUS_BLOB_SYNC_TO_DEVICE) {
 					memcpy(dev_ptr, shm_ptr, (size_t)cmd.size);
+					if (b->sync_shadow != NULL &&
+					    cmd.offset <= b->sync_shadow_size &&
+					    cmd.size <= b->sync_shadow_size - cmd.offset) {
+						memcpy(b->sync_shadow + cmd.offset, shm_ptr,
+							(size_t)cmd.size);
+					}
+					if (lock_exact)
+						pthread_mutex_unlock(&g->exact_sync_lock);
 					send_generic_reply(g, req, VENUS_OK);
 				} else if (want_dirty && !explicit_shm && b->shm_offset != 0) {
 					uint64_t dirty_rsp[2] = { 0, 0 };
@@ -4882,6 +4917,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 						}
 						off += chunk;
 					}
+					if (b->sync_shadow != NULL &&
+					    cmd.offset <= b->sync_shadow_size &&
+					    cmd.size <= b->sync_shadow_size - cmd.offset) {
+						memcpy(b->sync_shadow + cmd.offset, shm_ptr,
+							(size_t)cmd.size);
+					}
+					if (lock_exact)
+						pthread_mutex_unlock(&g->exact_sync_lock);
 					if ((req->flags & VENUS_MSG_FLAG_SYNC) != 0) {
 						struct venus_msg_header rsp;
 						memset(&rsp, 0, sizeof(rsp));
@@ -4894,6 +4937,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					}
 				} else {
 					memcpy(shm_ptr, dev_ptr, (size_t)cmd.size);
+					if (b->sync_shadow != NULL &&
+					    cmd.offset <= b->sync_shadow_size &&
+					    cmd.size <= b->sync_shadow_size - cmd.offset) {
+						memcpy(b->sync_shadow + cmd.offset, shm_ptr,
+							(size_t)cmd.size);
+					}
+					if (lock_exact)
+						pthread_mutex_unlock(&g->exact_sync_lock);
 					if (want_dirty && (req->flags & VENUS_MSG_FLAG_SYNC) != 0) {
 						uint64_t dirty_rsp[2] = {
 							cmd.offset, cmd.offset + cmd.size
@@ -5021,10 +5072,16 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					break;
 				}
 			}
-			if (b->export_fd >= 0) {
-				close(b->export_fd);
-				b->export_fd = -1;
-			}
+			/* Drain kms_worker and hold vk_lock before mutating/closing b->export_fd
+			 * so kms_worker can never poll/dup a closed or recycled FD. */
+			guestd_kms_worker_wait_idle(g);
+			pthread_mutex_lock(&g->vk_lock);
+			int old_efd = b->export_fd;
+			b->export_fd = -1;
+			b->export_fd_type = 0;
+			pthread_mutex_unlock(&g->vk_lock);
+			if (old_efd >= 0)
+				close(old_efd);
 			uint32_t vres = guestd_blob_virgl_id(b);
 			uint32_t fd_type = 0;
 			int efd = -1;
@@ -5040,22 +5097,34 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			b->export_fd = efd;
 			b->export_fd_type = fd_type;
 			if (!guestd_blob_import_scanout(g, b, &cmd)) {
-				close(b->export_fd);
+				pthread_mutex_lock(&g->vk_lock);
+				int fail_efd = b->export_fd;
 				b->export_fd = -1;
 				b->export_fd_type = 0;
+				pthread_mutex_unlock(&g->vk_lock);
+				if (fail_efd >= 0)
+					close(fail_efd);
 				rsp_hdr.status = VENUS_ERR_NOTSUP;
 				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 				break;
 			}
-			/* SEC-59: Close export_fd immediately after successful import. */
-			if (b->export_fd >= 0) {
-				close(b->export_fd);
+			/* SEC-59: Close non-DMABUF export FDs immediately after import;
+			 * retain DMABUF export_fd (already FD_CLOEXEC, capped at 8/client,
+			 * closed in guestd_destroy_blob_entry) for dma_resv write-fence sync. */
+			pthread_mutex_lock(&g->vk_lock);
+			int drop_efd = -1;
+			if (b->export_fd >= 0 &&
+			    b->export_fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF) {
+				drop_efd = b->export_fd;
 				b->export_fd = -1;
 			}
 			if ((cmd.flags & VENUS_BLOB_EXPORT_FLAG_DELEGATE_PID) != 0U)
 				b->scanout_delegate_pid = cmd.flags & VENUS_BLOB_EXPORT_DELEGATE_PID_MASK;
 			else
 				b->scanout_delegate_pid = 0;
+			pthread_mutex_unlock(&g->vk_lock);
+			if (drop_efd >= 0)
+				close(drop_efd);
 			rsp.resource_id = b->resource_id;
 			rsp.scanout_token = b->scanout_token;
 			rsp.fd_type = fd_type;
@@ -6492,7 +6561,7 @@ run_event_loop(struct guestd_state *g)
 	uint64_t last_hb_ns = 0;
 	bool h2g_irq_pending = true;
 
-	while (!g_quit) {
+	while (!__atomic_load_n(&g_quit, __ATOMIC_ACQUIRE)) {
 		bool did_work = false;
 		uint64_t loop_now = monotonic_ns();
 		if (heartbeat_seq == 0 ||
@@ -6520,6 +6589,7 @@ run_event_loop(struct guestd_state *g)
 				g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
 				pthread_mutex_unlock(&g->bar0_lock);
 			}
+			__atomic_store_n(&g_quit, 1, __ATOMIC_RELEASE);
 			break;
 		}
 
@@ -6755,6 +6825,15 @@ main(int argc, char **argv)
 	 * Dispatched before any PCI/DRM/Vulkan/transport state is initialized so
 	 * the child process never maps BAR0/2/4 or opens /dev/dri/card0. */
 	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--vaapi-zygote") == 0 && i + 1 < argc) {
+			int zfd = (int)strtol(argv[++i], NULL, 10);
+			bool allow_test = false;
+			for (int j = 1; j < argc; j++) {
+				if (strcmp(argv[j], "--vaapi-zygote-test") == 0)
+					allow_test = true;
+			}
+			return guestd_video_zygote_main(zfd, allow_test);
+		}
 		if (strcmp(argv[i], "--vaapi-worker") == 0 && i + 1 < argc) {
 			int wfd = (int)strtol(argv[++i], NULL, 10);
 			bool wsw = false;
@@ -6907,11 +6986,14 @@ main(int argc, char **argv)
 	/* SEC-24/SEC-09: Install post-init seccomp-bpf filter on venus_guestd
 	 * after transport, DRM, Vulkan, virglrenderer, and VA-API worker setup. */
 	if (!guestd_install_seccomp_filter()) {
-		fprintf(stderr, "venus_guestd: warning: seccomp-bpf filter unavailable (%s)\n",
-			strerror(errno));
+		fprintf(stderr, "venus_guestd: %s: seccomp-bpf filter unavailable (%s)\n",
+			g.loopback ? "warning" : "fatal", strerror(errno));
+		if (!g.loopback)
+			return 1;
 	}
 	run_event_loop(&g);
 
+	guestd_stop_exact_sync_server(&g);
 	guestd_kms_worker_stop(&g);
 	free(g.cs_bounce);
 	g.cs_bounce = NULL;
@@ -6923,6 +7005,7 @@ main(int argc, char **argv)
 		guestd_teardown_channel(&g, ch);
 		pthread_mutex_destroy(&g.channels[ch].g2h_lock);
 	}
+	pthread_mutex_destroy(&g.exact_sync_lock);
 	pthread_mutex_destroy(&g.vk_lock);
 	pthread_mutex_destroy(&g.bar0_lock);
 	g.rvk = NULL;

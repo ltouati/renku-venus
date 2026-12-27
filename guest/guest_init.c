@@ -327,7 +327,12 @@ main(int argc, char **argv)
 	(void)mkdir("/dev", 0755);
 	(void)mkdir("/tmp", 01777);
 
-	(void)mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
+	if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL) != 0 &&
+	    errno != EBUSY) {
+		fprintf(stderr, "renku-venus-init: failed to mount /proc (%s)\n",
+			strerror(errno));
+		return 1;
+	}
 	(void)mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
 	(void)mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC, NULL);
 	(void)mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NOEXEC | MS_NODEV,

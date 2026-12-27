@@ -100,6 +100,8 @@ struct guest_video_state {
 	uint64_t respawn_window_ns;
 	pid_t worker_pid;
 	int worker_fd;
+	pid_t zygote_pid;
+	int zygote_fd;
 	struct venus_vaapi_caps caps;
 	struct venus_vaapi_enc_caps enc_caps;
 	uint32_t next_session_id;
@@ -261,32 +263,66 @@ guestd_video_release_all_scanouts(struct guestd_state *g,
 		guestd_video_release_scanout_slot(g, &s->slots[i], clear_token);
 }
 
+struct guestd_video_zygote_req {
+	uint32_t op;		/* 0 = spawn worker, 1 = reap worker */
+	uint32_t allow_sw;
+	pid_t target_pid;
+	int wait_flags;
+	char env_lib[256];
+};
+
+struct guestd_video_zygote_rsp {
+	pid_t pid;
+	int status;
+	int reaped;
+};
+
 static void
-guestd_video_unmap_parent_shm(struct guestd_state *g)
+guestd_video_kill_zygote(struct guest_video_state *v)
 {
-	if (g == NULL)
+	if (v == NULL)
 		return;
-	if (g->bar0 != NULL) {
-		(void)munmap((void *)g->bar0, VENUS_BAR0_SIZE);
-		g->bar0 = NULL;
+	if (v->zygote_fd >= 0) {
+		close(v->zygote_fd);
+		v->zygote_fd = -1;
 	}
-	for (uint32_t ch = 0; ch < VENUS_MAX_CHANNELS; ch++) {
-		struct guestd_channel *c = &g->channels[ch];
-		if (c->shm_base != NULL && c->shm_size > 0) {
-			if (c->shm_base == g->ch0_base)
-				g->ch0_base = NULL;
-			(void)munmap(c->shm_base, (size_t)c->shm_size);
-			c->shm_base = NULL;
-			c->shm_size = 0;
+	if (v->zygote_pid > 0) {
+		(void)kill(v->zygote_pid, SIGTERM);
+		while (waitpid(v->zygote_pid, NULL, 0) < 0 && errno == EINTR)
+			;
+		v->zygote_pid = -1;
+	}
+}
+
+static bool
+guestd_video_wait_worker(struct guest_video_state *v, pid_t pid,
+	int *out_status, int flags)
+{
+	if (pid <= 0)
+		return false;
+	if (v->zygote_fd >= 0) {
+		struct guestd_video_zygote_req req;
+		struct guestd_video_zygote_rsp rsp;
+		memset(&req, 0, sizeof(req));
+		memset(&rsp, 0, sizeof(rsp));
+		req.op = 1U;
+		req.target_pid = pid;
+		req.wait_flags = flags;
+		if (vaapi_ipc_send_msg(v->zygote_fd, &req, sizeof(req), NULL, 0) != 0 ||
+		    vaapi_ipc_recv_msg(v->zygote_fd, &rsp, sizeof(rsp), NULL, 0, NULL,
+		        GUESTD_VIDEO_RPC_TIMEOUT_MS) != 0) {
+			/* Close/kill zygote on IPC error/timeout so replies never desync. */
+			guestd_video_kill_zygote(v);
+			return false;
 		}
+		if (rsp.reaped != 0) {
+			if (out_status != NULL)
+				*out_status = rsp.status;
+			return true;
+		}
+		return false;
 	}
-	if (g->ch0_base != NULL && g->ch0_size > 0) {
-		(void)munmap(g->ch0_base, (size_t)g->ch0_size);
-		g->ch0_base = NULL;
-		g->ch0_size = 0;
-	}
-	g->shm_base = NULL;
-	g->shm_size = 0;
+	return waitpid(pid, out_status, flags) == pid;
 }
 
 static void
@@ -301,7 +337,7 @@ guestd_video_kill_worker_reason(struct guestd_state *g, const char *reason,
 	bool reaped = false;
 	bool sent_sigkill = false;
 
-	if (old_pid > 0 && waitpid(old_pid, &st, WNOHANG) == old_pid) {
+	if (old_pid > 0 && guestd_video_wait_worker(v, old_pid, &st, WNOHANG)) {
 		reaped = true;
 	}
 
@@ -319,7 +355,7 @@ guestd_video_kill_worker_reason(struct guestd_state *g, const char *reason,
 	if (old_pid > 0) {
 		if (!reaped) {
 			for (int i = 0; i < 20; i++) {
-				if (waitpid(old_pid, &st, WNOHANG) == old_pid) {
+				if (guestd_video_wait_worker(v, old_pid, &st, WNOHANG)) {
 					reaped = true;
 					break;
 				}
@@ -329,7 +365,7 @@ guestd_video_kill_worker_reason(struct guestd_state *g, const char *reason,
 		if (!reaped) {
 			sent_sigkill = true;
 			kill(old_pid, SIGKILL);
-			if (waitpid(old_pid, &st, 0) == old_pid)
+			if (guestd_video_wait_worker(v, old_pid, &st, 0))
 				reaped = true;
 		}
 		v->worker_pid = -1;
@@ -419,6 +455,132 @@ guestd_video_rpc(struct guestd_state *g, const struct vaapi_ipc_req *req,
 	return 0;
 }
 
+static int
+guestd_video_zygote_main(int zfd, bool allow_test_overrides)
+{
+	(void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+	signal(SIGPIPE, SIG_IGN);
+
+	/* Close all FDs > 2 except zfd so zygote holds zero parent DRM/BAR/SHM FDs. */
+	DIR *dir = opendir("/proc/self/fd");
+	if (dir != NULL) {
+		int dfd = dirfd(dir);
+		struct dirent *de;
+		while ((de = readdir(dir)) != NULL) {
+			if (de->d_name[0] == '.')
+				continue;
+			int fd = atoi(de->d_name);
+			if (fd > 2 && fd != zfd && fd != dfd)
+				close(fd);
+		}
+		closedir(dir);
+	}
+
+	for (;;) {
+		struct guestd_video_zygote_req req;
+		struct guestd_video_zygote_rsp rsp;
+		memset(&req, 0, sizeof(req));
+		memset(&rsp, 0, sizeof(rsp));
+		int rx_fd = -1;
+		size_t rx_cnt = 0;
+		if (vaapi_ipc_recv_msg(zfd, &req, sizeof(req), &rx_fd, 1, &rx_cnt, -1) != 0)
+			break;
+		if (req.op == 1U) {
+			if (rx_fd >= 0)
+				close(rx_fd);
+			int wf = (req.wait_flags == WNOHANG) ? WNOHANG : 0;
+			int st = 0;
+			if (req.target_pid > 0) {
+				pid_t wrc;
+				do {
+					wrc = waitpid(req.target_pid, &st, wf);
+				} while (wrc < 0 && errno == EINTR);
+				if (wrc == req.target_pid) {
+					rsp.pid = req.target_pid;
+					rsp.status = st;
+					rsp.reaped = 1;
+				}
+			}
+		} else {
+			pid_t cpid = -1;
+			if (rx_cnt == 1 && rx_fd >= 0) {
+				req.env_lib[sizeof(req.env_lib) - 1] = '\0';
+				cpid = fork();
+				if (cpid == 0) {
+					close(zfd);
+					int fl = fcntl(rx_fd, F_GETFD, 0);
+					if (fl >= 0)
+						(void)fcntl(rx_fd, F_SETFD, fl & ~FD_CLOEXEC);
+					char fd_str[32];
+					snprintf(fd_str, sizeof(fd_str), "%d", rx_fd);
+					const char *argv[8];
+					int n = 0;
+					argv[n++] = "/proc/self/exe";
+					argv[n++] = "--vaapi-worker";
+					argv[n++] = fd_str;
+					if (allow_test_overrides && req.allow_sw != 0)
+						argv[n++] = "--vaapi-worker-sw";
+					if (allow_test_overrides && req.env_lib[0] == '/') {
+						argv[n++] = "--vaapi-worker-lib";
+						argv[n++] = req.env_lib;
+					}
+					argv[n++] = NULL;
+					execv("/proc/self/exe", (char *const *)argv);
+					_exit(127);
+				}
+				close(rx_fd);
+			}
+			rsp.pid = cpid;
+		}
+		if (vaapi_ipc_send_msg(zfd, &rsp, sizeof(rsp), NULL, 0) != 0)
+			break;
+	}
+	close(zfd);
+	return 0;
+}
+
+static void
+guestd_video_spawn_zygote(struct guestd_state *g)
+{
+	struct guest_video_state *v = g->video;
+	if (v == NULL || v->zygote_fd >= 0)
+		return;
+	int zsv[2] = { -1, -1 };
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, zsv) != 0)
+		return;
+	/* Format fd string BEFORE fork() so child uses only async-signal-safe calls
+	 * before execv() (prevents multithreaded fork() deadlock and drops all
+	 * inherited parent Vulkan/DRM/heap mappings). */
+	char zfd_str[32];
+	snprintf(zfd_str, sizeof(zfd_str), "%d", zsv[1]);
+	const char *zargv[5];
+	int zn = 0;
+	zargv[zn++] = "/proc/self/exe";
+	zargv[zn++] = "--vaapi-zygote";
+	zargv[zn++] = zfd_str;
+	if (g->loopback)
+		zargv[zn++] = "--vaapi-zygote-test";
+	zargv[zn++] = NULL;
+
+	pid_t zpid = fork();
+	if (zpid < 0) {
+		close(zsv[0]);
+		close(zsv[1]);
+		return;
+	}
+	if (zpid == 0) {
+		close(zsv[0]);
+		int fl = fcntl(zsv[1], F_GETFD, 0);
+		if (fl >= 0)
+			(void)fcntl(zsv[1], F_SETFD, fl & ~FD_CLOEXEC);
+		execv("/proc/self/exe", (char *const *)zargv);
+		_exit(127);
+	}
+	close(zsv[1]);
+	v->zygote_pid = zpid;
+	v->zygote_fd = zsv[0];
+}
+
 static bool
 guestd_video_spawn_worker(struct guestd_state *g, bool is_respawn)
 {
@@ -444,47 +606,65 @@ guestd_video_spawn_worker(struct guestd_state *g, bool is_respawn)
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0)
 		return false;
 
-	pid_t pid = fork();
-	if (pid < 0) {
-		close(sv[0]);
+	pid_t pid = -1;
+	if (v->zygote_fd >= 0) {
+		/* Spawn via single-threaded pre-seccomp zygote so even post-seccomp
+		 * respawns get a clean fork()+execv() with fresh ASLR and zero
+		 * inherited parent heap/MMIO/Vulkan mappings. */
+		struct guestd_video_zygote_req zreq;
+		struct guestd_video_zygote_rsp zrsp;
+		memset(&zreq, 0, sizeof(zreq));
+		memset(&zrsp, 0, sizeof(zrsp));
+		zreq.op = 0U;
+		zreq.allow_sw = allow_sw ? 1U : 0U;
+		if (env_lib != NULL)
+			snprintf(zreq.env_lib, sizeof(zreq.env_lib), "%s", env_lib);
+		int send_fd = sv[1];
+		int src = vaapi_ipc_send_msg(v->zygote_fd, &zreq, sizeof(zreq), &send_fd, 1);
 		close(sv[1]);
-		return false;
-	}
-	if (pid == 0) {
-		close(sv[0]);
-		/* Clear FD_CLOEXEC strictly on sv[1] so only the IPC socket survives execv */
-		int fl = fcntl(sv[1], F_GETFD, 0);
-		if (fl >= 0)
-			(void)fcntl(sv[1], F_SETFD, fl & ~FD_CLOEXEC);
-
-		char fd_str[32];
-		snprintf(fd_str, sizeof(fd_str), "%d", sv[1]);
-
-		const char *argv[8];
-		int n = 0;
-		argv[n++] = "/proc/self/exe";
-		argv[n++] = "--vaapi-worker";
-		argv[n++] = fd_str;
-		if (allow_sw)
-			argv[n++] = "--vaapi-worker-sw";
-		if (env_lib != NULL) {
-			argv[n++] = "--vaapi-worker-lib";
-			argv[n++] = env_lib;
+		sv[1] = -1;
+		if (src != 0 ||
+		    vaapi_ipc_recv_msg(v->zygote_fd, &zrsp, sizeof(zrsp), NULL, 0, NULL,
+		        GUESTD_VIDEO_RPC_TIMEOUT_MS) != 0 ||
+		    zrsp.pid <= 0) {
+			guestd_video_kill_zygote(v);
+			close(sv[0]);
+			return false;
 		}
-		argv[n++] = NULL;
-		execv("/proc/self/exe", (char *const *)argv);
-		/* Post-seccomp respawn: execve is blocked by guestd seccomp-BPF.
-		 * Unmap all parent BAR/SHM mappings and enter the sandboxed worker
-		 * main loop directly (which closes all stray FDs and stacks the
-		 * tighter VA-API worker seccomp allowlist). */
-		if (is_respawn) {
-			guestd_video_unmap_parent_shm(g);
-			_exit(venus_vaapi_worker_main(sv[1], allow_sw, env_lib));
+		pid = zrsp.pid;
+	} else {
+		pid = fork();
+		if (pid < 0) {
+			close(sv[0]);
+			close(sv[1]);
+			return false;
 		}
-		_exit(127);
-	}
+		if (pid == 0) {
+			close(sv[0]);
+			int fl = fcntl(sv[1], F_GETFD, 0);
+			if (fl >= 0)
+				(void)fcntl(sv[1], F_SETFD, fl & ~FD_CLOEXEC);
 
-	close(sv[1]);
+			char fd_str[32];
+			snprintf(fd_str, sizeof(fd_str), "%d", sv[1]);
+
+			const char *argv[8];
+			int n = 0;
+			argv[n++] = "/proc/self/exe";
+			argv[n++] = "--vaapi-worker";
+			argv[n++] = fd_str;
+			if (allow_sw)
+				argv[n++] = "--vaapi-worker-sw";
+			if (env_lib != NULL) {
+				argv[n++] = "--vaapi-worker-lib";
+				argv[n++] = env_lib;
+			}
+			argv[n++] = NULL;
+			execv("/proc/self/exe", (char *const *)argv);
+			_exit(127);
+		}
+		close(sv[1]);
+	}
 	v->worker_pid = pid;
 	v->worker_fd = sv[0];
 
@@ -553,6 +733,8 @@ guestd_video_init(struct guestd_state *g)
 			return false;
 		g->video->worker_pid = -1;
 		g->video->worker_fd = -1;
+		g->video->zygote_pid = -1;
+		g->video->zygote_fd = -1;
 		for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++) {
 			g->video->enc_sessions[i].in_memfd = -1;
 			g->video->enc_sessions[i].out_memfd = -1;
@@ -562,6 +744,7 @@ guestd_video_init(struct guestd_state *g)
 	if (v->initialized)
 		return v->worker_alive;
 	v->initialized = true;
+	guestd_video_spawn_zygote(g);
 	return guestd_video_spawn_worker(g, false);
 }
 
@@ -1002,7 +1185,9 @@ guestd_video_destroy_session_entry(struct guestd_state *g,
 		req.sess_id = s->worker_sess_id;
 		(void)guestd_video_rpc(g, &req, NULL, 0, &rsp, NULL);
 	}
+	pthread_mutex_lock(&g->vk_lock);
 	memset(s, 0, sizeof(*s));
+	pthread_mutex_unlock(&g->vk_lock);
 }
 
 static void
@@ -1052,6 +1237,7 @@ guestd_video_shutdown(struct guestd_state *g)
 		guestd_video_enc_destroy_session_entry(g, &g->video->enc_sessions[i]);
 	}
 	guestd_video_kill_worker(g);
+	guestd_video_kill_zygote(g->video);
 	free(g->video);
 	g->video = NULL;
 }
@@ -1194,6 +1380,7 @@ guestd_handle_video_session_create(struct guestd_state *g,
 	if (++g->video->next_session_id == 0)
 		g->video->next_session_id = 1U;
 
+	pthread_mutex_lock(&g->vk_lock);
 	memset(slot, 0, sizeof(*slot));
 	slot->in_use = true;
 	slot->session_id = g->video->next_session_id;
@@ -1202,6 +1389,7 @@ guestd_handle_video_session_create(struct guestd_state *g,
 	slot->codec = cmd.codec;
 	slot->default_pixfmt = cmd.out_pixfmt;
 	slot->hw_active = wrsp.hw_active;
+	pthread_mutex_unlock(&g->vk_lock);
 
 	rsp.session_id = slot->session_id;
 	rsp.hw_active = wrsp.hw_active;

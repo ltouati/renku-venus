@@ -4389,7 +4389,17 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				vp_w == o->dmabuf_w && vp_h == o->dmabuf_h);
 		}
 		bool want_crc = (cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) != 0U;
-		bool fullscreen_bypass = venus_can_fullscreen_direct_bypass(
+		bool has_auto_mirror = false;
+		if (cmd.output_id == 0 && k->drm_active && !want_crc) {
+			for (uint32_t j = 1; j < k->cfg.output_count && j < VENUS_KMS_MAX_OUTPUTS; j++) {
+				if (k->outputs[j].active && k->outputs[j].connected &&
+				    !k->outputs[j].has_independent_client) {
+					has_auto_mirror = true;
+					break;
+				}
+			}
+		}
+		bool fullscreen_bypass = !has_auto_mirror && venus_can_fullscreen_direct_bypass(
 			flip_slot != NULL, exact_1x, o->dmabuf_10bit, want_crc,
 			underlay_count, top_overlay_count, do_underlay_blend,
 			first_u_dst_x, first_u_dst_y, first_u_dst_w, first_u_dst_h,
@@ -4990,7 +5000,7 @@ guestd_handle_kms_capture_scanout(struct guestd_state *g,
 		guestd_find_scanout_blob(g, owner_ch, scanout_token);
 	if (sb != NULL && sb->export_fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF
 		&& sb->export_fd >= 0) {
-		int wait_fd = dup(sb->export_fd);
+		int wait_fd = fcntl(sb->export_fd, F_DUPFD_CLOEXEC, 0);
 		if (wait_fd >= 0) {
 			pthread_mutex_unlock(&g->vk_lock);
 			kms_wait_dmabuf_write_fence(wait_fd, VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF);

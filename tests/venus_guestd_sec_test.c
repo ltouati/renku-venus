@@ -2917,7 +2917,7 @@ test_sec_59(const struct run_opts *opts)
 /* -------------------------------------------------------------------------- */
 
 static pid_t
-find_vaapi_worker_child(pid_t parent_pid)
+find_vaapi_worker_direct(pid_t parent_pid)
 {
 	DIR *d = opendir("/proc");
 	if (d == NULL)
@@ -2955,6 +2955,39 @@ find_vaapi_worker_child(pid_t parent_pid)
 				}
 			}
 		}
+	}
+	closedir(d);
+	return found;
+}
+
+static pid_t
+find_vaapi_worker_child(pid_t parent_pid)
+{
+	pid_t direct = find_vaapi_worker_direct(parent_pid);
+	if (direct > 0)
+		return direct;
+
+	/* Also search grandchildren (venus_guestd -> pre-seccomp zygote -> --vaapi-worker). */
+	DIR *d = opendir("/proc");
+	if (d == NULL)
+		return -1;
+	char ppid_needle[32];
+	snprintf(ppid_needle, sizeof(ppid_needle), "PPid:\t%d\n", (int)parent_pid);
+	pid_t found = -1;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] < '0' || de->d_name[0] > '9')
+			continue;
+		pid_t pid = (pid_t)strtol(de->d_name, NULL, 10);
+		if (pid <= 0 || pid == parent_pid)
+			continue;
+		char st_path[64];
+		snprintf(st_path, sizeof(st_path), "/proc/%d/status", (int)pid);
+		if (!file_contains(st_path, ppid_needle))
+			continue;
+		found = find_vaapi_worker_direct(pid);
+		if (found > 0)
+			break;
 	}
 	closedir(d);
 	return found;
