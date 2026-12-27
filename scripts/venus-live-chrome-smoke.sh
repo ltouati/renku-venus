@@ -76,12 +76,15 @@ run_case() {
 		mkdir -p '$REMOTE_TMP'
 		rsl -- pkill -f chrome >/dev/null 2>&1 || true
 		sleep 2
+		rsl -- rm -rf /tmp/venus_smoke_chrome_profile/Default/Sessions /tmp/venus_smoke_chrome_profile/Default/Current* /tmp/venus_smoke_chrome_profile/Default/Last* >/dev/null 2>&1 || true
 		nohup rsl -- /usr/bin/google-chrome-stable \
-			--no-first-run --disable-session-crashed-bubble \
+			--user-data-dir=/tmp/venus_smoke_chrome_profile \
+			--no-first-run --no-default-browser-check --disable-session-crashed-bubble \
 			--window-size=1280,860 $extra_flags '$url' \
 			>'$REMOTE_TMP/${name}.log' 2>&1 </dev/null &
 		sleep '$wait_sec'
-		/boot/system/bin/screenshot -s '$remote_png'
+		/boot/system/bin/screenshot -s '$remote_png' || true
+		test -s '$remote_png'
 	"
 	scp -q "$HOST:$remote_png" "$OUT_DIR/${name}.png"
 }
@@ -103,11 +106,13 @@ echo "==> [06_multiwin] overlapping Aquarium over live YouTube (12s)"
 ssh "$HOST" "
 	set -e
 	nohup rsl -- /usr/bin/google-chrome-stable --new-window \
+		--user-data-dir=/tmp/venus_smoke_chrome_profile \
 		--window-size=900,600 --window-position=400,200 \
 		'https://webglsamples.org/aquarium/aquarium.html' \
 		>'$REMOTE_TMP/06_multiwin.log' 2>&1 </dev/null &
 	sleep 12
-	/boot/system/bin/screenshot -s '$REMOTE_TMP/06_multiwin.png'
+	/boot/system/bin/screenshot -s '$REMOTE_TMP/06_multiwin.png' || true
+	test -s '$REMOTE_TMP/06_multiwin.png'
 	echo '--- CPU snapshot (multi-window) ---'
 	top -n 1 -i 2 | head -n 15
 	rsl -- pkill -f chrome >/dev/null 2>&1 || true
