@@ -704,6 +704,7 @@ jobs:
               OUT="/haiku-src/generated.x86_64"
               if [ ! -f "$OUT/objects/haiku/x86_64/release/servers/app/app_server" ] || \
                  [ ! -f "$OUT/objects/haiku/x86_64/release/system/kernel/kernel.so" ] || \
+                 [ ! -f "$OUT/objects/haiku/x86_64/release/system/glue/haiku_version_glue.o" ] || \
                  [ ! -f "$OUT/objects/haiku/x86_64/release/libs/nvmm/libnvmm.so" ] || \
                  [ ! -x "$OUT/objects/linux/x86_64/release/tools/package/package" ] || \
                  ! ls -d "$OUT"/build_packages/ffmpeg6-* >/dev/null 2>&1 || \
@@ -719,7 +720,7 @@ jobs:
                   jam -q -j"$(nproc)" \
                     '<build>package' \
                     libroot.so libbe.so libmedia.so libnvmm.so libnetwork.so libbsd.so \
-                    kernel.so app_server haiku_version_glue.o ffmpeg
+                    kernel.so app_server '<src!system!glue!x86_64>haiku_version_glue.o' ffmpeg
                 )
               fi
 
