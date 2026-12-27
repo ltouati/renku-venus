@@ -436,11 +436,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  package-hpkg:
-    name: Build Haiku .hpkg package
+  resolve-version:
+    name: Resolve package version
     runs-on: ubuntu-24.04
-    needs: [ mode-c-host-tests, gpu-microvm-rs, build-guest, mode-b2-qemu ]
-    timeout-minutes: 20
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
       prev_tag: ${{ steps.version.outputs.prev_tag }}
@@ -489,6 +488,16 @@ jobs:
           echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
           echo "Version: ${NEXT_VERSION} (previous tag: ${PREV_TAG:-<none>}, should_release=${SHOULD_RELEASE})"
+
+  package-hpkg:
+    name: Build Haiku .hpkg package
+    runs-on: ubuntu-24.04
+    needs: [ resolve-version, mode-c-host-tests, gpu-microvm-rs, build-guest, mode-b2-qemu ]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Download guest image artifacts (intel, amd, nvidia, virtio)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -546,7 +555,7 @@ jobs:
 
       - name: Build Haiku .hpkg packages (intel, amd, nvidia, virtio + meta)
         env:
-          PKG_VER: ${{ steps.version.outputs.version }}-1
+          PKG_VER: ${{ needs.resolve-version.outputs.version }}-1
           LD_LIBRARY_PATH: /tmp/haiku-host-tools/lib
         run: |
           set -euo pipefail
@@ -594,7 +603,7 @@ jobs:
       - name: Upload .hpkg artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: renku-venus-hpkg-${{ steps.version.outputs.version }}
+          name: renku-venus-hpkg-${{ needs.resolve-version.outputs.version }}
           path: |
             /tmp/venus-hpkg-out/*.hpkg
             /tmp/venus-hpkg-out/SHA256SUMS.txt
@@ -603,7 +612,7 @@ jobs:
   package-host-hpkg:
     name: Build Haiku host .hpkg (renku_venus)
     runs-on: ubuntu-24.04
-    needs: [ mode-c-host-tests, gpu-microvm-rs, package-hpkg ]
+    needs: [ resolve-version, mode-c-host-tests, gpu-microvm-rs ]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -632,19 +641,20 @@ jobs:
           restore-keys: |
             renku-venus-haiku-sysroot-x86_64-v2-
 
-      - name: Cache Cargo & Rustup for host gpu_microvm cross-build
+      - name: Cache Cargo, Rustup & target for host gpu_microvm cross-build
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             /tmp/venus-host-cargo
             /tmp/venus-host-rustup
-          key: renku-venus-host-rust-v1-${{ hashFiles('vmm/gpu_microvm_rs/Cargo.lock') }}
+            vmm/gpu_microvm_rs/target
+          key: renku-venus-host-rust-v2-${{ hashFiles('vmm/gpu_microvm_rs/Cargo.lock') }}
           restore-keys: |
-            renku-venus-host-rust-v1-
+            renku-venus-host-rust-v2-
 
       - name: Cross-compile renku_venus host .hpkg
         env:
-          PKG_VERSION: ${{ needs.package-hpkg.outputs.version }}
+          PKG_VERSION: ${{ needs.resolve-version.outputs.version }}
           CROSS_IMAGE: ghcr.io/renkuos/cross-compiler:x86_64-33d46bf5c300bd34cd07c596431e4545c754ac03
         run: |
           set -euo pipefail
@@ -704,6 +714,8 @@ jobs:
                 (
                   cd "$OUT"
                   ../configure --cross-tools-prefix "${CROSS_PREFIX}-" --distro-compatibility default
+                  jam -q -j"$(nproc)" '<build>package_repo'
+                  (cd /haiku-src && .github/scripts/prepare-haikuports-security-repo.sh)
                   jam -q -j"$(nproc)" \
                     '<build>package' \
                     libroot.so libbe.so libmedia.so libnvmm.so libnetwork.so libbsd.so \
@@ -726,18 +738,18 @@ jobs:
       - name: Upload host .hpkg artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: renku-venus-host-hpkg-${{ needs.package-hpkg.outputs.version }}
+          name: renku-venus-host-hpkg-${{ needs.resolve-version.outputs.version }}
           path: /tmp/venus-host-out/renku_venus-*.hpkg
           retention-days: 30
 
   release:
     name: Tag & publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [ package-hpkg, package-host-hpkg ]
+    needs: [ resolve-version, package-hpkg, package-host-hpkg ]
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.mode || 'strict') == 'strict')) &&
-      needs.package-hpkg.outputs.should_release == 'true'
+      needs.resolve-version.outputs.should_release == 'true'
     permissions:
       contents: write
     steps:
@@ -750,13 +762,13 @@ jobs:
       - name: Download guest .hpkg artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: renku-venus-hpkg-${{ needs.package-hpkg.outputs.version }}
+          name: renku-venus-hpkg-${{ needs.resolve-version.outputs.version }}
           path: /tmp/venus-release-assets
 
       - name: Download host .hpkg artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: renku-venus-host-hpkg-${{ needs.package-hpkg.outputs.version }}
+          name: renku-venus-host-hpkg-${{ needs.resolve-version.outputs.version }}
           path: /tmp/venus-release-assets
 
       - name: Recompute unified SHA256SUMS.txt
@@ -767,8 +779,8 @@ jobs:
 
       - name: Generate release notes comparing against last tag
         env:
-          NEXT_TAG: ${{ needs.package-hpkg.outputs.version }}
-          PREV_TAG: ${{ needs.package-hpkg.outputs.prev_tag }}
+          NEXT_TAG: ${{ needs.resolve-version.outputs.version }}
+          PREV_TAG: ${{ needs.resolve-version.outputs.prev_tag }}
         run: |
           set -euo pipefail
           NOTES="/tmp/release-notes.md"
@@ -809,8 +821,8 @@ jobs:
       - name: Create tag and publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ needs.package-hpkg.outputs.version }}
-          name: "RenkuOS Reverse Venus ${{ needs.package-hpkg.outputs.version }}"
+          tag_name: ${{ needs.resolve-version.outputs.version }}
+          name: "RenkuOS Reverse Venus ${{ needs.resolve-version.outputs.version }}"
           body_path: /tmp/release-notes.md
           make_latest: "true"
           files: |
