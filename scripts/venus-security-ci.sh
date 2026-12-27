@@ -317,6 +317,15 @@ run_mode_c() {
 		"$REPO_ROOT/tests/venus_sync_hook_border_test.c" \
 		-L"$out" -lmock_vk_cbc -Wl,-rpath,"$out" \
 		-o "$out/venus_sync_hook_border_test" -ldl
+	build_c libmock_vk_rb \
+		gcc -O1 -g -std=c11 -D_GNU_SOURCE -DMOCK_ICD_ONLY -shared -fPIC $warn \
+		"$REPO_ROOT/tests/venus_sync_hook_readback_test.c" \
+		-o "$out/libmock_vk_rb.so"
+	build_c venus_sync_hook_readback_test \
+		gcc -O1 -g -std=c11 -D_GNU_SOURCE $warn \
+		"$REPO_ROOT/tests/venus_sync_hook_readback_test.c" \
+		-L"$out" -Wl,--no-as-needed -lmock_vk_rb -Wl,-rpath,"$out" \
+		-o "$out/venus_sync_hook_readback_test" -ldl -lpthread
 
 	# 3. Permanent defensive security validation suites
 	build_c venus_vmm_host_sec_test \
@@ -402,6 +411,9 @@ run_mode_c() {
 	run_c_step venus_sync_hook_border_test 0 \
 		env LD_PRELOAD="$out/libvenus_sync_hook.so" \
 		"$out/venus_sync_hook_border_test"
+	run_c_step venus_sync_hook_readback_test 0 \
+		env LD_PRELOAD="$out/libvenus_sync_hook.so" \
+		"$out/venus_sync_hook_readback_test"
 
 	# Security suites (run with --audit so every SEC-XX emits a structured verdict)
 	run_c_step venus_vmm_host_sec_test 1 \

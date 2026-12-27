@@ -51,6 +51,9 @@ typedef void (*PFN_vkCmdCopyImageToBuffer2)(void *cmdBuf, const void *pCopyInfo)
 typedef int32_t (*PFN_vkAllocateMemory)(void *device, const void *pAllocateInfo,
 	const void *pAllocator, uint64_t *pMemory);
 typedef void (*PFN_vkFreeMemory)(void *device, uint64_t memory, const void *pAllocator);
+typedef int32_t (*PFN_vkMapMemory)(void *device, uint64_t memory, uint64_t offset,
+	uint64_t size, uint32_t flags, void **ppData);
+typedef int32_t (*PFN_vkMapMemory2)(void *device, const void *pMemoryMapInfo, void **ppData);
 typedef int32_t (*PFN_vkBindBufferMemory)(void *device, uint64_t buffer, uint64_t memory,
 	uint64_t memoryOffset);
 typedef int32_t (*PFN_vkBindBufferMemory2)(void *device, uint32_t bindInfoCount,
@@ -63,8 +66,20 @@ typedef void (*PFN_vkCmdCopyBuffer)(void *cmdBuf, uint64_t src, uint64_t dst, ui
 typedef void (*PFN_vkCmdCopyBuffer2)(void *cmdBuf, const void *pCopyInfo);
 typedef void (*PFN_vkCmdCopyBufferToImage)(void *cmdBuf, uint64_t src, uint64_t dst, uint32_t layout, uint32_t count, const void *pRegions);
 typedef void (*PFN_vkCmdCopyBufferToImage2)(void *cmdBuf, const void *pCopyInfo);
+typedef void (*PFN_vkCmdFillBuffer)(void *cmdBuf, uint64_t dstBuffer, uint64_t dstOffset,
+	uint64_t size, uint32_t data);
+typedef void (*PFN_vkCmdUpdateBuffer)(void *cmdBuf, uint64_t dstBuffer, uint64_t dstOffset,
+	uint64_t dataSize, const void *pData);
+typedef void (*PFN_vkCmdCopyQueryPoolResults)(void *cmdBuf, uint64_t queryPool,
+	uint32_t firstQuery, uint32_t queryCount, uint64_t dstBuffer, uint64_t dstOffset,
+	uint64_t stride, uint32_t flags);
 typedef void (*PFN_vkCmdDispatch)(void *cmdBuf, uint32_t x, uint32_t y, uint32_t z);
 typedef void (*PFN_vkCmdDispatchIndirect)(void *cmdBuf, uint64_t buf, uint64_t off);
+typedef void (*PFN_vkCmdDispatchBase)(void *cmdBuf, uint32_t baseX, uint32_t baseY,
+	uint32_t baseZ, uint32_t groupX, uint32_t groupY, uint32_t groupZ);
+typedef void (*PFN_vkCmdBeginTransformFeedbackEXT)(void *cmdBuf, uint32_t firstCounterBuffer,
+	uint32_t counterBufferCount, const uint64_t *pCounterBuffers,
+	const uint64_t *pCounterBufferOffsets);
 typedef int32_t (*PFN_vkEnumerateDeviceExtensionProperties)(void *phys,
 	const char *pLayerName, uint32_t *pPropertyCount, void *pProperties);
 typedef void (*PFN_vkGetPhysicalDeviceFeatures2)(void *phys, void *pFeatures);
@@ -193,6 +208,32 @@ struct hook_vk_bind_buf_mem_info {
 	uint64_t memoryOffset;
 };
 
+struct hook_vk_mem_map_info {
+	uint32_t sType;
+	uint32_t _pad0;
+	const void *pNext;
+	uint32_t flags;
+	uint32_t _pad1;
+	uint64_t memory;
+	uint64_t offset;
+	uint64_t size;
+};
+_Static_assert(offsetof(struct hook_vk_mem_map_info, memory) == 24,
+	"VkMemoryMapInfo.memory offset must be 24");
+
+struct hook_vk_copy_buf_info2 {
+	uint32_t sType;
+	uint32_t _pad0;
+	const void *pNext;
+	uint64_t srcBuffer;
+	uint64_t dstBuffer;
+	uint32_t regionCount;
+	uint32_t _pad1;
+	const void *pRegions;
+};
+_Static_assert(offsetof(struct hook_vk_copy_buf_info2, dstBuffer) == 24,
+	"VkCopyBufferInfo2.dstBuffer offset must be 24");
+
 struct hook_vk_copy_img_to_buf_info2 {
 	uint32_t sType;
 	uint32_t _pad0;
@@ -254,6 +295,8 @@ static PFN_vkCmdCopyImageToBuffer g_real_cmd_copy_img_to_buf = NULL;
 static PFN_vkCmdCopyImageToBuffer2 g_real_cmd_copy_img_to_buf2 = NULL;
 static PFN_vkAllocateMemory g_real_alloc_mem = NULL;
 static PFN_vkFreeMemory g_real_free_mem = NULL;
+static PFN_vkMapMemory g_real_map_mem = NULL;
+static PFN_vkMapMemory2 g_real_map_mem2 = NULL;
 static PFN_vkBindBufferMemory g_real_bind_buf_mem = NULL;
 static PFN_vkBindBufferMemory2 g_real_bind_buf_mem2 = NULL;
 static PFN_vkDestroyBuffer g_real_destroy_buf = NULL;
@@ -264,8 +307,13 @@ static PFN_vkCmdCopyBuffer g_real_cmd_copy_buf = NULL;
 static PFN_vkCmdCopyBuffer2 g_real_cmd_copy_buf2 = NULL;
 static PFN_vkCmdCopyBufferToImage g_real_cmd_copy_buf_to_img = NULL;
 static PFN_vkCmdCopyBufferToImage2 g_real_cmd_copy_buf_to_img2 = NULL;
+static PFN_vkCmdFillBuffer g_real_cmd_fill_buf = NULL;
+static PFN_vkCmdUpdateBuffer g_real_cmd_update_buf = NULL;
+static PFN_vkCmdCopyQueryPoolResults g_real_cmd_copy_query = NULL;
 static PFN_vkCmdDispatch g_real_cmd_dispatch = NULL;
 static PFN_vkCmdDispatchIndirect g_real_cmd_dispatch_ind = NULL;
+static PFN_vkCmdDispatchBase g_real_cmd_dispatch_base = NULL;
+static PFN_vkCmdBeginTransformFeedbackEXT g_real_cmd_begin_xfb = NULL;
 static PFN_vkEnumerateDeviceExtensionProperties g_real_enum_dev_exts = NULL;
 static PFN_vkGetPhysicalDeviceFeatures2 g_real_get_phys_feats2 = NULL;
 static PFN_vkGetPhysicalDeviceFeatures2 g_real_get_phys_feats2_khr = NULL;
@@ -285,13 +333,32 @@ static struct { void *dev; uint8_t shimmed; } g_cbc_devs[HOOK_CBC_SLOTS];
 static uint32_t g_pending_readback = 0;
 static uint64_t g_pending_readback_size = 0;
 static uint32_t g_pending_gpu_read = 1;
+static uint32_t g_recorded_gpu_write = 0;
+static uint32_t g_recorded_unmapped_gpu_write = 0;
+static uint64_t g_gpu_write_submit_gen = 0;
+static uint64_t g_gpu_write_synced_gen = 0;
+static uint64_t g_unmapped_gpu_write_gen = 0;
+static uint64_t g_unmapped_gpu_write_synced_gen = 0;
+static uint32_t g_host_visible_type_mask = 0xFFFFFFFFU;
+static uint32_t g_host_visible_mask_known = 0U;
 
-/* Small lock-protected maps for VkDeviceMemory -> size and VkBuffer -> memSize */
+/* Small lock-protected maps for VkDeviceMemory -> metadata and VkBuffer -> metadata */
 #define HOOK_MEM_SLOTS 512U
 #define HOOK_BUF_SLOTS 1024U
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t mem; uint64_t size; } g_mem_sizes[HOOK_MEM_SLOTS];
-static struct { uint64_t buf; uint64_t size; } g_buf_sizes[HOOK_BUF_SLOTS];
+static struct {
+	uint64_t mem;
+	uint64_t size;
+	uint8_t host_visible;
+	uint8_t ever_mapped;
+} g_mem_sizes[HOOK_MEM_SLOTS];
+static struct {
+	uint64_t buf;
+	uint64_t mem;
+	uint64_t size;
+	uint8_t host_visible;
+	uint8_t ever_mapped;
+} g_buf_sizes[HOOK_BUF_SLOTS];
 static PFN_poll g_real_poll = NULL;
 static PFN_close g_real_close = NULL;
 static uint8_t g_sync_fds[4096];
@@ -369,6 +436,57 @@ sync_barrier(char op)
 	sync_barrier_payload(&op, 1);
 }
 
+static int
+always_sync_r_enabled(void)
+{
+	static int cached = -1;
+	int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (v < 0) {
+		const char *e = getenv("RENKU_VENUS_ALWAYS_SYNC_R");
+		v = (e != NULL && e[0] == '1') ? 1 : 0;
+		__atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+	}
+	return v;
+}
+
+static void
+advance_atomic_max_u64(uint64_t *dst, uint64_t target)
+{
+	uint64_t cur = __atomic_load_n(dst, __ATOMIC_ACQUIRE);
+	while (cur < target) {
+		if (__atomic_compare_exchange_n(dst, &cur, target, 1,
+				__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			break;
+	}
+}
+
+static void
+sync_barrier_readback_force(void)
+{
+	uint64_t mapped_gen = __atomic_load_n(&g_gpu_write_submit_gen, __ATOMIC_ACQUIRE);
+	uint64_t unmapped_gen = __atomic_load_n(&g_unmapped_gpu_write_gen, __ATOMIC_ACQUIRE);
+	sync_barrier('R');
+	advance_atomic_max_u64(&g_gpu_write_synced_gen, mapped_gen);
+	advance_atomic_max_u64(&g_unmapped_gpu_write_synced_gen, unmapped_gen);
+}
+
+static void
+sync_barrier_readback_if_needed(void)
+{
+	if (always_sync_r_enabled()) {
+		sync_barrier_readback_force();
+		return;
+	}
+	uint64_t mapped_gen = __atomic_load_n(&g_gpu_write_submit_gen, __ATOMIC_ACQUIRE);
+	uint64_t synced_gen = __atomic_load_n(&g_gpu_write_synced_gen, __ATOMIC_ACQUIRE);
+	if (mapped_gen <= synced_gen)
+		return;
+	uint64_t unmapped_gen = __atomic_load_n(&g_unmapped_gpu_write_gen, __ATOMIC_ACQUIRE);
+	sync_barrier('R');
+	advance_atomic_max_u64(&g_gpu_write_synced_gen, mapped_gen);
+	advance_atomic_max_u64(&g_unmapped_gpu_write_synced_gen, unmapped_gen);
+}
+
 static void
 sync_barrier_readback_hint(uint32_t count, uint64_t mem_size)
 {
@@ -378,6 +496,91 @@ sync_barrier_readback_hint(uint32_t count, uint64_t mem_size)
 	memcpy(pkt + 1, &count, 4);
 	memcpy(pkt + 5, &sz32, 4);
 	sync_barrier_payload(pkt, sizeof(pkt));
+}
+
+static void
+record_mem_props_host_visible(const struct venus_vk_mem_props *mp)
+{
+	if (mp == NULL)
+		return;
+	uint32_t count = mp->memoryTypeCount;
+	if (count > 32U)
+		count = 32U;
+	uint32_t mask = 0U;
+	for (uint32_t i = 0; i < count; i++) {
+		if ((mp->memoryTypes[i].propertyFlags & VENUS_VK_MEM_HOST_VISIBLE) != 0U)
+			mask |= (1U << i);
+	}
+	if (__atomic_exchange_n(&g_host_visible_mask_known, 1U, __ATOMIC_ACQ_REL) == 0U)
+		__atomic_store_n(&g_host_visible_type_mask, mask, __ATOMIC_RELEASE);
+	else
+		__atomic_fetch_or(&g_host_visible_type_mask, mask, __ATOMIC_ACQ_REL);
+}
+
+static uint8_t
+mem_type_is_host_visible(uint32_t memoryTypeIndex)
+{
+	if (memoryTypeIndex >= 32U)
+		return 1U;
+	uint32_t mask = __atomic_load_n(&g_host_visible_type_mask, __ATOMIC_ACQUIRE);
+	return ((mask & (1U << memoryTypeIndex)) != 0U) ? 1U : 0U;
+}
+
+static void
+note_gpu_buf_write(uint64_t dstBuffer)
+{
+	if (dstBuffer == 0ULL) {
+		__atomic_store_n(&g_recorded_gpu_write, 1U, __ATOMIC_RELEASE);
+		return;
+	}
+	int found = 0;
+	uint8_t host_visible = 1U;
+	uint8_t ever_mapped = 1U;
+	pthread_mutex_lock(&g_map_lock);
+	for (size_t i = 0; i < HOOK_BUF_SLOTS; i++) {
+		if (g_buf_sizes[i].buf == dstBuffer) {
+			found = 1;
+			host_visible = g_buf_sizes[i].host_visible;
+			ever_mapped = g_buf_sizes[i].ever_mapped;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_map_lock);
+	if (!found || ever_mapped != 0U) {
+		__atomic_store_n(&g_recorded_gpu_write, 1U, __ATOMIC_RELEASE);
+	} else if (host_visible != 0U) {
+		__atomic_store_n(&g_recorded_unmapped_gpu_write, 1U, __ATOMIC_RELEASE);
+	}
+}
+
+static void
+note_memory_mapped(uint64_t memory)
+{
+	if (memory == 0ULL)
+		return;
+	int was_unmapped = 1;
+	pthread_mutex_lock(&g_map_lock);
+	for (size_t i = 0; i < HOOK_MEM_SLOTS; i++) {
+		if (g_mem_sizes[i].mem == memory) {
+			was_unmapped = (g_mem_sizes[i].ever_mapped == 0U) ? 1 : 0;
+			g_mem_sizes[i].ever_mapped = 1U;
+			break;
+		}
+	}
+	for (size_t i = 0; i < HOOK_BUF_SLOTS; i++) {
+		if (g_buf_sizes[i].buf != 0ULL && g_buf_sizes[i].mem == memory)
+			g_buf_sizes[i].ever_mapped = 1U;
+	}
+	pthread_mutex_unlock(&g_map_lock);
+
+	if (was_unmapped) {
+		if (__atomic_load_n(&g_recorded_unmapped_gpu_write, __ATOMIC_ACQUIRE) != 0U)
+			__atomic_store_n(&g_recorded_gpu_write, 1U, __ATOMIC_RELEASE);
+		uint64_t ugen = __atomic_load_n(&g_unmapped_gpu_write_gen, __ATOMIC_ACQUIRE);
+		uint64_t usync = __atomic_load_n(&g_unmapped_gpu_write_synced_gen, __ATOMIC_ACQUIRE);
+		if (ugen > usync)
+			sync_barrier_readback_force();
+	}
 }
 
 static uint64_t
@@ -417,11 +620,14 @@ hook_vkAllocateMemory(void *device, const void *pAllocateInfo,
 		const struct hook_vk_mem_alloc_info *ai =
 			(const struct hook_vk_mem_alloc_info *)pAllocateInfo;
 		uint64_t mem = *pMemory;
+		uint8_t host_vis = mem_type_is_host_visible(ai->memoryTypeIndex);
 		pthread_mutex_lock(&g_map_lock);
 		size_t empty = HOOK_MEM_SLOTS;
 		for (size_t i = 0; i < HOOK_MEM_SLOTS; i++) {
 			if (g_mem_sizes[i].mem == mem) {
 				g_mem_sizes[i].size = ai->allocationSize;
+				g_mem_sizes[i].host_visible = host_vis;
+				g_mem_sizes[i].ever_mapped = 0U;
 				empty = HOOK_MEM_SLOTS;
 				break;
 			}
@@ -431,6 +637,8 @@ hook_vkAllocateMemory(void *device, const void *pAllocateInfo,
 		if (empty < HOOK_MEM_SLOTS) {
 			g_mem_sizes[empty].mem = mem;
 			g_mem_sizes[empty].size = ai->allocationSize;
+			g_mem_sizes[empty].host_visible = host_vis;
+			g_mem_sizes[empty].ever_mapped = 0U;
 		}
 		pthread_mutex_unlock(&g_map_lock);
 	}
@@ -447,12 +655,38 @@ hook_vkFreeMemory(void *device, uint64_t memory, const void *pAllocator)
 			if (g_mem_sizes[i].mem == memory) {
 				g_mem_sizes[i].mem = 0;
 				g_mem_sizes[i].size = 0;
+				g_mem_sizes[i].host_visible = 0;
+				g_mem_sizes[i].ever_mapped = 0;
 				break;
 			}
 		}
 		pthread_mutex_unlock(&g_map_lock);
 	}
 	real_fn(device, memory, pAllocator);
+}
+
+static int32_t
+hook_vkMapMemory(void *device, uint64_t memory, uint64_t offset, uint64_t size,
+	uint32_t flags, void **ppData)
+{
+	PFN_vkMapMemory real_fn = __atomic_load_n(&g_real_map_mem, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(device, memory, offset, size, flags, ppData);
+	if (r == 0)
+		note_memory_mapped(memory);
+	return r;
+}
+
+static int32_t
+hook_vkMapMemory2(void *device, const void *pMemoryMapInfo, void **ppData)
+{
+	PFN_vkMapMemory2 real_fn = __atomic_load_n(&g_real_map_mem2, __ATOMIC_ACQUIRE);
+	int32_t r = real_fn(device, pMemoryMapInfo, ppData);
+	if (r == 0 && pMemoryMapInfo != NULL) {
+		const struct hook_vk_mem_map_info *mi =
+			(const struct hook_vk_mem_map_info *)pMemoryMapInfo;
+		note_memory_mapped(mi->memory);
+	}
+	return r;
 }
 
 static void
@@ -462,17 +696,26 @@ record_buf_mem_binding(uint64_t buffer, uint64_t memory)
 		return;
 	pthread_mutex_lock(&g_map_lock);
 	uint64_t msz = 0;
+	uint8_t host_vis = 1U;
+	uint8_t ever_mapped = 1U;
+	int mem_found = 0;
 	for (size_t i = 0; i < HOOK_MEM_SLOTS; i++) {
 		if (g_mem_sizes[i].mem == memory) {
 			msz = g_mem_sizes[i].size;
+			host_vis = g_mem_sizes[i].host_visible;
+			ever_mapped = g_mem_sizes[i].ever_mapped;
+			mem_found = 1;
 			break;
 		}
 	}
-	if (msz != 0) {
+	if (mem_found && msz != 0) {
 		size_t empty = HOOK_BUF_SLOTS;
 		for (size_t i = 0; i < HOOK_BUF_SLOTS; i++) {
 			if (g_buf_sizes[i].buf == buffer) {
+				g_buf_sizes[i].mem = memory;
 				g_buf_sizes[i].size = msz;
+				g_buf_sizes[i].host_visible = host_vis;
+				g_buf_sizes[i].ever_mapped = ever_mapped;
 				empty = HOOK_BUF_SLOTS;
 				break;
 			}
@@ -481,7 +724,10 @@ record_buf_mem_binding(uint64_t buffer, uint64_t memory)
 		}
 		if (empty < HOOK_BUF_SLOTS) {
 			g_buf_sizes[empty].buf = buffer;
+			g_buf_sizes[empty].mem = memory;
 			g_buf_sizes[empty].size = msz;
+			g_buf_sizes[empty].host_visible = host_vis;
+			g_buf_sizes[empty].ever_mapped = ever_mapped;
 		}
 	}
 	pthread_mutex_unlock(&g_map_lock);
@@ -520,7 +766,10 @@ hook_vkDestroyBuffer(void *device, uint64_t buffer, const void *pAllocator)
 		for (size_t i = 0; i < HOOK_BUF_SLOTS; i++) {
 			if (g_buf_sizes[i].buf == buffer) {
 				g_buf_sizes[i].buf = 0;
+				g_buf_sizes[i].mem = 0;
 				g_buf_sizes[i].size = 0;
+				g_buf_sizes[i].host_visible = 0;
+				g_buf_sizes[i].ever_mapped = 0;
 				break;
 			}
 		}
@@ -529,11 +778,53 @@ hook_vkDestroyBuffer(void *device, uint64_t buffer, const void *pAllocator)
 	real_fn(device, buffer, pAllocator);
 }
 
+struct hook_submit_state {
+	uint32_t need_r;
+	uint64_t r_size;
+	uint32_t gpu_write;
+	uint32_t unmapped_write;
+};
+
+static void
+sync_pre_submit(int has_cmds, struct hook_submit_state *st)
+{
+	memset(st, 0, sizeof(*st));
+	if (!has_cmds)
+		return;
+	st->need_r = __atomic_exchange_n(&g_pending_readback, 0U, __ATOMIC_ACQ_REL);
+	st->r_size = st->need_r
+		? __atomic_exchange_n(&g_pending_readback_size, 0ULL, __ATOMIC_ACQ_REL) : 0ULL;
+	st->gpu_write = __atomic_exchange_n(&g_recorded_gpu_write, 0U, __ATOMIC_ACQ_REL);
+	st->unmapped_write = __atomic_exchange_n(&g_recorded_unmapped_gpu_write, 0U, __ATOMIC_ACQ_REL);
+	uint32_t gpu_read = __atomic_exchange_n(&g_pending_gpu_read, 0U, __ATOMIC_ACQ_REL);
+	if (st->need_r == 0U || gpu_read != 0U)
+		sync_barrier('U');
+}
+
+static void
+sync_post_submit(void *queue, int32_t submit_rc, const struct hook_submit_state *st)
+{
+	if (submit_rc != 0)
+		return;
+	PFN_vkQueueWaitIdle real_wait = __atomic_load_n(&g_real_queue_wait_idle, __ATOMIC_ACQUIRE);
+	if (st->need_r != 0U && real_wait != NULL) {
+		(void)real_wait(queue);
+		if (st->r_size != 0ULL && st->gpu_write == 0U) {
+			sync_barrier_readback_hint(st->need_r, st->r_size);
+		} else {
+			sync_barrier_readback_force();
+		}
+	} else if (st->gpu_write != 0U || st->need_r != 0U) {
+		__atomic_fetch_add(&g_gpu_write_submit_gen, 1ULL, __ATOMIC_ACQ_REL);
+	}
+	if (st->unmapped_write != 0U)
+		__atomic_fetch_add(&g_unmapped_gpu_write_gen, 1ULL, __ATOMIC_ACQ_REL);
+}
+
 static int32_t
 hook_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence)
 {
 	PFN_vkQueueSubmit real_fn = __atomic_load_n(&g_real_queue_submit, __ATOMIC_ACQUIRE);
-	PFN_vkQueueWaitIdle real_wait = __atomic_load_n(&g_real_queue_wait_idle, __ATOMIC_ACQUIRE);
 	int has_cmds = 0;
 	if (submitCount > 0 && pSubmits != NULL) {
 		const struct hook_vk_submit_info *subs =
@@ -545,23 +836,10 @@ hook_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint
 			}
 		}
 	}
-	uint32_t need_r = has_cmds
-		? __atomic_exchange_n(&g_pending_readback, 0U, __ATOMIC_ACQ_REL) : 0U;
-	uint64_t r_size = need_r
-		? __atomic_exchange_n(&g_pending_readback_size, 0ULL, __ATOMIC_ACQ_REL) : 0ULL;
-	if (has_cmds) {
-		uint32_t gpu_read = __atomic_exchange_n(&g_pending_gpu_read, 0U, __ATOMIC_ACQ_REL);
-		if (need_r == 0U || gpu_read != 0U)
-			sync_barrier('U');
-	}
+	struct hook_submit_state st;
+	sync_pre_submit(has_cmds, &st);
 	int32_t r = real_fn(queue, submitCount, pSubmits, fence);
-	if (r == 0 && need_r != 0U && real_wait != NULL) {
-		(void)real_wait(queue);
-		if (r_size != 0ULL)
-			sync_barrier_readback_hint(need_r, r_size);
-		else
-			sync_barrier('R');
-	}
+	sync_post_submit(queue, r, &st);
 	return r;
 }
 
@@ -569,7 +847,6 @@ static int32_t
 hook_vkQueueSubmit2(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence)
 {
 	PFN_vkQueueSubmit2 real_fn = __atomic_load_n(&g_real_queue_submit2, __ATOMIC_ACQUIRE);
-	PFN_vkQueueWaitIdle real_wait = __atomic_load_n(&g_real_queue_wait_idle, __ATOMIC_ACQUIRE);
 	int has_cmds = 0;
 	if (submitCount > 0 && pSubmits != NULL) {
 		const struct hook_vk_submit_info2 *subs =
@@ -581,23 +858,10 @@ hook_vkQueueSubmit2(void *queue, uint32_t submitCount, const void *pSubmits, uin
 			}
 		}
 	}
-	uint32_t need_r = has_cmds
-		? __atomic_exchange_n(&g_pending_readback, 0U, __ATOMIC_ACQ_REL) : 0U;
-	uint64_t r_size = need_r
-		? __atomic_exchange_n(&g_pending_readback_size, 0ULL, __ATOMIC_ACQ_REL) : 0ULL;
-	if (has_cmds) {
-		uint32_t gpu_read = __atomic_exchange_n(&g_pending_gpu_read, 0U, __ATOMIC_ACQ_REL);
-		if (need_r == 0U || gpu_read != 0U)
-			sync_barrier('U');
-	}
+	struct hook_submit_state st;
+	sync_pre_submit(has_cmds, &st);
 	int32_t r = real_fn(queue, submitCount, pSubmits, fence);
-	if (r == 0 && need_r != 0U && real_wait != NULL) {
-		(void)real_wait(queue);
-		if (r_size != 0ULL)
-			sync_barrier_readback_hint(need_r, r_size);
-		else
-			sync_barrier('R');
-	}
+	sync_post_submit(queue, r, &st);
 	return r;
 }
 
@@ -630,6 +894,7 @@ hook_vkCmdCopyBuffer(void *cmdBuf, uint64_t src, uint64_t dst, uint32_t count, c
 {
 	PFN_vkCmdCopyBuffer real_fn = __atomic_load_n(&g_real_cmd_copy_buf, __ATOMIC_ACQUIRE);
 	__atomic_store_n(&g_pending_gpu_read, 1U, __ATOMIC_RELEASE);
+	note_gpu_buf_write(dst);
 	real_fn(cmdBuf, src, dst, count, pRegions);
 }
 
@@ -638,6 +903,9 @@ hook_vkCmdCopyBuffer2(void *cmdBuf, const void *pCopyInfo)
 {
 	PFN_vkCmdCopyBuffer2 real_fn = __atomic_load_n(&g_real_cmd_copy_buf2, __ATOMIC_ACQUIRE);
 	__atomic_store_n(&g_pending_gpu_read, 1U, __ATOMIC_RELEASE);
+	uint64_t dst = (pCopyInfo != NULL)
+		? ((const struct hook_vk_copy_buf_info2 *)pCopyInfo)->dstBuffer : 0ULL;
+	note_gpu_buf_write(dst);
 	real_fn(cmdBuf, pCopyInfo);
 }
 
@@ -661,10 +929,40 @@ hook_vkCmdCopyBufferToImage2(void *cmdBuf, const void *pCopyInfo)
 }
 
 static void
+hook_vkCmdFillBuffer(void *cmdBuf, uint64_t dstBuffer, uint64_t dstOffset,
+	uint64_t size, uint32_t data)
+{
+	PFN_vkCmdFillBuffer real_fn = __atomic_load_n(&g_real_cmd_fill_buf, __ATOMIC_ACQUIRE);
+	note_gpu_buf_write(dstBuffer);
+	real_fn(cmdBuf, dstBuffer, dstOffset, size, data);
+}
+
+static void
+hook_vkCmdUpdateBuffer(void *cmdBuf, uint64_t dstBuffer, uint64_t dstOffset,
+	uint64_t dataSize, const void *pData)
+{
+	PFN_vkCmdUpdateBuffer real_fn = __atomic_load_n(&g_real_cmd_update_buf, __ATOMIC_ACQUIRE);
+	note_gpu_buf_write(dstBuffer);
+	real_fn(cmdBuf, dstBuffer, dstOffset, dataSize, pData);
+}
+
+static void
+hook_vkCmdCopyQueryPoolResults(void *cmdBuf, uint64_t queryPool, uint32_t firstQuery,
+	uint32_t queryCount, uint64_t dstBuffer, uint64_t dstOffset, uint64_t stride,
+	uint32_t flags)
+{
+	PFN_vkCmdCopyQueryPoolResults real_fn =
+		__atomic_load_n(&g_real_cmd_copy_query, __ATOMIC_ACQUIRE);
+	note_gpu_buf_write(dstBuffer);
+	real_fn(cmdBuf, queryPool, firstQuery, queryCount, dstBuffer, dstOffset, stride, flags);
+}
+
+static void
 hook_vkCmdDispatch(void *cmdBuf, uint32_t x, uint32_t y, uint32_t z)
 {
 	PFN_vkCmdDispatch real_fn = __atomic_load_n(&g_real_cmd_dispatch, __ATOMIC_ACQUIRE);
 	__atomic_store_n(&g_pending_gpu_read, 1U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_recorded_gpu_write, 1U, __ATOMIC_RELEASE);
 	real_fn(cmdBuf, x, y, z);
 }
 
@@ -674,7 +972,32 @@ hook_vkCmdDispatchIndirect(void *cmdBuf, uint64_t buf, uint64_t off)
 	PFN_vkCmdDispatchIndirect real_fn =
 		__atomic_load_n(&g_real_cmd_dispatch_ind, __ATOMIC_ACQUIRE);
 	__atomic_store_n(&g_pending_gpu_read, 1U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_recorded_gpu_write, 1U, __ATOMIC_RELEASE);
 	real_fn(cmdBuf, buf, off);
+}
+
+static void
+hook_vkCmdDispatchBase(void *cmdBuf, uint32_t baseX, uint32_t baseY, uint32_t baseZ,
+	uint32_t groupX, uint32_t groupY, uint32_t groupZ)
+{
+	PFN_vkCmdDispatchBase real_fn =
+		__atomic_load_n(&g_real_cmd_dispatch_base, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&g_pending_gpu_read, 1U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_recorded_gpu_write, 1U, __ATOMIC_RELEASE);
+	real_fn(cmdBuf, baseX, baseY, baseZ, groupX, groupY, groupZ);
+}
+
+static void
+hook_vkCmdBeginTransformFeedbackEXT(void *cmdBuf, uint32_t firstCounterBuffer,
+	uint32_t counterBufferCount, const uint64_t *pCounterBuffers,
+	const uint64_t *pCounterBufferOffsets)
+{
+	PFN_vkCmdBeginTransformFeedbackEXT real_fn =
+		__atomic_load_n(&g_real_cmd_begin_xfb, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&g_pending_gpu_read, 1U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_recorded_gpu_write, 1U, __ATOMIC_RELEASE);
+	real_fn(cmdBuf, firstCounterBuffer, counterBufferCount, pCounterBuffers,
+		pCounterBufferOffsets);
 }
 
 static void
@@ -705,7 +1028,7 @@ hook_vkWaitForFences(void *device, uint32_t fenceCount, const uint64_t *pFences,
 	PFN_vkWaitForFences real_fn = __atomic_load_n(&g_real_wait_fences, __ATOMIC_ACQUIRE);
 	int32_t r = real_fn(device, fenceCount, pFences, waitAll, timeout);
 	if (r == 0)
-		sync_barrier('R');
+		sync_barrier_readback_if_needed();
 	return r;
 }
 
@@ -715,7 +1038,7 @@ hook_vkGetFenceStatus(void *device, uint64_t fence)
 	PFN_vkGetFenceStatus real_fn = __atomic_load_n(&g_real_get_fence_status, __ATOMIC_ACQUIRE);
 	int32_t r = real_fn(device, fence);
 	if (r == 0)
-		sync_barrier('R');
+		sync_barrier_readback_if_needed();
 	return r;
 }
 
@@ -725,7 +1048,7 @@ hook_vkQueueWaitIdle(void *queue)
 	PFN_vkQueueWaitIdle real_fn = __atomic_load_n(&g_real_queue_wait_idle, __ATOMIC_ACQUIRE);
 	int32_t r = real_fn(queue);
 	if (r == 0)
-		sync_barrier('R');
+		sync_barrier_readback_force();
 	return r;
 }
 
@@ -735,7 +1058,7 @@ hook_vkDeviceWaitIdle(void *device)
 	PFN_vkDeviceWaitIdle real_fn = __atomic_load_n(&g_real_device_wait_idle, __ATOMIC_ACQUIRE);
 	int32_t r = real_fn(device);
 	if (r == 0)
-		sync_barrier('R');
+		sync_barrier_readback_force();
 	return r;
 }
 
@@ -745,7 +1068,7 @@ hook_vkWaitSemaphores(void *device, const void *pWaitInfo, uint64_t timeout)
 	PFN_vkWaitSemaphores real_fn = __atomic_load_n(&g_real_wait_semaphores, __ATOMIC_ACQUIRE);
 	int32_t r = real_fn(device, pWaitInfo, timeout);
 	if (r == 0)
-		sync_barrier('R');
+		sync_barrier_readback_if_needed();
 	return r;
 }
 
@@ -767,7 +1090,7 @@ hook_vkGetSemaphoreCounterValue(void *device, uint64_t semaphore, uint64_t *pVal
 		}
 		pthread_mutex_unlock(&g_sem_lock);
 		if (need_sync) {
-			sync_barrier('R');
+			sync_barrier_readback_if_needed();
 			pthread_mutex_lock(&g_sem_lock);
 			int updated = 0;
 			for (size_t i = 0; i < 16; i++) {
@@ -797,7 +1120,7 @@ hook_vkInvalidateMappedMemoryRanges(void *device, uint32_t memoryRangeCount,
 		__atomic_load_n(&g_real_invalidate_mapped, __ATOMIC_ACQUIRE);
 	int32_t r = real_fn(device, memoryRangeCount, pMemoryRanges);
 	if (r == 0)
-		sync_barrier('R');
+		sync_barrier_readback_force();
 	return r;
 }
 
@@ -846,7 +1169,7 @@ poll(struct pollfd *fds, nfds_t nfds, int timeout)
 			}
 		}
 		if (need_readback)
-			sync_barrier('R');
+			sync_barrier_readback_if_needed();
 	}
 	return r;
 }
@@ -1349,6 +1672,14 @@ wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 		__atomic_store_n(&g_real_free_mem, (PFN_vkFreeMemory)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkFreeMemory;
 	}
+	if (strcmp(pName, "vkMapMemory") == 0) {
+		__atomic_store_n(&g_real_map_mem, (PFN_vkMapMemory)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkMapMemory;
+	}
+	if (strcmp(pName, "vkMapMemory2") == 0 || strcmp(pName, "vkMapMemory2KHR") == 0) {
+		__atomic_store_n(&g_real_map_mem2, (PFN_vkMapMemory2)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkMapMemory2;
+	}
 	if (strcmp(pName, "vkBindBufferMemory") == 0) {
 		__atomic_store_n(&g_real_bind_buf_mem, (PFN_vkBindBufferMemory)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkBindBufferMemory;
@@ -1394,6 +1725,18 @@ wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 		__atomic_store_n(&g_real_cmd_copy_buf_to_img2, (PFN_vkCmdCopyBufferToImage2)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkCmdCopyBufferToImage2;
 	}
+	if (strcmp(pName, "vkCmdFillBuffer") == 0) {
+		__atomic_store_n(&g_real_cmd_fill_buf, (PFN_vkCmdFillBuffer)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkCmdFillBuffer;
+	}
+	if (strcmp(pName, "vkCmdUpdateBuffer") == 0) {
+		__atomic_store_n(&g_real_cmd_update_buf, (PFN_vkCmdUpdateBuffer)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkCmdUpdateBuffer;
+	}
+	if (strcmp(pName, "vkCmdCopyQueryPoolResults") == 0) {
+		__atomic_store_n(&g_real_cmd_copy_query, (PFN_vkCmdCopyQueryPoolResults)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkCmdCopyQueryPoolResults;
+	}
 	if (strcmp(pName, "vkCmdDispatch") == 0) {
 		__atomic_store_n(&g_real_cmd_dispatch, (PFN_vkCmdDispatch)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkCmdDispatch;
@@ -1401,6 +1744,16 @@ wrap_device_proc(const char *pName, PFN_vkVoidFunction fn)
 	if (strcmp(pName, "vkCmdDispatchIndirect") == 0) {
 		__atomic_store_n(&g_real_cmd_dispatch_ind, (PFN_vkCmdDispatchIndirect)fn, __ATOMIC_RELEASE);
 		return (PFN_vkVoidFunction)hook_vkCmdDispatchIndirect;
+	}
+	if (strcmp(pName, "vkCmdDispatchBase") == 0 ||
+	    strcmp(pName, "vkCmdDispatchBaseKHR") == 0) {
+		__atomic_store_n(&g_real_cmd_dispatch_base, (PFN_vkCmdDispatchBase)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkCmdDispatchBase;
+	}
+	if (strcmp(pName, "vkCmdBeginTransformFeedbackEXT") == 0) {
+		__atomic_store_n(&g_real_cmd_begin_xfb,
+			(PFN_vkCmdBeginTransformFeedbackEXT)fn, __ATOMIC_RELEASE);
+		return (PFN_vkVoidFunction)hook_vkCmdBeginTransformFeedbackEXT;
 	}
 	if (strcmp(pName, "vkDestroyDevice") == 0) {
 		__atomic_store_n(&g_real_destroy_device, (PFN_vkDestroyDevice)fn, __ATOMIC_RELEASE);
@@ -1454,9 +1807,13 @@ hook_vkGetPhysicalDeviceMemoryProperties(void *phys, void *pMemoryProperties)
 	if (real_fn == NULL)
 		return;
 	real_fn(phys, pMemoryProperties);
-	if (pMemoryProperties != NULL && hook_mask_bar1_enabled())
-		(void)venus_vk_mask_dgpu_bar1_host_visible(
-			(struct venus_vk_mem_props *)pMemoryProperties);
+	if (pMemoryProperties != NULL) {
+		struct venus_vk_mem_props *mp =
+			(struct venus_vk_mem_props *)pMemoryProperties;
+		if (hook_mask_bar1_enabled())
+			(void)venus_vk_mask_dgpu_bar1_host_visible(mp);
+		record_mem_props_host_visible(mp);
+	}
 }
 
 static void
@@ -1467,10 +1824,12 @@ hook_vkGetPhysicalDeviceMemoryProperties2(void *phys, void *pMemoryProperties)
 	if (real_fn == NULL)
 		return;
 	real_fn(phys, pMemoryProperties);
-	if (pMemoryProperties != NULL && hook_mask_bar1_enabled()) {
+	if (pMemoryProperties != NULL) {
 		struct hook_vk_mem_props2 *mp2 =
 			(struct hook_vk_mem_props2 *)pMemoryProperties;
-		(void)venus_vk_mask_dgpu_bar1_host_visible(&mp2->memoryProperties);
+		if (hook_mask_bar1_enabled())
+			(void)venus_vk_mask_dgpu_bar1_host_visible(&mp2->memoryProperties);
+		record_mem_props_host_visible(&mp2->memoryProperties);
 	}
 }
 
@@ -1482,10 +1841,12 @@ hook_vkGetPhysicalDeviceMemoryProperties2KHR(void *phys, void *pMemoryProperties
 	if (real_fn == NULL)
 		return;
 	real_fn(phys, pMemoryProperties);
-	if (pMemoryProperties != NULL && hook_mask_bar1_enabled()) {
+	if (pMemoryProperties != NULL) {
 		struct hook_vk_mem_props2 *mp2 =
 			(struct hook_vk_mem_props2 *)pMemoryProperties;
-		(void)venus_vk_mask_dgpu_bar1_host_visible(&mp2->memoryProperties);
+		if (hook_mask_bar1_enabled())
+			(void)venus_vk_mask_dgpu_bar1_host_visible(&mp2->memoryProperties);
+		record_mem_props_host_visible(&mp2->memoryProperties);
 	}
 }
 
