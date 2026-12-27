@@ -4629,7 +4629,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			} else if (slot == NULL) {
 				status = VENUS_ERR_NOSPC;
 			} else {
-				memset(slot, 0, sizeof(*slot));
+				/* Leave slot->in_use (already false) untouched so exact_sync_thread's
+				 * atomic acquire load on in_use never races with a non-atomic memset. */
+				memset((uint8_t *)slot + offsetof(struct guest_blob_entry, use_virgl),
+					0, sizeof(*slot) - offsetof(struct guest_blob_entry, use_virgl));
 				slot->owner_ch = g->active_ch;
 				slot->exact_res_id = exact_res_id;
 				slot->resource_id = cmd.resource_id;
@@ -5120,16 +5123,16 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			/* SEC-59: Close export_fd immediately after successful import so
 			 * kms_worker never blocks in poll() while holding g->vk_lock. */
-			if (b->export_fd >= 0) {
-				close(b->export_fd);
-				b->export_fd = -1;
-			}
 			pthread_mutex_lock(&g->vk_lock);
+			int drop_efd = b->export_fd;
+			b->export_fd = -1;
 			if ((cmd.flags & VENUS_BLOB_EXPORT_FLAG_DELEGATE_PID) != 0U)
 				b->scanout_delegate_pid = cmd.flags & VENUS_BLOB_EXPORT_DELEGATE_PID_MASK;
 			else
 				b->scanout_delegate_pid = 0;
 			pthread_mutex_unlock(&g->vk_lock);
+			if (drop_efd >= 0)
+				close(drop_efd);
 			rsp.resource_id = b->resource_id;
 			rsp.scanout_token = b->scanout_token;
 			rsp.fd_type = fd_type;
