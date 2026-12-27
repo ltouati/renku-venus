@@ -415,6 +415,7 @@ pub struct VenusPciBridge<B: HypervisorBackend> {
     mach: Arc<MachineHandleGuard<B>>,
     bar2_gpa: u64,
     bar2_iommu_mapped: bool,
+    bar2_vmm_mapped: bool,
     watchdog_tripped: Arc<AtomicBool>,
     dma_uncertain: Arc<AtomicBool>,
     injectors: Arc<Mutex<Vec<VcpuInjector<B>>>>,
@@ -518,6 +519,7 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
             mach,
             bar2_gpa: VENUS_BAR2_GPA,
             bar2_iommu_mapped,
+            bar2_vmm_mapped: true,
             watchdog_tripped,
             dma_uncertain,
             injectors,
@@ -542,14 +544,10 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
         Ok(())
     }
 
-    pub fn stop_ctrl_server(&self) {
-        unsafe { venus_bridge_stop_ctrl_server(self.ctx) };
-    }
-
     #[must_use]
     pub fn is_dma_uncertain(&self) -> bool {
         self.dma_uncertain.load(Ordering::Acquire)
-            || unsafe { venus_bridge_dma_uncertain(self.ctx) }
+            || (!self.ctx.is_null() && unsafe { venus_bridge_dma_uncertain(self.ctx) })
     }
 
     #[must_use]
@@ -569,28 +567,53 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
     }
 }
 
-impl<B: HypervisorBackend> Drop for VenusPciBridge<B> {
-    fn drop(&mut self) {
+impl<B: HypervisorBackend> VenusPciBridge<B> {
+    /// Stop the host Unix control server so no new clients attach during GPU detach.
+    pub fn stop_ctrl_server(&self) {
         if !self.ctx.is_null() {
+            unsafe { venus_bridge_stop_ctrl_server(self.ctx) };
+        }
+    }
+
+    /// Explicitly tear down the C bridge and unmap BAR2 from the IOMMU/VMM.
+    /// Idempotent on all OS targets: safe to call before checking `is_dma_uncertain()`
+    /// and again in `Drop`.
+    pub fn teardown(&mut self) {
+        if !self.ctx.is_null() {
+            self.stop_ctrl_server();
             unsafe {
-                venus_bridge_stop_ctrl_server(self.ctx);
+                if venus_bridge_dma_uncertain(self.ctx) {
+                    self.dma_uncertain.store(true, Ordering::Release);
+                }
                 venus_bridge_destroy(self.ctx);
             }
             self.ctx = std::ptr::null_mut();
         }
-        let hva = self._bar2_shm.hva as usize;
-        let sz = self._bar2_shm.size;
-        if self.bar2_iommu_mapped
-            && unsafe { self.backend.iommu_unmap(&self.mach, self.bar2_gpa, sz) }.is_err()
-        {
-            // Leak host SHM backing if IOMMU unmap failed so DMA cannot corrupt reused pages.
-            self.dma_uncertain.store(true, Ordering::Release);
-            self._bar2_shm.hva = std::ptr::null_mut();
-            return;
+        if self.bar2_vmm_mapped && !self._bar2_shm.hva.is_null() {
+            let hva = self._bar2_shm.hva as usize;
+            let sz = self._bar2_shm.size;
+            if self.bar2_iommu_mapped
+                && unsafe { self.backend.iommu_unmap(&self.mach, self.bar2_gpa, sz) }.is_err()
+            {
+                // Leak host SHM backing if IOMMU unmap failed so DMA cannot corrupt reused pages.
+                self.dma_uncertain.store(true, Ordering::Release);
+                self.bar2_iommu_mapped = false;
+                self.bar2_vmm_mapped = false;
+                self._bar2_shm.hva = std::ptr::null_mut();
+                return;
+            }
+            self.bar2_iommu_mapped = false;
+            self.bar2_vmm_mapped = false;
+            let _ = unsafe { self.backend.gpa_unmap(&self.mach, hva, self.bar2_gpa, sz) };
+            let _ = unsafe { self.backend.hva_unmap(&self.mach, hva, sz) };
+            self._bar2_shm.mark_released_by_hva_unmap();
         }
-        let _ = unsafe { self.backend.gpa_unmap(&self.mach, hva, self.bar2_gpa, sz) };
-        let _ = unsafe { self.backend.hva_unmap(&self.mach, hva, sz) };
-        self._bar2_shm.mark_released_by_hva_unmap();
+    }
+}
+
+impl<B: HypervisorBackend> Drop for VenusPciBridge<B> {
+    fn drop(&mut self) {
+        self.teardown();
     }
 }
 

@@ -76,7 +76,7 @@ load_conf() {
 		exit 1
 	fi
 	if [ -f "$CONF" ]; then
-		while IFS='=' read -r k v; do
+		while IFS='=' read -r k v || [ -n "$k" ]; do
 			case "$k" in
 				TEMP) TEMP="$v" ;;
 				GAMMA) GAMMA="$v" ;;

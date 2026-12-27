@@ -17,6 +17,7 @@ pub const AUTO_DEFAULT_RAM_MIB: u64 = 1536;
 pub const DEFAULT_SHM_MIB: u64 = 64;
 pub const AUTO_DEFAULT_SHM_MIB: u64 = 256;
 pub const MAX_SHM_MIB: u64 = 256;
+pub const MAX_RAM_MIB: u64 = 2048;
 pub const DEFAULT_VCPUS: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,8 +114,8 @@ impl MicrovmCli {
                 "-u" | "--socket" => cli.socket_path = next_val(&mut iter, a)?,
                 "-m" | "--mem" => {
                     let v: u64 = next_val(&mut iter, a)?.parse()?;
-                    if v < 64 {
-                        return Err(anyhow!("--mem must be >= 64 MiB"));
+                    if !(64..=MAX_RAM_MIB).contains(&v) {
+                        return Err(anyhow!("--mem must be in 64..={MAX_RAM_MIB} MiB"));
                     }
                     cli.ram_mib = v;
                     cli.ram_explicit = true;
@@ -236,5 +237,13 @@ mod tests {
         assert!(MicrovmCli::parse(["gpu_microvm", "-s", "96"]).is_err());
         assert!(MicrovmCli::parse(["gpu_microvm", "-s", "512"]).is_err());
         assert!(MicrovmCli::parse(["gpu_microvm", "--cpus", "0"]).is_err());
+    }
+
+    #[test]
+    fn test_cli_rejects_oversized_mem() {
+        assert!(MicrovmCli::parse(["gpu_microvm", "-m", "63"]).is_err());
+        assert!(MicrovmCli::parse(["gpu_microvm", "-m", "2049"]).is_err());
+        assert!(MicrovmCli::parse(["gpu_microvm", "-m", "4096"]).is_err());
+        assert!(MicrovmCli::parse(["gpu_microvm", "-m", "2048"]).is_ok());
     }
 }

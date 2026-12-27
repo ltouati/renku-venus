@@ -351,7 +351,11 @@ venus_bridge_dma_uncertain(const struct venus_bridge_ctx *ctx)
 {
 	if (ctx == NULL || !ctx->initialized)
 		return false;
-	return ctx->dev.dma_uncertain;
+	struct venus_pci_dev *dev = (struct venus_pci_dev *)&ctx->dev;
+	pthread_mutex_lock(&dev->lock);
+	bool uncertain = dev->dma_uncertain;
+	pthread_mutex_unlock(&dev->lock);
+	return uncertain;
 }
 
 void

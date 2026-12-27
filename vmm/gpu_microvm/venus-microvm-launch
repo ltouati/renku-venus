@@ -92,7 +92,7 @@ ensure_runtime_dir() {
 		mkdir -p "$_dir" || return 1
 		chmod 0755 "$_dir" 2>/dev/null || true
 	fi
-	[ ! -L "$_dir" ] && [ -d "$_dir" ]
+	[ ! -L "$_dir" ] && [ -d "$_dir" ] && [ -O "$_dir" ]
 }
 
 if [ "$AUTO_MODE" -eq 0 ]; then
@@ -140,6 +140,8 @@ WINDOW_START="$(date +%s)"
 BACKOFF_SEC="$BACKOFF_INIT"
 
 while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
+	# Verify packaged binary is not symlinked before executing --check-boot.
+	[ ! -L "$VMM_BIN" ] && [ -f "$VMM_BIN" ] && [ -x "$VMM_BIN" ] || exit 1
 	# Check policy with the current packaged binary before creating the boot
 	# marker or starting the VMM. Never load NVMM here so the boot marker is
 	# published before app_server scans graphics drivers.
@@ -150,7 +152,6 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 		2) exit 0 ;;
 		*) echo "venus-microvm-launch: cannot check recovery policy" >&2; exit 1 ;;
 	esac
-	[ ! -L "$VMM_BIN" ] && [ -f "$VMM_BIN" ] && [ -x "$VMM_BIN" ] || exit 1
 
 	ensure_runtime_dir "$RUNTIME_DIR" || exit 1
 	ensure_runtime_dir "$(dirname "$SOCK")" || exit 1
@@ -165,6 +166,7 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 	START_TS="$(date +%s)"
 
 	# Rotate previous log on restart so crash diagnostics are preserved
+	ensure_runtime_dir "$(dirname "$LOG")" || exit 1
 	if [ -L "$LOG" ] || [ -L "$PREV_LOG" ]; then
 		echo "venus-microvm-launch: refusing symlinked log '$LOG'" >&2
 		exit 1
@@ -173,17 +175,20 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 		mv -f "$LOG" "$PREV_LOG" 2>/dev/null || true
 	fi
 
-	# Open log once with 0600 permissions so later writes use FD 3 (symlink-TOCTOU safe)
+	# Atomically create & open log once with 0600 permissions on FD 3 (no close/reopen TOCTOU).
+	# Use `command exec` so POSIX sh does not abort on special-builtin noclobber failure,
+	# and never redirect FD 2 on a bare `exec` (which would silence stderr permanently).
 	OLD_UMASK="$(umask)"
 	umask 077
 	rm -f "$LOG"
-	if ! ( set -C; : > "$LOG" ) 2>/dev/null; then
+	set -C
+	if ! command exec 3>"$LOG"; then
+		set +C
 		umask "$OLD_UMASK"
 		echo "venus-microvm-launch: cannot create log '$LOG'" >&2
 		exit 1
 	fi
-	chmod 0600 "$LOG" 2>/dev/null || true
-	exec 3>>"$LOG"
+	set +C
 	umask "$OLD_UMASK"
 
 	# Build argv safely without eval

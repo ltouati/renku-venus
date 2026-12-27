@@ -224,9 +224,21 @@ pci_device_set_bar(struct pci_device *pdev, uint8_t bar_idx,
 		return -22;
 	if (is_64bit && bar_idx >= 5U)
 		return -22;
+	if (!is_64bit && (base > 0xFFFFFFFFULL || size > 0x100000000ULL - base))
+		return -22;
 	if ((base & (size - 1ULL)) != 0)
 		return -22;
 
+	pthread_mutex_lock(&pdev->lock);
+	if (bar_idx > 0U && pdev->bars[bar_idx - 1U].is_64bit &&
+	    pdev->bars[bar_idx - 1U].size != 0) {
+		pthread_mutex_unlock(&pdev->lock);
+		return -22;
+	}
+	if (is_64bit && pdev->bars[bar_idx + 1U].size != 0) {
+		pthread_mutex_unlock(&pdev->lock);
+		return -22;
+	}
 	pdev->bars[bar_idx].base = base;
 	pdev->bars[bar_idx].size = size;
 	pdev->bars[bar_idx].is_64bit = is_64bit;
@@ -236,6 +248,7 @@ pci_device_set_bar(struct pci_device *pdev, uint8_t bar_idx,
 	pdev->bars[bar_idx].sizing_hi = false;
 
 	pci_sync_bar_config(pdev, bar_idx);
+	pthread_mutex_unlock(&pdev->lock);
 	return 0;
 }
 
@@ -497,20 +510,26 @@ pci_write_config(struct pci_device *pdev, uint8_t reg, size_t size,
 void
 pci_bus_io_read(struct pci_bus *bus, uint16_t port, size_t size, uint8_t *data)
 {
+	uint32_t addr = __atomic_load_n(&bus->config_addr, __ATOMIC_RELAXED);
 	if (port == PCI_CONFIG_ADDR_PORT && size == 4) {
-		write_le32(data, bus->config_addr);
+		write_le32(data, addr);
 		return;
 	}
 	if (port >= PCI_CONFIG_DATA_PORT && port < PCI_CONFIG_DATA_PORT + 4U) {
-		if ((bus->config_addr & 0x80000000U) == 0) {
+		if ((addr & 0x80000000U) == 0) {
 			memset(data, 0xFF, size);
 			return;
 		}
-		uint8_t bus_num = (uint8_t)((bus->config_addr >> 16) & 0xFFU);
-		uint8_t dev = (uint8_t)((bus->config_addr >> 11) & 0x1FU);
-		uint8_t func = (uint8_t)((bus->config_addr >> 8) & 0x07U);
-		uint8_t reg_base = (uint8_t)(bus->config_addr & 0xFCU);
+		uint8_t bus_num = (uint8_t)((addr >> 16) & 0xFFU);
+		uint8_t dev = (uint8_t)((addr >> 11) & 0x1FU);
+		uint8_t func = (uint8_t)((addr >> 8) & 0x07U);
+		uint8_t reg_base = (uint8_t)(addr & 0xFCU);
 		uint8_t sub_off = (uint8_t)(port - PCI_CONFIG_DATA_PORT);
+		size_t copy_len = size;
+		if (copy_len > (size_t)(4U - sub_off)) {
+			memset(data, 0xFF, size);
+			copy_len = (size_t)(4U - sub_off);
+		}
 
 		struct pci_device *pdev = pci_find_device(bus, bus_num, dev, func);
 		if (pdev == NULL) {
@@ -523,7 +542,7 @@ pci_bus_io_read(struct pci_bus *bus, uint16_t port, size_t size, uint8_t *data)
 		pthread_mutex_unlock(&pdev->lock);
 		dword >>= (sub_off * 8U);
 		size_t i;
-		for (i = 0; i < size; i++)
+		for (i = 0; i < copy_len; i++)
 			data[i] = (uint8_t)((dword >> (i * 8U)) & 0xFFU);
 		return;
 	}
@@ -536,16 +555,17 @@ pci_bus_io_write(struct pci_bus *bus, uint16_t port, size_t size,
 	const uint8_t *data)
 {
 	if (port == PCI_CONFIG_ADDR_PORT && size == 4) {
-		bus->config_addr = read_le32(data);
+		__atomic_store_n(&bus->config_addr, read_le32(data), __ATOMIC_RELAXED);
 		return;
 	}
 	if (port >= PCI_CONFIG_DATA_PORT && port < PCI_CONFIG_DATA_PORT + 4U) {
-		if ((bus->config_addr & 0x80000000U) == 0)
+		uint32_t addr = __atomic_load_n(&bus->config_addr, __ATOMIC_RELAXED);
+		if ((addr & 0x80000000U) == 0)
 			return;
-		uint8_t bus_num = (uint8_t)((bus->config_addr >> 16) & 0xFFU);
-		uint8_t dev = (uint8_t)((bus->config_addr >> 11) & 0x1FU);
-		uint8_t func = (uint8_t)((bus->config_addr >> 8) & 0x07U);
-		uint8_t reg_base = (uint8_t)(bus->config_addr & 0xFCU);
+		uint8_t bus_num = (uint8_t)((addr >> 16) & 0xFFU);
+		uint8_t dev = (uint8_t)((addr >> 11) & 0x1FU);
+		uint8_t func = (uint8_t)((addr >> 8) & 0x07U);
+		uint8_t reg_base = (uint8_t)(addr & 0xFCU);
 		uint8_t sub_off = (uint8_t)(port - PCI_CONFIG_DATA_PORT);
 		if (size > (size_t)(4U - sub_off))
 			size = (size_t)(4U - sub_off);

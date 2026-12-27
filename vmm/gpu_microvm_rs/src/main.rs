@@ -35,30 +35,88 @@ use vmm::system::nvmm::system::NVMMSystem;
 
 static PAUSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static RESUME_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SELF_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-extern "C" fn handle_power_signal(sig: libc::c_int) {
+extern "C" fn handle_power_signal(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    _ucontext: *mut libc::c_void,
+) {
     if sig == libc::SIGUSR1 {
-        PAUSE_REQUESTED.store(true, Ordering::Release);
+        // Distinguish external power_daemon kill(pid, SIGUSR1) from internal
+        // VcpuInjector::kick() pthread_kill(vcpu_tid, SIGUSR1): internal kicks
+        // carry si_pid == getpid() and must only interrupt nvmm_vcpu_run() with EINTR.
+        let my_pid = SELF_PID.load(Ordering::Relaxed);
+        let sender_pid = if !info.is_null() {
+            unsafe { (*info).si_pid() }
+        } else {
+            0
+        };
+        if sender_pid != my_pid {
+            PAUSE_REQUESTED.store(true, Ordering::Release);
+        }
     } else if sig == libc::SIGUSR2 {
         RESUME_REQUESTED.store(true, Ordering::Release);
     }
 }
 
-fn install_power_signal_handlers() {
+fn install_power_sigusr1_handler() {
+    SELF_PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = handle_power_signal as *const () as usize;
         libc::sigemptyset(&raw mut sa.sa_mask);
-        sa.sa_flags = libc::SA_RESTART;
+        // Do NOT set SA_RESTART on SIGUSR1 so VcpuInjector::kick() interrupts nvmm_vcpu_run().
+        sa.sa_flags = libc::SA_SIGINFO;
         libc::sigaction(libc::SIGUSR1, &raw const sa, std::ptr::null_mut());
+    }
+}
+
+fn install_power_signal_handlers() {
+    install_power_sigusr1_handler();
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_power_signal as *const () as usize;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
         libc::sigaction(libc::SIGUSR2, &raw const sa, std::ptr::null_mut());
     }
 }
 
+fn ensure_power_sigusr1_installed() {
+    unsafe {
+        let mut cur: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGUSR1, std::ptr::null(), &raw mut cur) == 0
+            && (cur.sa_sigaction != (handle_power_signal as *const () as usize)
+                || (cur.sa_flags & libc::SA_SIGINFO) == 0)
+        {
+            install_power_sigusr1_handler();
+        }
+    }
+}
+
+const MAX_ACPI_TABLE_BYTES: u64 = 1024 * 1024;
+
 fn load_and_patch_acpi_tables(cli: &MicrovmCli) -> Result<Vec<Vec<u8>>> {
     let mut tables = Vec::with_capacity(cli.acpi_tables.len());
     for path in &cli.acpi_tables {
-        let mut buf = fs::read(path)
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("failed to open ACPI table '{}'", path.display()))?;
+        let meta = f
+            .metadata()
+            .with_context(|| format!("failed to stat ACPI table '{}'", path.display()))?;
+        if !meta.is_file() || meta.len() > MAX_ACPI_TABLE_BYTES {
+            return Err(anyhow!(
+                "ACPI table '{}' must be a regular file <= {} bytes",
+                path.display(),
+                MAX_ACPI_TABLE_BYTES
+            ));
+        }
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        std::io::Read::read_to_end(&mut f.take(MAX_ACPI_TABLE_BYTES), &mut buf)
             .with_context(|| format!("failed to read ACPI table '{}'", path.display()))?;
         if buf.len() >= 76 && &buf[0..4] == b"VFCT" && (cli.vfct_bdf.is_some() || !cli.passthrough_devs.is_empty()) {
             let (bus, dev, func) = match cli.vfct_bdf {
@@ -429,8 +487,52 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         });
     }
 
-    // Forward SIGUSR1/SIGUSR2 flags into VcpuPauseController and sync live
-    // On-Screen KDL linear scanout from channel-0 SHM -> nvmm_pci_set_kdl_fb().
+    if let Some(hb) = custom_hb {
+        guest = guest.with_extra_pci_device(ExtraPciDevice {
+            slot: 0,
+            func: 0,
+            device: Arc::new(Mutex::new(hb)),
+            mmio: None,
+        });
+    }
+
+    let (guest_mem, mut vcpus) = guest.load(&mut machine)?;
+    for (_, opreg) in &pt_devices {
+        if let Some(buf) = opreg {
+            guest_mem
+                .write_slice(buf, GuestAddress(IGD_OPREGION_GPA))
+                .context("failed to write Intel IGD OpRegion into guest memory")?;
+            log::info!(
+                "gpu_microvm: injected Intel IGD OpRegion ({} bytes -> gpa={IGD_OPREGION_GPA:#x})",
+                buf.len()
+            );
+        }
+    }
+    {
+        let injectors: Vec<_> = vcpus.iter().map(|v| v.injector()).collect();
+        venus.lock().expect("venus lock").set_vcpu_injectors(injectors);
+    }
+    let _pid_guard = PidFileGuard::acquire(
+        Path::new(VENUS_CTRL_RUNTIME_DIR),
+        Path::new(VENUS_CTRL_PID_FILE),
+    );
+    if has_iommu && !cli.passthrough_devs.is_empty() {
+        for region in guest_mem.iter() {
+            let base = region.start_addr().raw_value();
+            let size = region.len() as usize;
+            let host_ptr = region
+                .get_host_address(MemoryRegionAddress(0))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            unsafe {
+                backend
+                    .iommu_map(&mach_handle, host_ptr as usize, base, size, 0x01 | 0x02)
+                    .context("failed to map guest RAM into IOMMU")?;
+            }
+        }
+    }
+
+    // Spawn signal/KDL relay thread only after all fallible startup succeeds so
+    // early `?` returns never leak the background thread or its Arc clones.
     let pause_bg = pause_ctrl.clone();
     let stop_bg = Arc::new(AtomicBool::new(false));
     let stop_bg_clone = stop_bg.clone();
@@ -512,6 +614,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                     last_kdl_seq = info.seq;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
+                ensure_power_sigusr1_installed();
             }
             if kdl_registered && let Some(pt_handle) = primary_gpu_pt_handle {
                 let _ = unsafe {
@@ -521,50 +624,6 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         })
         .context("failed to spawn signal/KDL relay thread")?;
 
-    if let Some(hb) = custom_hb {
-        guest = guest.with_extra_pci_device(ExtraPciDevice {
-            slot: 0,
-            func: 0,
-            device: Arc::new(Mutex::new(hb)),
-            mmio: None,
-        });
-    }
-
-    let (guest_mem, mut vcpus) = guest.load(&mut machine)?;
-    for (_, opreg) in &pt_devices {
-        if let Some(buf) = opreg {
-            guest_mem
-                .write_slice(buf, GuestAddress(IGD_OPREGION_GPA))
-                .context("failed to write Intel IGD OpRegion into guest memory")?;
-            log::info!(
-                "gpu_microvm: injected Intel IGD OpRegion ({} bytes -> gpa={IGD_OPREGION_GPA:#x})",
-                buf.len()
-            );
-        }
-    }
-    {
-        let injectors: Vec<_> = vcpus.iter().map(|v| v.injector()).collect();
-        venus.lock().expect("venus lock").set_vcpu_injectors(injectors);
-    }
-    let _pid_guard = PidFileGuard::acquire(
-        Path::new(VENUS_CTRL_RUNTIME_DIR),
-        Path::new(VENUS_CTRL_PID_FILE),
-    );
-    if has_iommu && !cli.passthrough_devs.is_empty() {
-        for region in guest_mem.iter() {
-            let base = region.start_addr().raw_value();
-            let size = region.len() as usize;
-            let host_ptr = region
-                .get_host_address(MemoryRegionAddress(0))
-                .map_err(|e| anyhow!("{e:?}"))?;
-            unsafe {
-                backend
-                    .iommu_map(&mach_handle, host_ptr as usize, base, size, 0x01 | 0x02)
-                    .context("failed to map guest RAM into IOMMU")?;
-            }
-        }
-    }
-
     let run_res = guest.run(&mut vcpus, &guest_mem, None, None, None, None, false);
     drop(vcpus);
 
@@ -572,17 +631,26 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     pause_ctrl.wake_all();
     let _ = sig_thread.join();
 
-    // Explicit fail-closed passthrough detach before unmapping guest RAM from IOMMU
-    let (mut quarantined, wd_tripped) = {
-        let guard = venus.lock().expect("venus lock");
-        guard.stop_ctrl_server();
-        (guard.is_dma_uncertain(), guard.is_watchdog_tripped())
-    };
+    // Explicit fail-closed teardown order:
+    // 1. Stop host Unix control server (no new client attaches).
+    // 2. Detach & FLR-quiesce passthrough PCI devices before unmapping IOMMU pages.
+    // 3. Tear down BAR4/BAR2 bridge IOMMU mappings and check DMA quarantine state.
+    // 4. Unmap guest RAM from IOMMU only if not already quarantined.
+    venus.lock().expect("venus lock").stop_ctrl_server();
+    let mut quarantined = false;
     for (pt, _) in &pt_devices {
         if let Err(err) = pt.lock().expect("pt lock").detach() {
             log::error!("gpu_microvm: {err}");
             quarantined = true;
         }
+    }
+    let (bridge_uncertain, wd_tripped) = {
+        let mut guard = venus.lock().expect("venus lock");
+        guard.teardown();
+        (guard.is_dma_uncertain(), guard.is_watchdog_tripped())
+    };
+    if bridge_uncertain {
+        quarantined = true;
     }
     if !quarantined
         && has_iommu

@@ -432,11 +432,17 @@ venus_pci_dev_destroy(struct venus_pci_dev *dev)
 		    dev->slots[ch].state != VENUS_SLOT_QUARANTINED &&
 		    dev->slots[ch].hva != NULL) {
 			struct venus_broker_slot copy = dev->slots[ch];
-			dev->slots[ch].state = VENUS_SLOT_FREE;
 			dev->slots[ch].hva = NULL;
 			dev->slots[ch].area_id = -1;
 			dev->slots[ch].shm_fd = -1;
-			(void)venus_free_slot_mem(dev, ch, &copy);
+			if (venus_free_slot_mem(dev, ch, &copy) < 0) {
+				dev->slots[ch].state = VENUS_SLOT_QUARANTINED;
+				dev->dma_uncertain = true;
+				if (dev->watchdog_cb != NULL)
+					dev->watchdog_cb(dev->opaque, true);
+			} else {
+				dev->slots[ch].state = VENUS_SLOT_FREE;
+			}
 		}
 	}
 	dev->closing_slot_count = 0;
@@ -799,6 +805,39 @@ venus_disconnect_client_idx(struct venus_pci_dev *dev, int idx)
 
 
 static void
+venus_rollback_allocating_slot(struct venus_pci_dev *dev, uint32_t ch,
+	void *slot_hva, uint64_t slot_gpa, uint64_t slot_size,
+	int32_t slot_area, int slot_fd, bool slot_iommu)
+{
+	struct venus_broker_slot tmp;
+	memset(&tmp, 0, sizeof(tmp));
+	tmp.hva = slot_hva;
+	tmp.gpa = slot_gpa;
+	tmp.size = slot_size;
+	tmp.area_id = slot_area;
+	tmp.shm_fd = slot_fd;
+	tmp.iommu_mapped = slot_iommu;
+
+	int frc = (slot_hva != NULL) ? venus_free_slot_mem(dev, ch, &tmp) : 0;
+	venus_watchdog_cb_t wd_cb = NULL;
+	void *wd_opaque = NULL;
+	pthread_mutex_lock(&dev->lock);
+	if (frc < 0) {
+		dev->slots[ch].state = VENUS_SLOT_QUARANTINED;
+		dev->dma_uncertain = true;
+		wd_cb = dev->watchdog_cb;
+		wd_opaque = dev->opaque;
+	} else {
+		dev->slots[ch].state = VENUS_SLOT_FREE;
+	}
+	dev->slots[ch].peer_pid = 0;
+	pthread_mutex_unlock(&dev->lock);
+	if (wd_cb != NULL)
+		wd_cb(wd_opaque, true);
+}
+
+
+static void
 venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 	const struct venus_ctrl_msg *req)
 {
@@ -1040,15 +1079,12 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 	if (arc == VENUS_OK) {
 		arc = venus_shm_init(slot_hva, slot_size, VENUS_CLIENT_RING_SIZE);
 		if (arc != VENUS_OK) {
-			struct venus_broker_slot tmp;
-			memset(&tmp, 0, sizeof(tmp));
-			tmp.hva = slot_hva;
-			tmp.gpa = slot_gpa;
-			tmp.size = slot_size;
-			tmp.area_id = slot_area;
-			tmp.shm_fd = slot_fd;
-			tmp.iommu_mapped = slot_iommu;
-			(void)venus_free_slot_mem(dev, ch, &tmp);
+			venus_rollback_allocating_slot(dev, ch, slot_hva, slot_gpa,
+				slot_size, slot_area, slot_fd, slot_iommu);
+			rsp.status = arc;
+			(void)venus_send_attach_rsp(cfd, &rsp, -1);
+			venus_disconnect_client_idx(dev, idx);
+			return;
 		}
 	}
 
@@ -1067,18 +1103,9 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 	 * into peer_pid so we never orphan an area on shutdown/slot reuse. */
 	pthread_mutex_lock(&dev->lock);
 	if (!dev->ctrl_running || dev->clients[idx].fd != cfd) {
-		struct venus_broker_slot tmp;
-		memset(&tmp, 0, sizeof(tmp));
-		tmp.hva = slot_hva;
-		tmp.gpa = slot_gpa;
-		tmp.size = slot_size;
-		tmp.area_id = slot_area;
-		tmp.shm_fd = slot_fd;
-		tmp.iommu_mapped = slot_iommu;
-		dev->slots[ch].state = VENUS_SLOT_FREE;
-		dev->slots[ch].peer_pid = 0;
 		pthread_mutex_unlock(&dev->lock);
-		(void)venus_free_slot_mem(dev, ch, &tmp);
+		venus_rollback_allocating_slot(dev, ch, slot_hva, slot_gpa,
+			slot_size, slot_area, slot_fd, slot_iommu);
 		return;
 	}
 
@@ -1089,19 +1116,10 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 		peer_slot_area = venus_grant_area_to_peer(slot_area, peer_pid);
 		pthread_mutex_lock(&dev->lock);
 		if (peer_slot_area < 0 || !dev->ctrl_running || dev->clients[idx].fd != cfd) {
-			struct venus_broker_slot tmp;
-			memset(&tmp, 0, sizeof(tmp));
-			tmp.hva = slot_hva;
-			tmp.gpa = slot_gpa;
-			tmp.size = slot_size;
-			tmp.area_id = slot_area;
-			tmp.shm_fd = slot_fd;
-			tmp.iommu_mapped = slot_iommu;
-			dev->slots[ch].state = VENUS_SLOT_FREE;
-			dev->slots[ch].peer_pid = 0;
 			bool still_live = (dev->ctrl_running && dev->clients[idx].fd == cfd);
 			pthread_mutex_unlock(&dev->lock);
-			(void)venus_free_slot_mem(dev, ch, &tmp);
+			venus_rollback_allocating_slot(dev, ch, slot_hva, slot_gpa,
+				slot_size, slot_area, slot_fd, slot_iommu);
 			if (still_live) {
 				rsp.status = VENUS_ERR_ACCES;
 				(void)venus_send_attach_rsp(cfd, &rsp, -1);
@@ -1439,7 +1457,14 @@ venus_pci_dev_start_ctrl_server(struct venus_pci_dev *dev,
 	if (dir_rc < 0)
 		return dir_rc;
 
-	unlink(socket_path);
+	{
+		struct stat sst;
+		if (lstat(socket_path, &sst) == 0) {
+			if (!S_ISSOCK(sst.st_mode) || sst.st_uid != geteuid())
+				return VENUS_ERR_PERM;
+			unlink(socket_path);
+		}
+	}
 	dev->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (dev->listen_fd < 0)
 		return venus_from_errno(errno);
