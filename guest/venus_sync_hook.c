@@ -796,9 +796,8 @@ sync_pre_submit(int has_cmds, struct hook_submit_state *st)
 		? __atomic_exchange_n(&g_pending_readback_size, 0ULL, __ATOMIC_ACQ_REL) : 0ULL;
 	st->gpu_write = __atomic_exchange_n(&g_recorded_gpu_write, 0U, __ATOMIC_ACQ_REL);
 	st->unmapped_write = __atomic_exchange_n(&g_recorded_unmapped_gpu_write, 0U, __ATOMIC_ACQ_REL);
-	uint32_t gpu_read = __atomic_exchange_n(&g_pending_gpu_read, 0U, __ATOMIC_ACQ_REL);
-	if (st->need_r == 0U || gpu_read != 0U)
-		sync_barrier('U');
+	(void)__atomic_exchange_n(&g_pending_gpu_read, 0U, __ATOMIC_ACQ_REL);
+	sync_barrier('U');
 }
 
 static void

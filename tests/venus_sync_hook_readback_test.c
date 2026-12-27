@@ -611,11 +611,14 @@ main(void)
 	fn_d_idle((void *)1);
 	CHECK(srv.r_count == 3U, "deviceWaitIdle R expected 3 got %u", srv.r_count);
 
-	/* 8. vkCmdCopyImageToBuffer uses inline 'r' hint in vkQueueSubmit; fence wait must not re-'R' */
+	/* 8. vkCmdCopyImageToBuffer uses inline 'r' hint in vkQueueSubmit; fence wait must not re-'R'.
+	 * Even on a standalone copy (no render pass / gpu_read==0), 'U' must still run before submit
+	 * so ref_base == shm_base and readback's concurrent-guest-write guard never drops GPU pixels. */
 	reset_counts(&srv);
 	fn_copy_img_buf(fake_cmd, 0x3000ULL, 0, buf_rb, 1, NULL);
 	fn_submit((void *)1, 1, &sub, fence);
 	fn_wait_fences((void *)1, 1, &fence, 1, 1000);
+	CHECK(srv.u_count == 1U, "standalone img2buf U expected 1 got %u", srv.u_count);
 	CHECK(srv.r_hint_count == 1U, "img2buf r_hint expected 1 got %u", srv.r_hint_count);
 	CHECK(srv.r_count == 0U, "img2buf redundant R expected 0 got %u", srv.r_count);
 

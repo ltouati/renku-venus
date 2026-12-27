@@ -4201,8 +4201,6 @@ guestd_sync_exact_host3d_blobs_ex(struct guestd_state *g, uint32_t ch_filter,
 	uint64_t dirty_bytes = 0ULL;
 	uint32_t scanned_blobs = 0U;
 	bool any_active = false;
-	uint32_t dirty_blobs_found = 0;
-	bool stop_scan = false;
 	size_t tried_rhit = GUESTD_MAX_BLOBS;
 
 	if (!prefer_to_device && max_dirty_blobs > 0) {
@@ -4216,19 +4214,14 @@ guestd_sync_exact_host3d_blobs_ex(struct guestd_state *g, uint32_t ch_filter,
 					size_filter, &scanned_blobs, &scan_bytes,
 					&dirty_bytes, &blob_dirty_r)) {
 				any_active = true;
-				if (blob_dirty_r) {
-					dirty_blobs_found++;
-					if (dirty_blobs_found >= max_dirty_blobs)
-						stop_scan = true;
-				}
 			}
 		}
 	}
 
 	const size_t nwords = GUESTD_MAX_BLOBS / 64U;
-	for (size_t w = 0; w < nwords && !stop_scan; w++) {
+	for (size_t w = 0; w < nwords; w++) {
 		uint64_t mask = __atomic_load_n(&g->exact_eligible_mask[w], __ATOMIC_ACQUIRE);
-		while (mask != 0ULL && !stop_scan) {
+		while (mask != 0ULL) {
 			unsigned bit = (unsigned)__builtin_ctzll(mask);
 			mask &= (mask - 1ULL);
 			size_t i = (w << 6) + bit;
@@ -4241,12 +4234,8 @@ guestd_sync_exact_host3d_blobs_ex(struct guestd_state *g, uint32_t ch_filter,
 				continue;
 			}
 			any_active = true;
-			if (!prefer_to_device && blob_dirty_r) {
+			if (!prefer_to_device && blob_dirty_r)
 				__atomic_store_n(&g->last_rhit_idx, i, __ATOMIC_RELAXED);
-				dirty_blobs_found++;
-				if (max_dirty_blobs > 0 && dirty_blobs_found >= max_dirty_blobs)
-					stop_scan = true;
-			}
 		}
 	}
 	uint64_t elapsed_ns = monotonic_ns() - t0_ns;
