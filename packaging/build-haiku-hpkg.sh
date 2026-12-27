@@ -82,8 +82,8 @@ INC_BASE=(
   -I"$HAIKU_TOP/headers/private/support"
   -I"$HAIKU_TOP/headers/private/system"
   -I"$HAIKU_TOP/headers/private/system/arch/x86_64"
-  -idirafter "$HAIKU_TOP/headers/posix"
-  -idirafter "$HAIKU_TOP/headers/glibc"
+  -isystem "$HAIKU_TOP/headers/posix"
+  -isystem "$HAIKU_TOP/headers/glibc"
   -I"$HAIKU_TOP/headers"
 )
 
@@ -164,20 +164,27 @@ for scr in venus-microvm-launch venus-gpu venus-color; do
   chmod 0755 "$STAGE/bin/$scr"
 done
 
-echo "=== [4/8] libvenus_hwinterface.so (app_server dlopen backend) ==="
-"$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
-  "${INC_NOBSD[@]}" \
-  -I"$REPO_ROOT/addons/app_server_venus" \
-  -I"$HAIKU_TOP/src/servers/app" \
-  -I"$HAIKU_TOP/src/servers/app/drawing" \
-  -I"$HAIKU_TOP/src/servers/app/drawing/Painter" \
-  -I"$HAIKU_TOP/src/servers/app/drawing/interface/local" \
-  -I"$HAIKU_TOP/headers/libs/agg" \
-  -Wl,-soname,libvenus_hwinterface.so \
-  "$REPO_ROOT/addons/app_server_venus/VenusBuffer.cpp" \
-  "$REPO_ROOT/addons/app_server_venus/VenusHWInterface.cpp" \
-  "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lvenus_transport -lbe -lroot -lstdc++ \
-  -o "$STAGE/lib/app_server/libvenus_hwinterface.so"
+echo "=== [4/8] libvenus_hwinterface.so (legacy app_server dlopen backend) ==="
+BUILT_HWINTERFACE=0
+if grep -q "OverlayRect" "$HAIKU_TOP/src/servers/app/drawing/HWInterface.h" 2>/dev/null; then
+  "$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
+    "${INC_NOBSD[@]}" \
+    -I"$REPO_ROOT/addons/app_server_venus" \
+    -I"$HAIKU_TOP/src/servers/app" \
+    -I"$HAIKU_TOP/src/servers/app/drawing" \
+    -I"$HAIKU_TOP/src/servers/app/drawing/Painter" \
+    -I"$HAIKU_TOP/src/servers/app/drawing/interface/local" \
+    -I"$HAIKU_TOP/headers/libs/agg" \
+    -Wl,-soname,libvenus_hwinterface.so \
+    "$REPO_ROOT/addons/app_server_venus/VenusBuffer.cpp" \
+    "$REPO_ROOT/addons/app_server_venus/VenusHWInterface.cpp" \
+    "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -lvenus_transport -lbe -lroot -lstdc++ \
+    -o "$STAGE/lib/app_server/libvenus_hwinterface.so"
+  BUILT_HWINTERFACE=1
+else
+  echo "  Skipping legacy libvenus_hwinterface.so (app_server uses venus_display.accelerant)"
+  rmdir "$STAGE/lib/app_server" 2>/dev/null || true
+fi
 
 echo "=== [5/8] libvenus_video_bridge.so (ffmpeg dlopen backend) ==="
 "$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
@@ -309,14 +316,16 @@ print(f"SYMBOL CHECK OK: all {len(need)} required symbols in {label} resolve cle
 PYEOF
 }
 
-# Verify libvenus_hwinterface.so resolves against app_server + linked libs
-verify_symbols "libvenus_hwinterface.so" \
-  "$STAGE/lib/app_server/libvenus_hwinterface.so" \
-  "$HAIKU_OUT/objects/haiku/x86_64/release/servers/app/app_server" \
-  "$STAGE/lib/libvenus_transport.so" \
-  "$HAIKU_OUT/objects/haiku/x86_64/release/kits/libbe.so" \
-  "$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot/libroot.so" \
-  "$HAIKU_OUT/objects/haiku/x86_64/release/system/libnetwork/libnetwork.so"
+# Verify legacy libvenus_hwinterface.so if built
+if [ "$BUILT_HWINTERFACE" -eq 1 ]; then
+  verify_symbols "libvenus_hwinterface.so" \
+    "$STAGE/lib/app_server/libvenus_hwinterface.so" \
+    "$HAIKU_OUT/objects/haiku/x86_64/release/servers/app/app_server" \
+    "$STAGE/lib/libvenus_transport.so" \
+    "$HAIKU_OUT/objects/haiku/x86_64/release/kits/libbe.so" \
+    "$HAIKU_OUT/objects/haiku/x86_64/release/system/libroot/libroot.so" \
+    "$HAIKU_OUT/objects/haiku/x86_64/release/system/libnetwork/libnetwork.so"
+fi
 
 # Verify venus_display.accelerant resolves WITHOUT app_server (zero app_server deps!)
 verify_symbols "venus_display.accelerant" \
