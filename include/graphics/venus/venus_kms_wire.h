@@ -101,6 +101,8 @@ struct venus_rsp_kms_get_config {
 	char driver_name[32];	/* e.g. "amdgpu", "i915", "xe", "nouveau", "virtual" */
 	struct venus_kms_output_info outputs[VENUS_KMS_MAX_OUTPUTS];
 };
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_kms_get_config) == 48 + 4 * (64 + 32 + 512),
+	"venus_rsp_kms_get_config size mismatch");
 
 struct venus_cmd_kms_set_mode {
 	uint32_t output_id;
@@ -149,6 +151,8 @@ struct venus_cmd_kms_present_frame {
 	uint64_t readback_shm_offset; /* Optional when READBACK_CRC set */
 	struct venus_kms_overlay_rect overlays[VENUS_KMS_MAX_OVERLAYS];
 };
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_present_frame) == 72 + 32 * 40,
+	"venus_cmd_kms_present_frame size mismatch");
 
 struct venus_rsp_kms_present_frame {
 	uint64_t frame_seq;

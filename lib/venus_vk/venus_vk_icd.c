@@ -157,8 +157,9 @@ icd_exec(struct VkInstance_T *inst, const void *req, uint32_t req_size,
 		return VK_ERROR_DEVICE_LOST;
 
 	uint32_t avail = got - (uint32_t)sizeof(rh);
-	if (rh.payload_size < avail)
-		avail = rh.payload_size;
+	if (rh.payload_size > avail)
+		return VK_ERROR_DEVICE_LOST;
+	avail = rh.payload_size;
 	uint32_t copied = 0;
 	if (out_payload != NULL && out_cap > 0 && avail > 0) {
 		copied = (avail < out_cap) ? avail : out_cap;
@@ -179,7 +180,7 @@ icd_find_mem(struct VkDevice_T *dev, uint32_t id)
 	return NULL;
 }
 
-static void
+static bool
 icd_store_reqs(struct rvk_obj_reqs *tbl, uint32_t id,
 	const VkMemoryRequirements *mr)
 {
@@ -188,9 +189,10 @@ icd_store_reqs(struct rvk_obj_reqs *tbl, uint32_t id,
 			tbl[i].in_use = true;
 			tbl[i].id = id;
 			tbl[i].reqs = *mr;
-			return;
+			return true;
 		}
 	}
+	return false;
 }
 
 static bool
@@ -350,6 +352,13 @@ vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 		inst->phys_dev.props.mem_type_count = 32U;
 	if (inst->phys_dev.props.mem_heap_count > 16U)
 		inst->phys_dev.props.mem_heap_count = 16U;
+	for (uint32_t i = 0; i < inst->phys_dev.props.mem_type_count; i++) {
+		if (inst->phys_dev.props.mem_heap_count == 0 ||
+		    inst->phys_dev.props.mem_types[i].heap_index >=
+		    inst->phys_dev.props.mem_heap_count) {
+			inst->phys_dev.props.mem_types[i].heap_index = 0;
+		}
+	}
 	inst->phys_dev.props.device_name[sizeof(inst->phys_dev.props.device_name) - 1] = '\0';
 	inst->phys_dev.loader_magic = ICD_LOADER_MAGIC;
 	inst->phys_dev.instance = inst;
@@ -788,11 +797,19 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
 		&mr_wire, sizeof(mr_wire), &got);
 	if (vr != VK_SUCCESS)
 		return vr;
+	if (got < sizeof(mr_wire) || mr_wire.alignment == 0 ||
+	    (mr_wire.alignment & (mr_wire.alignment - 1ULL)) != 0)
+		return VK_ERROR_DEVICE_LOST;
 
 	VkMemoryRequirements mr = { mr_wire.size, mr_wire.alignment, mr_wire.memory_type_bits };
 	pthread_mutex_lock(&device->lock);
-	icd_store_reqs(device->buf_reqs, id, &mr);
+	bool stored = icd_store_reqs(device->buf_reqs, id, &mr);
 	pthread_mutex_unlock(&device->lock);
+	if (!stored) {
+		struct rvk_req_hdr dreq = { RVK_WIRE_MAGIC, RVK_OP_DESTROY_BUFFER, id, 0 };
+		(void)icd_exec(device->instance, &dreq, sizeof(dreq), NULL, 0, NULL);
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	}
 
 	*pBuffer = (VkBuffer)id;
 	return VK_SUCCESS;
@@ -878,11 +895,19 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
 		&mr_wire, sizeof(mr_wire), &got);
 	if (vr != VK_SUCCESS)
 		return vr;
+	if (got < sizeof(mr_wire) || mr_wire.alignment == 0 ||
+	    (mr_wire.alignment & (mr_wire.alignment - 1ULL)) != 0)
+		return VK_ERROR_DEVICE_LOST;
 
 	VkMemoryRequirements mr = { mr_wire.size, mr_wire.alignment, mr_wire.memory_type_bits };
 	pthread_mutex_lock(&device->lock);
-	icd_store_reqs(device->img_reqs, id, &mr);
+	bool stored = icd_store_reqs(device->img_reqs, id, &mr);
 	pthread_mutex_unlock(&device->lock);
+	if (!stored) {
+		struct rvk_req_hdr dreq = { RVK_WIRE_MAGIC, RVK_OP_DESTROY_IMAGE, id, 0 };
+		(void)icd_exec(device->instance, &dreq, sizeof(dreq), NULL, 0, NULL);
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	}
 
 	*pImage = (VkImage)id;
 	return VK_SUCCESS;
@@ -1129,6 +1154,8 @@ vkAllocateDescriptorSets(VkDevice device,
 	if (device == NULL || pAllocateInfo == NULL || pDescriptorSets == NULL ||
 	    (pAllocateInfo->descriptorSetCount > 0 && pAllocateInfo->pSetLayouts == NULL))
 		return VK_ERROR_INITIALIZATION_FAILED;
+	memset(pDescriptorSets, 0,
+		(size_t)pAllocateInfo->descriptorSetCount * sizeof(VkDescriptorSet));
 	for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
 		uint32_t id = icd_alloc_id(device);
 		struct rvk_req_alloc_desc_set req;
@@ -1139,8 +1166,11 @@ vkAllocateDescriptorSets(VkDevice device,
 		req.pool_id = (uint32_t)pAllocateInfo->descriptorPool;
 		req.layout_id = (uint32_t)pAllocateInfo->pSetLayouts[i];
 		VkResult vr = icd_exec(device->instance, &req, sizeof(req), NULL, 0, NULL);
-		if (vr != VK_SUCCESS)
+		if (vr != VK_SUCCESS) {
+			memset(pDescriptorSets, 0,
+				(size_t)pAllocateInfo->descriptorSetCount * sizeof(VkDescriptorSet));
 			return vr;
+		}
 		pDescriptorSets[i] = (VkDescriptorSet)id;
 	}
 	return VK_SUCCESS;
@@ -1330,6 +1360,8 @@ vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
 	if (device == NULL || pCreateInfos == NULL || pPipelines == NULL)
 		return VK_ERROR_INITIALIZATION_FAILED;
 
+	memset(pPipelines, 0, (size_t)createInfoCount * sizeof(VkPipeline));
+	VkResult fail_vr = VK_ERROR_INITIALIZATION_FAILED;
 	for (uint32_t n = 0; n < createInfoCount; n++) {
 		const VkGraphicsPipelineCreateInfo *ci = &pCreateInfos[n];
 		uint32_t id = icd_alloc_id(device);
@@ -1342,7 +1374,7 @@ vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
 		req.render_pass_id = (uint32_t)ci->renderPass;
 
 		if (ci->stageCount > 0 && ci->pStages == NULL)
-			return VK_ERROR_INITIALIZATION_FAILED;
+			goto fail_gpipe;
 		for (uint32_t s = 0; s < ci->stageCount; s++) {
 			if (ci->pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT)
 				req.vert_shader_id = (uint32_t)ci->pStages[s].module;
@@ -1377,7 +1409,7 @@ vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
 					req.viewport_min_depth = ci->pViewportState->pViewports[0].minDepth;
 					req.viewport_max_depth = ci->pViewportState->pViewports[0].maxDepth;
 				} else if (!req.dynamic_viewport) {
-					return VK_ERROR_INITIALIZATION_FAILED;
+					goto fail_gpipe;
 				}
 			}
 			if (ci->pViewportState->scissorCount > 0) {
@@ -1387,7 +1419,7 @@ vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
 					req.scissor_w = ci->pViewportState->pScissors[0].extent.width;
 					req.scissor_h = ci->pViewportState->pScissors[0].extent.height;
 				} else if (!req.dynamic_scissor) {
-					return VK_ERROR_INITIALIZATION_FAILED;
+					goto fail_gpipe;
 				}
 			}
 		}
@@ -1398,7 +1430,7 @@ vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
 			    req.vertex_attr_count > RVK_MAX_VERTEX_ATTRS ||
 			    (req.vertex_binding_count > 0 && ci->pVertexInputState->pVertexBindingDescriptions == NULL) ||
 			    (req.vertex_attr_count > 0 && ci->pVertexInputState->pVertexAttributeDescriptions == NULL))
-				return VK_ERROR_INITIALIZATION_FAILED;
+				goto fail_gpipe;
 			for (uint32_t i = 0; i < req.vertex_binding_count; i++) {
 				req.vertex_bindings[i].binding = ci->pVertexInputState->pVertexBindingDescriptions[i].binding;
 				req.vertex_bindings[i].stride = ci->pVertexInputState->pVertexBindingDescriptions[i].stride;
@@ -1413,11 +1445,22 @@ vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
 		}
 
 		VkResult vr = icd_exec(device->instance, &req, sizeof(req), NULL, 0, NULL);
-		if (vr != VK_SUCCESS)
-			return vr;
+		if (vr != VK_SUCCESS) {
+			fail_vr = vr;
+			goto fail_gpipe;
+		}
 		pPipelines[n] = (VkPipeline)id;
 	}
 	return VK_SUCCESS;
+
+fail_gpipe:
+	for (uint32_t k = 0; k < createInfoCount; k++) {
+		if (pPipelines[k] != 0) {
+			vkDestroyPipeline(device, pPipelines[k], pAllocator);
+			pPipelines[k] = 0;
+		}
+	}
+	return fail_vr;
 }
 
 VkResult
@@ -1429,6 +1472,7 @@ vkCreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache,
 	(void)pAllocator;
 	if (device == NULL || pCreateInfos == NULL || pPipelines == NULL)
 		return VK_ERROR_INITIALIZATION_FAILED;
+	memset(pPipelines, 0, (size_t)createInfoCount * sizeof(VkPipeline));
 	for (uint32_t n = 0; n < createInfoCount; n++) {
 		uint32_t id = icd_alloc_id(device);
 		struct rvk_req_create_compute_pipe req;
@@ -1441,8 +1485,15 @@ vkCreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache,
 		snprintf(req.entry_name, sizeof(req.entry_name), "%s",
 			pCreateInfos[n].stage.pName ? pCreateInfos[n].stage.pName : "main");
 		VkResult vr = icd_exec(device->instance, &req, sizeof(req), NULL, 0, NULL);
-		if (vr != VK_SUCCESS)
+		if (vr != VK_SUCCESS) {
+			for (uint32_t k = 0; k < n; k++) {
+				if (pPipelines[k] != 0) {
+					vkDestroyPipeline(device, pPipelines[k], pAllocator);
+					pPipelines[k] = 0;
+				}
+			}
 			return vr;
+		}
 		pPipelines[n] = (VkPipeline)id;
 	}
 	return VK_SUCCESS;

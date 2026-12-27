@@ -32,6 +32,7 @@
 #include <OS.h>
 #endif
 
+#define VENUS_NO_LEGACY_RING_BIND 1
 #include <graphics/venus/venus_client.h>
 #include <graphics/venus/venus_ring.h>
 
@@ -188,14 +189,21 @@ venus_alloc_request_id(struct venus_client *c)
 static uint32_t
 venus_alloc_ctx_id(struct venus_client *c)
 {
-	return ++c->next_ctx_id;
+	uint32_t id = ++c->next_ctx_id;
+	if (id == 0)
+		id = ++c->next_ctx_id;
+	return id;
 }
 
 
 static uint32_t
 venus_alloc_resource_id(struct venus_client *c)
 {
-	return ++c->next_resource_id;
+	uint32_t id = (c->next_resource_id + 1U) & 0x00FFFFFFU;
+	if (id == 0)
+		id = 1U;
+	c->next_resource_id = id;
+	return id;
 }
 
 
@@ -755,6 +763,7 @@ venus_client_connect_ex(const char *socket_path, const char *client_name,
 				goto fail;
 			}
 			if (!venus_active_area_register((area_id)rsp.area_id)) {
+				delete_area((area_id)rsp.area_id);
 				rc = VENUS_ERR_INVALID;
 				goto fail;
 			}
@@ -779,7 +788,11 @@ venus_client_connect_ex(const char *socket_path, const char *client_name,
 				rc = VENUS_ERR_INVALID;
 				goto fail;
 			}
-			(void)venus_active_area_register(cloned);
+			if (!venus_active_area_register(cloned)) {
+				delete_area(cloned);
+				rc = VENUS_ERR_NOMEM;
+				goto fail;
+			}
 			c->cloned_area = cloned;
 			c->shm_base = addr_ptr;
 		}
@@ -1226,9 +1239,13 @@ venus_client_blob_create_with_id(struct venus_client *c, uint32_t ctx_id,
 #endif
 		}
 		if (host_buf != NULL) {
-			res_id = (requested_res_id != 0)
-				? requested_res_id
-				: venus_alloc_resource_id(c);
+			if (requested_res_id != 0) {
+				res_id = requested_res_id;
+				if (res_id <= 0x00FFFFFFU && res_id > c->next_resource_id)
+					c->next_resource_id = res_id;
+			} else {
+				res_id = venus_alloc_resource_id(c);
+			}
 
 			memset(&hdr, 0, sizeof(hdr));
 			hdr.opcode = VENUS_CMD_BLOB_CREATE;
@@ -1283,9 +1300,13 @@ venus_client_blob_create_with_id(struct venus_client *c, uint32_t ctx_id,
 		return rc;
 	}
 
-	res_id = (requested_res_id != 0)
-		? requested_res_id
-		: venus_alloc_resource_id(c);
+	if (requested_res_id != 0) {
+		res_id = requested_res_id;
+		if (res_id <= 0x00FFFFFFU && res_id > c->next_resource_id)
+			c->next_resource_id = res_id;
+	} else {
+		res_id = venus_alloc_resource_id(c);
+	}
 	memset((uint8_t *)c->shm_base + shm_offset, 0, (size_t)aligned_size);
 
 	memset(&hdr, 0, sizeof(hdr));
@@ -1668,12 +1689,13 @@ venus_client_submit_cs(struct venus_client *c, uint32_t ctx_id,
 
 	if (cs_size > 0) {
 		if (cs_blob != NULL) {
-			if (cs_offset + cs_size < cs_offset ||
-			    cs_offset + cs_size > cs_blob->size)
+			if (cs_blob->shm_offset == 0 ||
+			    cs_offset > cs_blob->size ||
+			    cs_size > cs_blob->size - cs_offset)
 				return VENUS_ERR_INVALID;
 		} else {
 			if (inline_data == NULL ||
-			    cs_size + sizeof(cmd) > VENUS_MAX_MSG_PAYLOAD)
+			    cs_size > VENUS_MAX_MSG_PAYLOAD - (uint32_t)sizeof(cmd))
 				return VENUS_ERR_MSGSIZE;
 			extra = inline_data;
 			extra_len = cs_size;
@@ -1681,8 +1703,11 @@ venus_client_submit_cs(struct venus_client *c, uint32_t ctx_id,
 	}
 
 	venus_client_lock(c);
-	if (out_fence_id != NULL)
+	if (out_fence_id != NULL) {
 		fence_id = ++c->next_fence_id;
+		if (fence_id == 0)
+			fence_id = ++c->next_fence_id;
+	}
 
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.opcode = VENUS_CMD_SUBMIT_CS;
@@ -2342,6 +2367,8 @@ venus_double_to_drm_ctm(double val)
 {
 	/* Linux DRM S31.32 sign-magnitude format: bit 63 = sign, bits 62..0 = |val| * 2^32 */
 	bool neg = (val < 0.0);
+	if (isnan(val))
+		return 0;
 	double mag = neg ? -val : val;
 	if (mag > 2147483647.0)
 		mag = 2147483647.0;
@@ -2477,6 +2504,52 @@ venus_client_video_decode(struct venus_client *c,
 			rc = VENUS_ERR_PROTO;
 	}
 	venus_client_unlock(c);
+
+	if (rc == 0) {
+		if (out_rsp->decode_status > VENUS_VIDEO_STATUS_EOF) {
+			rc = VENUS_ERR_PROTO;
+		} else if (out_rsp->decode_status == VENUS_VIDEO_STATUS_FRAME_READY) {
+			bool ok = (out_rsp->width > 0 &&
+				out_rsp->width <= VENUS_VIDEO_MAX_DIMENSION &&
+				out_rsp->height > 0 &&
+				out_rsp->height <= VENUS_VIDEO_MAX_DIMENSION);
+			if (ok && (cmd->out_shm_size > 0 || out_rsp->frame_bytes > 0)) {
+				if (out_rsp->frame_bytes > cmd->out_shm_size)
+					ok = false;
+				if (ok && out_rsp->out_pixfmt == VENUS_VIDEO_PIXFMT_NV12) {
+					uint64_t y_sz = (uint64_t)out_rsp->stride *
+						(uint64_t)out_rsp->height;
+					uint64_t uv_min_stride = ((uint64_t)out_rsp->width + 1ULL) & ~1ULL;
+					uint64_t uv_h = ((uint64_t)out_rsp->height + 1ULL) / 2ULL;
+					uint64_t uv_sz = (uint64_t)out_rsp->uv_stride * uv_h;
+					if (out_rsp->stride < out_rsp->width ||
+					    (uint64_t)out_rsp->uv_stride < uv_min_stride ||
+					    y_sz > cmd->out_shm_size ||
+					    out_rsp->uv_offset < y_sz ||
+					    out_rsp->uv_offset > cmd->out_shm_size ||
+					    uv_sz > cmd->out_shm_size - out_rsp->uv_offset)
+						ok = false;
+				} else if (ok && out_rsp->out_pixfmt == VENUS_VIDEO_PIXFMT_BGRA32) {
+					uint64_t min_stride = (uint64_t)out_rsp->width * 4ULL;
+					uint64_t sz = (uint64_t)out_rsp->stride *
+						(uint64_t)out_rsp->height;
+					if ((uint64_t)out_rsp->stride < min_stride ||
+					    sz > cmd->out_shm_size)
+						ok = false;
+				} else {
+					ok = false;
+				}
+			} else if (ok) {
+				if ((cmd->flags & VENUS_VIDEO_DECODE_FLAG_EXPORT_SCANOUT) == 0 ||
+				    out_rsp->scanout_token == 0 || out_rsp->frame_bytes != 0)
+					ok = false;
+			}
+			if (!ok)
+				rc = VENUS_ERR_PROTO;
+		}
+	}
+	if (rc != 0)
+		memset(out_rsp, 0, sizeof(*out_rsp));
 	return rc;
 }
 

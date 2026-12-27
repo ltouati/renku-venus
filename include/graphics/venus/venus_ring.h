@@ -668,6 +668,14 @@ venus_ring_push_iov(struct venus_ring_view *ring,
 	uint32_t head, tail, used;
 	struct venus_msg_header hdr;
 
+	if (ring == NULL || msg == NULL || ring->buf == NULL ||
+	    ring->head == NULL || ring->tail == NULL ||
+	    !venus_is_power_of_two(ring->capacity))
+		return VENUS_ERR_INVALID;
+	if ((payload_len > 0 && payload == NULL) ||
+	    (extra_len > 0 && extra == NULL))
+		return VENUS_ERR_INVALID;
+
 	if (total_payload < payload_len || total_payload > VENUS_MAX_MSG_PAYLOAD)
 		return VENUS_ERR_MSGSIZE;
 
@@ -705,7 +713,8 @@ venus_ring_push_iov(struct venus_ring_view *ring,
 	venus_atomic_fence_seq();
 
 	if (need_notify != NULL)
-		*need_notify = (venus_atomic_load_acq(ring->peer_waiting) != 0);
+		*need_notify = (ring->peer_waiting != NULL &&
+			venus_atomic_load_acq(ring->peer_waiting) != 0);
 
 	return 0;
 }
@@ -732,7 +741,9 @@ venus_ring_peek_header(const struct venus_ring_view *ring,
 	uint32_t raw_size, framed_size;
 	struct venus_msg_header hdr;
 
-	if (ring == NULL || msg_out == NULL || !venus_is_power_of_two(ring->capacity))
+	if (ring == NULL || msg_out == NULL || ring->buf == NULL ||
+	    ring->head == NULL || ring->tail == NULL ||
+	    !venus_is_power_of_two(ring->capacity))
 		return VENUS_ERR_INVALID;
 
 	tail = venus_atomic_load_rlx(ring->tail);
@@ -772,7 +783,9 @@ venus_ring_pop(struct venus_ring_view *ring,
 	uint32_t raw_size, framed_size;
 	struct venus_msg_header hdr;
 
-	if (ring == NULL || msg_out == NULL || !venus_is_power_of_two(ring->capacity))
+	if (ring == NULL || msg_out == NULL || ring->buf == NULL ||
+	    ring->head == NULL || ring->tail == NULL ||
+	    !venus_is_power_of_two(ring->capacity))
 		return VENUS_ERR_INVALID;
 
 	tail = venus_atomic_load_rlx(ring->tail);

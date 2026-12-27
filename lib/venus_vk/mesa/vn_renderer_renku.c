@@ -257,8 +257,11 @@ renku_submit_batch_locked(struct renku_renderer *renku,
 			renku->has_scratch_cs = true;
 		}
 		memcpy(renku->scratch_cs.mmap_ptr, batch->cs_data, batch->cs_size);
+		/* Always wait for reply on scratch_cs so the guest finishes
+		 * reading the shared scratch buffer before the next oversized
+		 * submission can overwrite it in place. */
 		rc = renku_vn_winsys_submit(renku->ws, &renku->scratch_cs, 0,
-			NULL, (uint32_t)batch->cs_size, batch->ring_idx, wait_reply,
+			NULL, (uint32_t)batch->cs_size, batch->ring_idx, true,
 			want_fence ? &fence_id : NULL);
 	}
 
@@ -647,6 +650,9 @@ renku_shmem_create(struct vn_renderer *renderer, size_t size)
 				false, &barrier_fence) == 0 && barrier_fence != 0) {
 			(void)renku_vn_winsys_wait_fence(renku->ws, barrier_fence, 5000);
 		}
+	} else if (rc == 0) {
+		renku_vn_winsys_shmem_destroy(renku->ws, &shmem->rshmem);
+		rc = -1;
 	}
 	mtx_unlock(&renku->lock);
 
@@ -727,6 +733,8 @@ renku_wait(struct vn_renderer *renderer, const struct vn_renderer_wait *wait)
 				rc = VENUS_ERR_TIMEDOUT;
 				break;
 			}
+			uint64_t awaited_fence = fence;
+			uint64_t awaited_val = sync->pending_value;
 			uint32_t chunk_ms = kWaitChunkMs;
 			if (!infinite) {
 				uint64_t now = renku_now_ms();
@@ -749,22 +757,30 @@ renku_wait(struct vn_renderer *renderer, const struct vn_renderer_wait *wait)
 				sched_yield();
 			mtx_lock(&renku->lock);
 
+			if (rc == 0) {
+				if (awaited_val > sync->value)
+					sync->value = awaited_val;
+				if (sync->pending_fence == awaited_fence)
+					sync->pending_fence = 0;
+				if (sync->value >= target)
+					break;
+				if (!infinite && renku_now_ms() >= deadline_ms) {
+					rc = VENUS_ERR_TIMEDOUT;
+					break;
+				}
+				continue;
+			}
 			if (rc != VENUS_ERR_TIMEDOUT)
 				break;
 			if (!infinite && renku_now_ms() >= deadline_ms)
 				break;
 		}
 
-		if (rc == 0) {
-			if (sync->pending_value > sync->value)
-				sync->value = sync->pending_value;
-			sync->pending_fence = 0;
-			if (sync->value >= target) {
-				any_ready = true;
-				if (wait->wait_any)
-					break;
-			}
-		} else if (rc == VENUS_ERR_TIMEDOUT) {
+		if (rc == 0 && sync->value >= target) {
+			any_ready = true;
+			if (wait->wait_any)
+				break;
+		} else if (rc == 0 || rc == VENUS_ERR_TIMEDOUT) {
 			if (!wait->wait_any) {
 				mtx_unlock(&renku->lock);
 				return VK_TIMEOUT;

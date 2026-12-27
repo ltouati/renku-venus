@@ -173,14 +173,16 @@ venus_underlay_build_slices(const struct venus_underlay_rect* in_rects,
 			struct venus_underlay_rect* dst = &out_slices[count - 1U];
 			uint32_t x0 = dst->x < in_rects[i].x ? dst->x : in_rects[i].x;
 			uint32_t y0 = dst->y < in_rects[i].y ? dst->y : in_rects[i].y;
-			uint32_t x1_a = dst->x + dst->w;
-			uint32_t x1_b = in_rects[i].x + in_rects[i].w;
-			uint32_t y1_a = dst->y + dst->h;
-			uint32_t y1_b = in_rects[i].y + in_rects[i].h;
+			uint64_t x1_a = (uint64_t)dst->x + (uint64_t)dst->w;
+			uint64_t x1_b = (uint64_t)in_rects[i].x + (uint64_t)in_rects[i].w;
+			uint64_t y1_a = (uint64_t)dst->y + (uint64_t)dst->h;
+			uint64_t y1_b = (uint64_t)in_rects[i].y + (uint64_t)in_rects[i].h;
+			uint64_t mw = (x1_a > x1_b ? x1_a : x1_b) - (uint64_t)x0;
+			uint64_t mh = (y1_a > y1_b ? y1_a : y1_b) - (uint64_t)y0;
 			dst->x = x0;
 			dst->y = y0;
-			dst->w = (x1_a > x1_b ? x1_a : x1_b) - x0;
-			dst->h = (y1_a > y1_b ? y1_a : y1_b) - y0;
+			dst->w = mw > UINT32_MAX ? UINT32_MAX : (uint32_t)mw;
+			dst->h = mh > UINT32_MAX ? UINT32_MAX : (uint32_t)mh;
 		}
 	}
 
@@ -197,14 +199,20 @@ venus_underlay_build_slices(const struct venus_underlay_rect* in_rects,
 						? out_slices[i].x : out_slices[j].x;
 					uint32_t y0 = out_slices[i].y < out_slices[j].y
 						? out_slices[i].y : out_slices[j].y;
-					uint32_t x1_a = out_slices[i].x + out_slices[i].w;
-					uint32_t x1_b = out_slices[j].x + out_slices[j].w;
-					uint32_t y1_a = out_slices[i].y + out_slices[i].h;
-					uint32_t y1_b = out_slices[j].y + out_slices[j].h;
+					uint64_t x1_a = (uint64_t)out_slices[i].x +
+						(uint64_t)out_slices[i].w;
+					uint64_t x1_b = (uint64_t)out_slices[j].x +
+						(uint64_t)out_slices[j].w;
+					uint64_t y1_a = (uint64_t)out_slices[i].y +
+						(uint64_t)out_slices[i].h;
+					uint64_t y1_b = (uint64_t)out_slices[j].y +
+						(uint64_t)out_slices[j].h;
+					uint64_t mw = (x1_a > x1_b ? x1_a : x1_b) - (uint64_t)x0;
+					uint64_t mh = (y1_a > y1_b ? y1_a : y1_b) - (uint64_t)y0;
 					out_slices[i].x = x0;
 					out_slices[i].y = y0;
-					out_slices[i].w = (x1_a > x1_b ? x1_a : x1_b) - x0;
-					out_slices[i].h = (y1_a > y1_b ? y1_a : y1_b) - y0;
+					out_slices[i].w = mw > UINT32_MAX ? UINT32_MAX : (uint32_t)mw;
+					out_slices[i].h = mh > UINT32_MAX ? UINT32_MAX : (uint32_t)mh;
 					out_slices[j] = out_slices[count - 1U];
 					count--;
 					merged = true;

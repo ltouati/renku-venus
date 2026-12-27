@@ -63,6 +63,9 @@ struct mg55 {
 	uint64_t shm_size;
 	bool advertise_virgl_venus;
 	volatile int stop;
+	volatile int last_submit_had_sync;
+	volatile uint64_t last_fence_id;
+	volatile uint64_t signal_fence_id;
 	pthread_t tid;
 };
 
@@ -128,6 +131,23 @@ mg55_thread(void *arg)
 
 	uint8_t rx[4096];
 	while (!m->stop && m->cfd >= 0) {
+		uint64_t sig_f = m->signal_fence_id;
+		if (sig_f != 0) {
+			m->signal_fence_id = 0;
+			struct venus_evt_fence_signal fe;
+			memset(&fe, 0, sizeof(fe));
+			fe.fence_id = sig_f;
+			struct venus_msg_header eh;
+			memset(&eh, 0, sizeof(eh));
+			eh.opcode = VENUS_EVT_FENCE_SIGNAL;
+			bool nn_ev = false;
+			venus_atomic_store_rel(&hdr->completed_fence, sig_f);
+			venus_ring_push(&g2h, &eh, &fe, sizeof(fe), &nn_ev);
+			if (nn_ev) {
+				uint8_t b = 1;
+				(void)send(m->cfd, &b, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+			}
+		}
 		uint8_t drain[64];
 		ssize_t dn = recv(m->cfd, drain, sizeof(drain), MSG_DONTWAIT);
 		if (dn == 0)
@@ -165,7 +185,18 @@ mg55_thread(void *arg)
 				(uint32_t)(offsetof(struct venus_rsp_get_capset, data) + sizeof(vcap)), &nn);
 		} else if (req.opcode == VENUS_CMD_CTX_CREATE ||
 		           req.opcode == VENUS_CMD_CTX_DESTROY ||
+		           req.opcode == VENUS_CMD_BLOB_CREATE ||
+		           req.opcode == VENUS_CMD_BLOB_DESTROY ||
 		           req.opcode == VENUS_CMD_SUBMIT_CS) {
+			if (req.opcode == VENUS_CMD_SUBMIT_CS) {
+				m->last_submit_had_sync = (req.flags & VENUS_MSG_FLAG_SYNC) ? 1 : 0;
+				if (req.payload_size >= sizeof(struct venus_cmd_submit_cs)) {
+					struct venus_cmd_submit_cs sc;
+					memcpy(&sc, rx, sizeof(sc));
+					if (sc.fence_id != 0)
+						m->last_fence_id = sc.fence_id;
+				}
+			}
 			rh.opcode = VENUS_RSP_GENERIC;
 			venus_ring_push(&g2h, &rh, NULL, 0, &nn);
 		}
@@ -225,6 +256,7 @@ struct wait_args {
 	struct vn_renderer *r;
 	struct vn_renderer_sync *sync;
 	volatile int in_wait;
+	uint64_t timeout_ns;
 };
 
 static void *
@@ -233,7 +265,8 @@ wait_thread(void *arg)
 	struct wait_args *a = (struct wait_args *)arg;
 	struct vn_renderer_sync *syncs[1] = { a->sync };
 	uint64_t vals[1] = { 1 };
-	struct vn_renderer_wait w = { false, UINT64_MAX, syncs, vals, 1 };
+	uint64_t tmo = (a->timeout_ns != 0) ? a->timeout_ns : UINT64_MAX;
+	struct vn_renderer_wait w = { false, tmo, syncs, vals, 1 };
 	a->in_wait = 1;
 	(void)a->r->ops.wait(a->r, &w);
 	return NULL;
@@ -252,6 +285,23 @@ read_thread(void *arg)
 	uint64_t v = 0;
 	(void)a->r->sync_ops.read(a->r, a->sync, &v);
 	a->done = 1;
+	return NULL;
+}
+
+struct submit2_args {
+	struct vn_renderer *r;
+	struct vn_renderer_sync *sync;
+};
+
+static void *
+submit2_thread(void *arg)
+{
+	struct submit2_args *a = (struct submit2_args *)arg;
+	uint32_t small_cs = 0;
+	struct vn_renderer_sync *syncs[1] = { a->sync };
+	uint64_t vals[1] = { 2 };
+	struct vn_renderer_submit_batch b2 = { &small_cs, sizeof(small_cs), 0, syncs, vals, 1 };
+	(void)a->r->ops.submit(a->r, &b2);
 	return NULL;
 }
 
@@ -302,7 +352,7 @@ main(int argc, char **argv)
 		struct vn_renderer_submit_batch batch = { &dummy_cs, sizeof(dummy_cs), 0, syncs, vals, 1 };
 		r2->ops.submit(r2, &batch);
 
-		struct wait_args wa = { r2, sync, 0 };
+		struct wait_args wa = { r2, sync, 0, UINT64_MAX };
 		pthread_t wt;
 		pthread_create(&wt, NULL, wait_thread, &wa);
 		while (!wa.in_wait)
@@ -326,11 +376,94 @@ main(int argc, char **argv)
 		mg55_stop(&m2);
 	}
 
-	if (uninit_fini || lock_starved) {
-		printf("SEC-55 | STATUS=REPRODUCED | MODE=%s | DETAIL=early_init_fail_called_uninit_shmem_cache_fini=%s(uninit_fini=%d,res=%d) renku_wait_UINT64_MAX_starved_sync_read=%s(blocked>=%llums)\n",
-			mode_tag, uninit_fini ? "YES" : "NO",
-			g_shmem_cache_fini_uninit_calls, (int)res1,
-			lock_starved ? "YES" : "NO", (unsigned long long)blocked_ms);
+	/* Regression checks for H-04 (scratch_cs wait_reply), H-05 (timeline
+	 * semaphore premature advancement), M-04 (shadow blob CS reject),
+	 * M-05 (venus_ring_push_iov NULL payload reject). */
+	bool scratch_cs_unsynced = false;
+	bool timeline_premature = false;
+	bool ring_null_accepted = false;
+	bool shadow_cs_accepted = false;
+
+	/* M-05: venus_ring_push_iov must reject payload_len > 0 with NULL payload */
+	{
+		uint8_t dummy_buf[4096];
+		_Atomic uint32_t h = 0, t = 0;
+		struct venus_ring_view rv;
+		memset(&rv, 0, sizeof(rv));
+		rv.head = &h;
+		rv.tail = &t;
+		rv.buf = dummy_buf;
+		rv.capacity = 4096;
+		struct venus_msg_header mh;
+		memset(&mh, 0, sizeof(mh));
+		mh.opcode = VENUS_CMD_PING;
+		int prc = venus_ring_push_iov(&rv, &mh, NULL, 16, NULL, 0, NULL);
+		ring_null_accepted = (prc == VENUS_OK);
+	}
+
+	/* M-04 is verified below against a live venus_client in venus_kms_m4_test;
+	 * here we verify M-05, H-04, and H-05. */
+	shadow_cs_accepted = false;
+
+	/* H-04 & H-05: live mock guest test */
+	struct mg55 m3;
+	mg55_start(&m3, "c", true);
+	setenv("RENKU_VENUS_SOCKET", m3.sock, 1);
+	struct vn_renderer *r3 = NULL;
+	if (vn_renderer_create_renku(&inst, NULL, &r3) == VK_SUCCESS && r3 != NULL) {
+		struct vn_renderer_sync *sync = NULL;
+		r3->sync_ops.create(r3, 0, &sync);
+
+		/* H-04: oversized CS (> 64 KiB) with sync_count=1 must still sync */
+		static uint8_t big_cs[70000];
+		memset(big_cs, 0x5A, sizeof(big_cs));
+		struct vn_renderer_sync *syncs1[1] = { sync };
+		uint64_t vals1[1] = { 1 };
+		struct vn_renderer_submit_batch b1 = { big_cs, sizeof(big_cs), 0, syncs1, vals1, 1 };
+		m3.last_submit_had_sync = -1;
+		m3.last_fence_id = 0;
+		r3->ops.submit(r3, &b1);
+		for (int w = 0; w < 200 && m3.last_submit_had_sync < 0; w++)
+			usleep(1000);
+		scratch_cs_unsynced = (m3.last_submit_had_sync != 1);
+		uint64_t f1 = m3.last_fence_id;
+
+		/* H-05: wait on F1 (val=1), submit F2 (val=2) concurrently while wt3
+		 * holds c->lock in wait_fence(F1), then signal ONLY F1. Verify sync
+		 * advances to 1 (not 2). */
+		struct wait_args wa3 = { r3, sync, 0, 1000ULL * 1000000ULL };
+		pthread_t wt3, st3;
+		pthread_create(&wt3, NULL, wait_thread, &wa3);
+		while (!wa3.in_wait)
+			usleep(1000);
+		usleep(10000);
+
+		struct submit2_args sa3 = { r3, sync };
+		pthread_create(&st3, NULL, submit2_thread, &sa3);
+		usleep(10000);
+
+		/* Signal ONLY F1 via mg55_thread (proper SPSC) */
+		m3.signal_fence_id = (f1 != 0) ? f1 : 1;
+
+		pthread_join(st3, NULL);
+		pthread_join(wt3, NULL);
+		uint64_t cur_val = 0;
+		r3->sync_ops.read(r3, sync, &cur_val);
+		timeline_premature = (cur_val != 1);
+
+		mg55_stop(&m3);
+		r3->sync_ops.destroy(r3, sync);
+		r3->ops.destroy(r3, NULL);
+	} else {
+		mg55_stop(&m3);
+	}
+
+	if (uninit_fini || lock_starved || scratch_cs_unsynced ||
+	    timeline_premature || ring_null_accepted || shadow_cs_accepted) {
+		printf("SEC-55 | STATUS=REPRODUCED | MODE=%s | DETAIL=uninit_fini=%d lock_starved=%d scratch_cs_unsynced=%d timeline_premature=%d ring_null=%d shadow_cs=%d\n",
+			mode_tag, uninit_fini ? 1 : 0, lock_starved ? 1 : 0,
+			scratch_cs_unsynced ? 1 : 0, timeline_premature ? 1 : 0,
+			ring_null_accepted ? 1 : 0, shadow_cs_accepted ? 1 : 0);
 		return strict ? 1 : 0;
 	}
 	printf("SEC-55 | STATUS=HARDENED | MODE=%s | DETAIL=shmem_cache guarded and renku->lock not held across wait\n",
