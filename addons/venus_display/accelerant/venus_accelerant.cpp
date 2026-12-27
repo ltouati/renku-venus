@@ -462,8 +462,7 @@ try_reconnect_ipc_locked(struct venus_accelerant_state* st)
 /* Acquires ipc_lock (and briefly state_lock); never holds state_lock across IPC. */
 static void
 present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
-	uint32_t dw, uint32_t dh, uint32_t displayPage, bool overlayOnly,
-	const struct venus_kms_overlay_rect* overlays, uint32_t overlayCount)
+	uint32_t dw, uint32_t dh, bool overlayOnly, bool includeOverlays)
 {
 	pthread_mutex_lock(&st->ipc_lock);
 	if (st->client == NULL) {
@@ -485,7 +484,11 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 		pthread_mutex_unlock(&st->ipc_lock);
 		return;
 	}
-	uint32_t pageIdx = (displayPage < st->page_count) ? displayPage : 0U;
+	/* Snapshot display_page, geometry, and overlays together AFTER acquiring
+	 * ipc_lock so concurrent page flips or venus_commit_layers() never skew
+	 * against each other or get rolled back by a stale pre-ipc_lock copy. */
+	uint32_t pageIdx = (st->display_page < st->page_count)
+		? st->display_page : 0U;
 	uint64_t pageBytes = (uint64_t)st->stride * (uint64_t)st->height;
 	uint64_t pageOffset = (uint64_t)pageIdx * pageBytes;
 	cmd.output_id = st->output_index;
@@ -503,29 +506,55 @@ present_once(struct venus_accelerant_state* st, uint32_t dx, uint32_t dy,
 	cmd.dirty_h = dh;
 	cmd.frame_seq = ++st->frame_seq;
 	refresh_mhz = st->refresh_mhz;
-	copy_fb = st->needs_fb_copy && !overlayOnly;
+
+	bool effOverlayOnly = false;
+	if (includeOverlays) {
+		st->overlays_dirty = false;
+		uint32_t ovCount = st->overlay_count;
+		if (ovCount > VENUS_KMS_MAX_OVERLAYS)
+			ovCount = VENUS_KMS_MAX_OVERLAYS;
+		if (ovCount > 0) {
+			cmd.overlay_count = ovCount;
+			memcpy(cmd.overlays, st->overlays,
+				ovCount * sizeof(struct venus_kms_overlay_rect));
+			cmd.flags |= venus_present_overlay_flags(cmd.overlays,
+				cmd.overlay_count, overlayOnly, &effOverlayOnly);
+		} else if (overlayOnly) {
+			/* Overlays cleared while waiting on ipc_lock: perform a full
+			 * desktop upload instead of presenting an empty (0,0,0,0) rect. */
+			cmd.dirty_x = 0;
+			cmd.dirty_y = 0;
+			cmd.dirty_w = st->width;
+			cmd.dirty_h = st->height;
+		}
+	}
+
+	if (!effOverlayOnly) {
+		if (cmd.dirty_x >= st->width || cmd.dirty_y >= st->height
+			|| cmd.dirty_w == 0 || cmd.dirty_h == 0) {
+			cmd.dirty_x = 0;
+			cmd.dirty_y = 0;
+			cmd.dirty_w = st->width;
+			cmd.dirty_h = st->height;
+		} else {
+			if (cmd.dirty_w > st->width - cmd.dirty_x)
+				cmd.dirty_w = st->width - cmd.dirty_x;
+			if (cmd.dirty_h > st->height - cmd.dirty_y)
+				cmd.dirty_h = st->height - cmd.dirty_y;
+		}
+	}
+
+	copy_fb = st->needs_fb_copy && !effOverlayOnly;
 	fb_src = (st->fb_backing_ptr != NULL)
 		? ((uint8_t*)st->fb_backing_ptr + pageOffset) : NULL;
 	fb_dst = (st->desktop_host_ptr != NULL)
 		? ((uint8_t*)st->desktop_host_ptr + pageOffset) : NULL;
 	pthread_mutex_unlock(&st->state_lock);
 
-	if (overlays != NULL && overlayCount > 0) {
-		if (overlayCount > VENUS_KMS_MAX_OVERLAYS)
-			overlayCount = VENUS_KMS_MAX_OVERLAYS;
-		cmd.overlay_count = overlayCount;
-		memcpy(cmd.overlays, overlays,
-			overlayCount * sizeof(struct venus_kms_overlay_rect));
-		if (venus_layers_have_underlay(cmd.overlays, cmd.overlay_count))
-			cmd.flags |= VENUS_KMS_PRESENT_DESKTOP_UNDERLAY;
-		if (overlayOnly)
-			cmd.flags |= VENUS_KMS_PRESENT_OVERLAY_ONLY;
-	}
-
 	if (copy_fb) {
 		(void)venus_copy_fb_dirty_rect(fb_dst, fb_src,
 			cmd.desktop_width, cmd.desktop_height, cmd.desktop_stride,
-			dx, dy, dw, dh);
+			cmd.dirty_x, cmd.dirty_y, cmd.dirty_w, cmd.dirty_h);
 	}
 
 	struct venus_rsp_kms_present_frame rsp;
@@ -616,24 +645,13 @@ present_thread_entry(void* arg)
 			break;
 
 		uint32_t dx = 0, dy = 0, dw = 0, dh = 0;
-		uint32_t displayPageSnapshot = 0;
 		bool overlayOnly = false;
 		bool shouldPresent = false;
-		struct venus_kms_overlay_rect overlaysSnapshot[VENUS_KMS_MAX_OVERLAYS];
-		uint32_t overlayCountSnapshot = 0;
 		pthread_mutex_lock(&st->state_lock);
 		if (!st->suspended && venus_damage_consume_for_present(&st->damage,
 				st->overlays_dirty, st->overlay_count > 0,
 				&dx, &dy, &dw, &dh, &overlayOnly)) {
 			st->overlays_dirty = false;
-			displayPageSnapshot = st->display_page;
-			overlayCountSnapshot = st->overlay_count;
-			if (overlayCountSnapshot > VENUS_KMS_MAX_OVERLAYS)
-				overlayCountSnapshot = VENUS_KMS_MAX_OVERLAYS;
-			if (overlayCountSnapshot > 0) {
-				memcpy(overlaysSnapshot, st->overlays,
-					overlayCountSnapshot * sizeof(struct venus_kms_overlay_rect));
-			}
 			shouldPresent = true;
 		} else if (!st->suspended && st->reconnect.disconnected
 				&& system_time() >= st->reconnect.next_retry_us) {
@@ -642,14 +660,12 @@ present_thread_entry(void* arg)
 			dy = 0;
 			dw = st->width;
 			dh = st->height;
-			displayPageSnapshot = st->display_page;
 			shouldPresent = true;
 		}
 		pthread_mutex_unlock(&st->state_lock);
 
 		if (shouldPresent) {
-			present_once(st, dx, dy, dw, dh, displayPageSnapshot, overlayOnly,
-				overlaysSnapshot, overlayCountSnapshot);
+			present_once(st, dx, dy, dw, dh, overlayOnly, true);
 		} else {
 			/*
 			 * On an idle desktop (zero 2D/overlay damage), probe the control
@@ -658,7 +674,6 @@ present_thread_entry(void* arg)
 			 */
 			bool deadPipe = false;
 			uint32_t w = 0, h = 0;
-			uint32_t pageSnap = 0;
 			pthread_mutex_lock(&st->ipc_lock);
 			if (st->client != NULL) {
 				pthread_mutex_lock(&st->state_lock);
@@ -667,7 +682,6 @@ present_thread_entry(void* arg)
 				uint64_t lastSeq = st->last_hotplug_seq;
 				w = st->width;
 				h = st->height;
-				pageSnap = st->display_page;
 				pthread_mutex_unlock(&st->state_lock);
 				if (!suspended && !disconnected) {
 					int prc = venus_client_kms_wait_hotplug(st->client,
@@ -678,7 +692,7 @@ present_thread_entry(void* arg)
 			}
 			pthread_mutex_unlock(&st->ipc_lock);
 			if (deadPipe && w > 0 && h > 0)
-				present_once(st, 0, 0, w, h, pageSnap, false, NULL, 0);
+				present_once(st, 0, 0, w, h, false, false);
 		}
 	}
 
@@ -2233,10 +2247,8 @@ venus_capture_frame(const renku_acc_capture_request* request)
 				pcmd.overlay_count = ovCount;
 				memcpy(pcmd.overlays, st->overlays,
 					ovCount * sizeof(struct venus_kms_overlay_rect));
-				if (venus_layers_have_underlay(pcmd.overlays,
-						pcmd.overlay_count)) {
-					pcmd.flags |= VENUS_KMS_PRESENT_DESKTOP_UNDERLAY;
-				}
+				pcmd.flags |= venus_present_overlay_flags(pcmd.overlays,
+					pcmd.overlay_count, false, NULL);
 			}
 			copyFb = st->needs_fb_copy;
 			fbSrc = (st->fb_backing_ptr != NULL)

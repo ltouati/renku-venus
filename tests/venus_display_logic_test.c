@@ -482,6 +482,13 @@ test_underlay_ssbo_cache_and_alpha_scan(void)
 		}
 	}
 
+	/* Explicit DRM IN_FENCE_FD readiness predicate */
+	CHECK(venus_kms_can_use_explicit_in_fence(true, true, true, 42U));
+	CHECK(!venus_kms_can_use_explicit_in_fence(false, true, true, 42U));
+	CHECK(!venus_kms_can_use_explicit_in_fence(true, false, true, 42U));
+	CHECK(!venus_kms_can_use_explicit_in_fence(true, true, false, 42U));
+	CHECK(!venus_kms_can_use_explicit_in_fence(true, true, true, 0U));
+
 	/* Async GPU KMS submit predicate: requires explicit IN_FENCE_FD to avoid
 	 * flipping a triple-buffer DMA-BUF slot before Vulkan CmdCopyImage finishes. */
 	CHECK(venus_kms_can_async_submit(true, true, false, false));
@@ -809,6 +816,45 @@ test_capture_layer_resolution(void)
 }
 
 
+static void
+test_present_overlay_flag_resolution(void)
+{
+	struct venus_kms_overlay_rect ov;
+	memset(&ov, 0, sizeof(ov));
+	ov.flags = VENUS_KMS_OVERLAY_UNDERLAY;
+
+	/* Live underlay + overlayOnly -> both DESKTOP_UNDERLAY and OVERLAY_ONLY set */
+	bool effOverlayOnly = false;
+	uint32_t flags = venus_present_overlay_flags(&ov, 1U, true, &effOverlayOnly);
+	CHECK(effOverlayOnly);
+	CHECK((flags & VENUS_KMS_PRESENT_DESKTOP_UNDERLAY) != 0U);
+	CHECK((flags & VENUS_KMS_PRESENT_OVERLAY_ONLY) != 0U);
+
+	/* Live overlays cleared to 0 while waiting for ipc_lock -> MUST NOT emit
+	 * OVERLAY_ONLY with 0 overlays and MUST clear effOverlayOnly */
+	flags = venus_present_overlay_flags(&ov, 0U, true, &effOverlayOnly);
+	CHECK(!effOverlayOnly);
+	CHECK(flags == 0U);
+
+	/* Top-only overlay (no UNDERLAY flag) + overlayOnly -> OVERLAY_ONLY only */
+	ov.flags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN;
+	flags = venus_present_overlay_flags(&ov, 1U, true, &effOverlayOnly);
+	CHECK(effOverlayOnly);
+	CHECK((flags & VENUS_KMS_PRESENT_DESKTOP_UNDERLAY) == 0U);
+	CHECK((flags & VENUS_KMS_PRESENT_OVERLAY_ONLY) != 0U);
+
+	/* NULL overlays with non-zero count, NULL out pointer, and non-overlay-only */
+	effOverlayOnly = true;
+	CHECK(venus_present_overlay_flags(NULL, 1U, true, &effOverlayOnly) == 0U);
+	CHECK(!effOverlayOnly);
+	ov.flags = VENUS_KMS_OVERLAY_UNDERLAY;
+	CHECK(venus_present_overlay_flags(&ov, 1U, false, NULL)
+		== VENUS_KMS_PRESENT_DESKTOP_UNDERLAY);
+	ov.flags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN;
+	CHECK(venus_present_overlay_flags(&ov, 1U, false, NULL) == 0U);
+}
+
+
 int
 main(void)
 {
@@ -826,6 +872,7 @@ main(void)
 	test_two_page_flipping_helpers();
 	test_capture_subrect_resolution_and_copy();
 	test_capture_layer_resolution();
+	test_present_overlay_flag_resolution();
 
 	printf("%d of %d checks failed\n", s_failures, s_checks);
 	return s_failures == 0 ? 0 : 1;

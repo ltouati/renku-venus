@@ -1002,6 +1002,31 @@ venus_page_shm_offset(uint64_t base_offset, uint32_t stride, uint32_t display_h,
 		+ (uint64_t)page_index * (uint64_t)stride * (uint64_t)display_h;
 }
 
+/*
+ * Computes VENUS_KMS_PRESENT_{DESKTOP_UNDERLAY,OVERLAY_ONLY} wire flags for a
+ * live overlay snapshot taken inside present_once() after acquiring ipc_lock.
+ * Never emits OVERLAY_ONLY when overlay_count dropped to 0 while waiting.
+ */
+static inline uint32_t
+venus_present_overlay_flags(const struct venus_kms_overlay_rect* overlays,
+	uint32_t overlay_count, bool requested_overlay_only,
+	bool* out_effective_overlay_only)
+{
+	uint32_t flags = 0U;
+	bool eff_overlay_only = false;
+	if (overlays != NULL && overlay_count > 0U) {
+		if (venus_layers_have_underlay(overlays, overlay_count))
+			flags |= VENUS_KMS_PRESENT_DESKTOP_UNDERLAY;
+		if (requested_overlay_only) {
+			flags |= VENUS_KMS_PRESENT_OVERLAY_ONLY;
+			eff_overlay_only = true;
+		}
+	}
+	if (out_effective_overlay_only != NULL)
+		*out_effective_overlay_only = eff_overlay_only;
+	return flags;
+}
+
 #ifdef __cplusplus
 }
 #endif
