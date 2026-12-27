@@ -247,15 +247,19 @@ venus_can_fullscreen_direct_bypass(bool dmabuf_ready, bool exact_1x,
 
 /*
  * Returns true when a KMS GPU present can submit asynchronously without
- * stalling the CPU on vkWaitForFences under vk_lock: DMA-BUF scanout relies on
- * kernel dma_resv implicit synchronization, whereas CRC or dumb-buffer CPU
- * readback requires the GPU copy into k->stg_ptr to finish before returning.
+ * waiting on the Vulkan submit fence before drmModeAtomicCommit.
+ * Plain Vulkan DMA-BUF exports (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+ * do NOT attach implicit dma_resv write fences on drivers like Intel hasvk/anv:
+ * flipping asynchronously without an explicit DRM IN_FENCE_FD lets KMS scan out
+ * a triple-buffer slot before CmdCopyImage completes (visible as 2-3 frame
+ * backward jumps on the physical display). Only allow async submit when an
+ * explicit IN_FENCE_FD is attached to the atomic commit.
  */
 static inline bool
-venus_kms_can_async_submit(bool dmabuf_ready, bool want_crc,
-	bool want_readback_to_drm)
+venus_kms_can_async_submit(bool dmabuf_ready, bool has_explicit_in_fence,
+	bool want_crc, bool want_readback_to_drm)
 {
-	return dmabuf_ready && !want_crc && !want_readback_to_drm;
+	return dmabuf_ready && has_explicit_in_fence && !want_crc && !want_readback_to_drm;
 }
 
 #ifdef __cplusplus

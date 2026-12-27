@@ -482,12 +482,14 @@ test_underlay_ssbo_cache_and_alpha_scan(void)
 		}
 	}
 
-	/* Async GPU KMS submit predicate */
-	CHECK(venus_kms_can_async_submit(true, false, false));
-	CHECK(!venus_kms_can_async_submit(false, false, false));
-	CHECK(!venus_kms_can_async_submit(true, true, false));
-	CHECK(!venus_kms_can_async_submit(true, false, true));
-	CHECK(!venus_kms_can_async_submit(true, true, true));
+	/* Async GPU KMS submit predicate: requires explicit IN_FENCE_FD to avoid
+	 * flipping a triple-buffer DMA-BUF slot before Vulkan CmdCopyImage finishes. */
+	CHECK(venus_kms_can_async_submit(true, true, false, false));
+	CHECK(!venus_kms_can_async_submit(true, false, false, false));
+	CHECK(!venus_kms_can_async_submit(false, true, false, false));
+	CHECK(!venus_kms_can_async_submit(true, true, true, false));
+	CHECK(!venus_kms_can_async_submit(true, true, false, true));
+	CHECK(!venus_kms_can_async_submit(true, true, true, true));
 
 	/* Opt #2: 1:1 direct copy predicate */
 	CHECK(venus_overlay_can_direct_copy(640, 480, 100, 100, 640, 480,

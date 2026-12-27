@@ -4794,8 +4794,8 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			vr = vk->EndCommandBuffer(cb);
 		}
 		if (vr == VK_SUCCESS) {
-			if (venus_kms_can_async_submit(flip_slot != NULL, want_crc,
-					want_readback_to_drm)) {
+			if (venus_kms_can_async_submit(flip_slot != NULL, false,
+					want_crc, want_readback_to_drm)) {
 				vr = guestd_vk_submit_reusable_async(g);
 			} else {
 				vr = guestd_vk_submit_reusable(g);
