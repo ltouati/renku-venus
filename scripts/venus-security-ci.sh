@@ -304,6 +304,10 @@ run_mode_c() {
 		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
 		"$REPO_ROOT/tests/venus_guestd_vk_mem_test.c" \
 		-o "$out/venus_guestd_vk_mem_test"
+	build_c venus_exact_sync_test \
+		gcc $san -std=c11 -D_GNU_SOURCE $warn -I"$REPO_ROOT/guest" \
+		"$REPO_ROOT/tests/venus_exact_sync_test.c" \
+		-o "$out/venus_exact_sync_test"
 	build_c libvenus_sync_hook_ci \
 		gcc -O2 -Wall -Wextra -Werror -std=c11 -shared -fPIC -fvisibility=hidden \
 		"$REPO_ROOT/guest/venus_sync_hook.c" \
@@ -402,6 +406,9 @@ run_mode_c() {
 	run_c_step venus_guestd_vk_mem_test 0 \
 		env ASAN_OPTIONS="$asan_strict" UBSAN_OPTIONS="$ubsan_opts" \
 		"$out/venus_guestd_vk_mem_test"
+	run_c_step venus_exact_sync_test 0 \
+		env ASAN_OPTIONS="$asan_strict" UBSAN_OPTIONS="$ubsan_opts" \
+		"$out/venus_exact_sync_test"
 	if command -v cargo >/dev/null 2>&1; then
 		run_c_step gpu_microvm_rs_test 0 \
 			cargo test --manifest-path "$REPO_ROOT/vmm/gpu_microvm_rs/Cargo.toml"
