@@ -114,12 +114,43 @@ test_full_4mib_upload_and_readback(void)
 	free(gpu);
 }
 
+static void
+test_multi_64k_chunk_sparse_dirty(void)
+{
+	const size_t sz = 65536U * 3U + 5000U; /* 3 full 64KiB chunks + 5000B tail */
+	uint8_t *shm = (uint8_t *)calloc(1, sz);
+	uint8_t *ref = (uint8_t *)calloc(1, sz);
+	uint8_t *gpu = (uint8_t *)calloc(1, sz);
+	CHECK(shm != NULL && ref != NULL && gpu != NULL, "alloc sparse");
+
+	/* Chunk 0 clean; chunk 1 dirty at page 2; chunk 2 clean; tail dirty at byte 4500 */
+	shm[65536U + 4096U * 2U + 13U] = 0x7EU;
+	shm[65536U * 3U + 4500U] = 0xE7U;
+	uint64_t u_dirty = venus_exact_sync_upload_pages(gpu, ref, shm, sz);
+	CHECK(u_dirty == 4096ULL + (5000ULL - 4096ULL),
+		"sparse upload dirty expected 5000 got %llu", (unsigned long long)u_dirty);
+	CHECK(memcmp(gpu, shm, sz) == 0 && memcmp(ref, shm, sz) == 0, "sparse upload intact");
+
+	/* Sparse readback: chunk 2 page 1 dirty on gpu, tail page 0 dirty on gpu */
+	gpu[65536U * 2U + 4096U + 7U] = 0x42U;
+	gpu[65536U * 3U + 99U] = 0x24U;
+	uint64_t r_dirty = venus_exact_sync_readback_pages(shm, ref, gpu, sz);
+	CHECK(r_dirty == 4096ULL * 2ULL,
+		"sparse readback dirty expected 8192 got %llu", (unsigned long long)r_dirty);
+	CHECK(memcmp(shm, gpu, sz) == 0 && memcmp(ref, gpu, sz) == 0, "sparse readback intact");
+
+	free(shm);
+	free(ref);
+	free(gpu);
+}
+
 int
 main(void)
 {
 	test_upload_clean_and_partial();
 	test_readback_and_concurrent_guest_guard();
 	test_full_4mib_upload_and_readback();
+	test_multi_64k_chunk_sparse_dirty();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "venus_exact_sync_test: %d failure(s)\n", g_failures);

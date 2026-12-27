@@ -1015,6 +1015,8 @@ struct guest_blob_entry {
 	uint32_t virgl_map_info;
 	uint8_t *sync_shadow;
 	size_t sync_shadow_size;
+	uint64_t stat_u_dirty_bytes;
+	uint64_t stat_r_dirty_bytes;
 	int export_fd;
 	uint32_t export_fd_type;
 	uint32_t scanout_token;
@@ -3772,6 +3774,8 @@ guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 		b->sync_shadow = NULL;
 		b->sync_shadow_size = 0;
 	}
+	b->stat_u_dirty_bytes = 0;
+	b->stat_r_dirty_bytes = 0;
 	b->use_virgl = false;
 	b->scanout_token = 0;
 	b->scanout_delegate_pid = 0;
@@ -4174,6 +4178,12 @@ guestd_sync_exact_one_blob(struct guestd_state *g, size_t i,
 			gpu_base, (size_t)b->size);
 	}
 	*dirty_bytes += bd;
+	if (bd > 0ULL) {
+		if (prefer_to_device)
+			b->stat_u_dirty_bytes += bd;
+		else
+			b->stat_r_dirty_bytes += bd;
+	}
 	if (blob_dirty_out != NULL)
 		*blob_dirty_out = (bd > 0ULL);
 	pthread_mutex_unlock(bsl);
@@ -4261,6 +4271,29 @@ guestd_sync_exact_host3d_blobs_ex(struct guestd_state *g, uint32_t ch_filter,
 				(unsigned long long)rh_calls,
 				r_calls ? ((double)r_ns / ((double)r_calls * 1e6)) : 0.0,
 				r_calls ? ((double)r_dirty / ((double)r_calls * 1024.0)) : 0.0);
+			if (u_calls == 500ULL) {
+				for (size_t bw = 0; bw < nwords; bw++) {
+					uint64_t bm = __atomic_load_n(&g->exact_eligible_mask[bw], __ATOMIC_ACQUIRE);
+					while (bm != 0ULL) {
+						unsigned bbit = (unsigned)__builtin_ctzll(bm);
+						bm &= (bm - 1ULL);
+						size_t bi = (bw << 6) + bbit;
+						struct guest_blob_entry *be = &g->blobs[bi];
+						pthread_mutex_t *bbsl = &g->blob_sync_locks[bi];
+						pthread_mutex_lock(bbsl);
+						if (__atomic_load_n(&be->in_use, __ATOMIC_ACQUIRE)) {
+							fprintf(stderr,
+								"venus_guestd: exact_blob[%zu] res=%u size=%lluKiB mi=%u u_dirty=%lluKiB r_dirty=%lluKiB\n",
+								bi, be->resource_id,
+								(unsigned long long)(be->size >> 10),
+								be->virgl_map_info,
+								(unsigned long long)(be->stat_u_dirty_bytes >> 10),
+								(unsigned long long)(be->stat_r_dirty_bytes >> 10));
+						}
+						pthread_mutex_unlock(bbsl);
+					}
+				}
+			}
 		}
 	} else {
 		__atomic_add_fetch(&g->exact_stat_r_calls, 1ULL, __ATOMIC_RELAXED);
