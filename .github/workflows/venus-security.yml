@@ -600,10 +600,141 @@ jobs:
             /tmp/venus-hpkg-out/SHA256SUMS.txt
           retention-days: 30
 
+  package-host-hpkg:
+    name: Build Haiku host .hpkg (renku_venus)
+    runs-on: ubuntu-24.04
+    needs: [ mode-c-host-tests, gpu-microvm-rs, package-hpkg ]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve RenkuOS Source HEAD revision
+        id: source_rev
+        run: |
+          set -euo pipefail
+          SHA="$(git ls-remote https://github.com/ltouati/Source.git refs/heads/main | awk '{print $1}')"
+          test -n "$SHA"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ltouati/Source main=${SHA}"
+
+      - name: Shallow-clone RenkuOS Source (headers & sysroot build)
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch main https://github.com/ltouati/Source.git /tmp/haiku-source
+
+      - name: Cache Haiku x86_64 host sysroot objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/haiku-source/generated.x86_64
+          key: renku-venus-haiku-sysroot-x86_64-v1-${{ steps.source_rev.outputs.sha }}
+          restore-keys: |
+            renku-venus-haiku-sysroot-x86_64-v1-
+
+      - name: Cache Cargo & Rustup for host gpu_microvm cross-build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            /tmp/venus-host-cargo
+            /tmp/venus-host-rustup
+          key: renku-venus-host-rust-v1-${{ hashFiles('vmm/gpu_microvm_rs/Cargo.lock') }}
+          restore-keys: |
+            renku-venus-host-rust-v1-
+
+      - name: Cross-compile renku_venus host .hpkg
+        env:
+          PKG_VERSION: ${{ needs.package-hpkg.outputs.version }}
+          CROSS_IMAGE: ghcr.io/renkuos/cross-compiler:x86_64-33d46bf5c300bd34cd07c596431e4545c754ac03
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/venus-host-out /tmp/venus-host-cargo /tmp/venus-host-rustup
+          docker pull --quiet "${CROSS_IMAGE}"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src" \
+            -v "/tmp/haiku-source:/haiku-src" \
+            -v "/tmp/venus-host-out:/out" \
+            -v "/tmp/venus-host-cargo:/cargo-home" \
+            -v "/tmp/venus-host-rustup:/rustup-home" \
+            -e PKG_VERSION \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -e CARGO_HOME=/cargo-home \
+            -e RUSTUP_HOME=/rustup-home \
+            -e HOME=/tmp \
+            -e TERM=dumb \
+            "${CROSS_IMAGE}" \
+            bash -euo pipefail -c '
+              git config --global --add safe.directory /src
+              git config --global --add safe.directory /haiku-src
+              printf "tries = 10\nwaitretry = 5\ntimeout = 60\nretry_connrefused = on\n" > /tmp/.wgetrc
+
+              if ! command -v python3 >/dev/null 2>&1 || ! command -v nm >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+                DEBIAN_FRONTEND=noninteractive apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 binutils curl ca-certificates
+              fi
+
+              if [ -x /tools/cross-tools-x86_64/bin/x86_64-unknown-haiku-gcc ]; then
+                CROSS_PREFIX="/tools/cross-tools-x86_64/bin/x86_64-unknown-haiku"
+              elif [ -x /bin/x86_64-unknown-haiku-gcc ]; then
+                CROSS_PREFIX="/bin/x86_64-unknown-haiku"
+              else
+                echo "x86_64-unknown-haiku-gcc not found in container" >&2
+                exit 1
+              fi
+
+              # Install Rust nightly with rust-src (cached in /rustup-home)
+              export PATH="/cargo-home/bin:$PATH"
+              if ! command -v rustup >/dev/null 2>&1; then
+                curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                  | sh -s -- -y --default-toolchain nightly --profile minimal --no-modify-path
+              fi
+              rustup toolchain install nightly --profile minimal --component rust-src
+
+              # Build minimal Haiku x86_64 sysroot targets on cache miss
+              OUT="/haiku-src/generated.x86_64"
+              if [ ! -f "$OUT/objects/haiku/x86_64/release/servers/app/app_server" ] || \
+                 [ ! -f "$OUT/objects/haiku/x86_64/release/system/kernel/kernel.so" ] || \
+                 [ ! -f "$OUT/objects/haiku/x86_64/release/libs/nvmm/libnvmm.so" ] || \
+                 [ ! -x "$OUT/objects/linux/x86_64/release/tools/package/package" ] || \
+                 ! ls -d "$OUT"/build_packages/ffmpeg6-* >/dev/null 2>&1 || \
+                 ! ls -d "$OUT"/build_packages/gcc_syslibs-13* >/dev/null 2>&1 || \
+                 ! ls -d "$OUT"/build_packages/gcc_syslibs_devel-* >/dev/null 2>&1; then
+                printf 'HAIKU_IMAGE_LABEL = "RenkuOS" ;\nHAIKU_REVISION = "hrev60107" ;\n' > /haiku-src/build/jam/UserBuildConfig
+                mkdir -p "$OUT"
+                (
+                  cd "$OUT"
+                  ../configure --cross-tools-prefix "${CROSS_PREFIX}-" --distro-compatibility default
+                  jam -q -j"$(nproc)" \
+                    "<build>package" \
+                    libroot.so libbe.so libmedia.so libnvmm.so libnetwork.so libbsd.so \
+                    kernel.so app_server haiku_version_glue.o ffmpeg
+                )
+              fi
+
+              HAIKU_TOP=/haiku-src \
+              HAIKU_OUT="$OUT" \
+              CROSS="$CROSS_PREFIX" \
+              VERSION="$PKG_VERSION" \
+              OUT_DIR=/out \
+                /src/packaging/build-haiku-hpkg.sh
+
+              test -f "/out/renku_venus-${PKG_VERSION}-1-x86_64.hpkg"
+              chown -R "${HOST_UID}:${HOST_GID}" /out /cargo-home /rustup-home "$OUT" /src/vmm/gpu_microvm_rs/target 2>/dev/null || true
+            '
+          ls -lh /tmp/venus-host-out/renku_venus-*.hpkg
+
+      - name: Upload host .hpkg artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: renku-venus-host-hpkg-${{ needs.package-hpkg.outputs.version }}
+          path: /tmp/venus-host-out/renku_venus-*.hpkg
+          retention-days: 30
+
   release:
     name: Tag & publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [ package-hpkg ]
+    needs: [ package-hpkg, package-host-hpkg ]
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.mode || 'strict') == 'strict')) &&
@@ -617,11 +748,23 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Download .hpkg artifacts
+      - name: Download guest .hpkg artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: renku-venus-hpkg-${{ needs.package-hpkg.outputs.version }}
           path: /tmp/venus-release-assets
+
+      - name: Download host .hpkg artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: renku-venus-host-hpkg-${{ needs.package-hpkg.outputs.version }}
+          path: /tmp/venus-release-assets
+
+      - name: Recompute unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (cd /tmp/venus-release-assets && sha256sum *.hpkg > SHA256SUMS.txt)
+          cat /tmp/venus-release-assets/SHA256SUMS.txt
 
       - name: Generate release notes comparing against last tag
         env:
