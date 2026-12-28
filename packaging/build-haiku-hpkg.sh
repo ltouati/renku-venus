@@ -50,9 +50,11 @@ mkdir -p "$OBJ/inc" \
   "$STAGE/bin" \
   "$STAGE/lib/app_server" \
   "$STAGE/add-ons/media" \
+  "$STAGE/add-ons/media/hw_decoders" \
   "$STAGE/add-ons/accelerants" \
   "$STAGE/add-ons/kernel/drivers/bin" \
   "$STAGE/add-ons/kernel/drivers/dev/graphics" \
+  "$STAGE/data/launch" \
   "$STAGE/data/vulkan/icd.d" \
   "$STAGE/develop/headers/graphics/venus"
 
@@ -186,17 +188,17 @@ else
   rmdir "$STAGE/lib/app_server" 2>/dev/null || true
 fi
 
-echo "=== [5/8] libvenus_video_bridge.so (ffmpeg dlopen backend) ==="
+echo "=== [5/8] add-ons/media/hw_decoders/venus.so (ffmpeg hw decoder add-on) ==="
 "$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
   "${INC_NOBSD[@]}" \
   -I"$REPO_ROOT/addons/venus_video" \
   -I"$FFMPEG_PKG/develop/headers" \
   -I"$FFMPEG_PKG/develop/headers/libavcodec" \
   -I"$FFMPEG_PKG/develop/headers/libavutil" \
-  -Wl,-soname,libvenus_video_bridge.so \
+  -Wl,-soname,venus.so \
   "$REPO_ROOT/addons/venus_video/VenusVideoBridge.cpp" \
   "${LIB_BASE[@]}" "${COMMON_LDFLAGS[@]}" -l:libavutil.so.58 -lbe -lroot -lstdc++ \
-  -o "$STAGE/lib/libvenus_video_bridge.so"
+  -o "$STAGE/add-ons/media/hw_decoders/venus.so"
 
 echo "=== [6/8] venus_audio.media_addon ==="
 "$CXX" "${COMMON_CFLAGS[@]}" -std=c++17 -fPIC -shared \
@@ -338,6 +340,20 @@ verify_symbols "venus_display (kernel driver)" \
   "$STAGE/add-ons/kernel/drivers/bin/venus_display" \
   "$HAIKU_OUT/objects/haiku/x86_64/release/system/kernel/kernel.so"
 
+cat > "$STAGE/data/launch/renku_venus" <<'LAUNCH_EOF'
+job x-vnd.Renku-gpu_microvm {
+	launch /system/bin/venus-microvm-launch
+	if {
+		file_exists /system/bin/venus-microvm-launch
+		not safemode native_display_only
+		not safemode fail_safe_video_mode
+	}
+	no_safemode
+	vital_on_shutdown
+	legacy
+}
+LAUNCH_EOF
+
 cat > "$STAGE/.PackageInfo" <<PKG_EOF
 name			renku_venus
 version			${VERSION}-1
@@ -362,7 +378,6 @@ provides {
 	cmd:venus_preview = ${VERSION}
 	lib:libvenus_transport = ${VERSION}
 	lib:libvulkan_renku_venus = ${VERSION}
-	lib:libvenus_video_bridge = ${VERSION}
 }
 requires {
 	haiku >= r1~beta6

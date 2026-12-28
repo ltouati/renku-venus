@@ -23,9 +23,9 @@
 extern "C" {
 #endif
 
-#define VENUS_DGPU_CONF_DIR	"/boot/system/settings/venus"
-#define VENUS_DGPU_CONF_PATH	"/boot/system/settings/venus/dgpu.conf"
-#define VENUS_DGPU_STATE_PATH	"/var/run/venus/dgpu"
+#define VENUS_DGPU_CONF_DIR	"/boot/system/settings/gpu"
+#define VENUS_DGPU_CONF_PATH	"/boot/system/settings/gpu/dgpu.conf"
+#define VENUS_DGPU_STATE_PATH	"/var/run/gpu/dgpu"
 #define VENUS_ACPI_AC_PATH	"/dev/power/acpi_ac/0"
 
 enum venus_dgpu_policy {

@@ -45,8 +45,8 @@ venus_disabled_by_driver_settings(void)
 
 	// Absent is the default; a present but invalid boolean opts out.
 	bool disabled = get_driver_parameter(settings,
-		B_SAFEMODE_DISABLE_GPU_MICROVM, NULL, "true") != NULL
-		&& get_driver_boolean_parameter(settings, B_SAFEMODE_DISABLE_GPU_MICROVM, true, true);
+		B_SAFEMODE_NATIVE_DISPLAY_ONLY, NULL, "true") != NULL
+		&& get_driver_boolean_parameter(settings, B_SAFEMODE_NATIVE_DISPLAY_ONLY, true, true);
 	unload_driver_settings(settings);
 	return disabled;
 }
@@ -58,7 +58,7 @@ venus_disabled_by_safe_mode(void)
 #ifdef __HAIKU__
 	if (__get_safemode_boolean(B_SAFEMODE_SAFE_MODE, false)
 		|| __get_safemode_boolean(B_SAFEMODE_FAIL_SAFE_VIDEO_MODE, false)
-		|| __get_safemode_boolean(B_SAFEMODE_DISABLE_GPU_MICROVM, false)
+		|| __get_safemode_boolean(B_SAFEMODE_NATIVE_DISPLAY_ONLY, false)
 		|| venus_disabled_by_driver_settings()) {
 		return true;
 	}

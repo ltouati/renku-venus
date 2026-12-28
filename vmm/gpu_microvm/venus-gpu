@@ -10,9 +10,9 @@
 
 set -e
 
-CONF_DIR="/boot/system/settings/venus"
+CONF_DIR="/boot/system/settings/gpu"
 CONF="${VENUS_DGPU_CONF:-$CONF_DIR/dgpu.conf}"
-STATE="${VENUS_DGPU_STATE:-/var/run/venus/dgpu}"
+STATE="${VENUS_DGPU_STATE:-/var/run/gpu/dgpu}"
 AC_DEV="${VENUS_ACPI_AC_DEV:-/dev/power/acpi_ac/0}"
 TMP=""
 

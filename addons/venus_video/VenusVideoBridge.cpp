@@ -602,8 +602,15 @@ VenusVideoBridge::Reset() {}
 
 extern "C" {
 
+uint32
+renku_hw_video_abi_version(void)
+{
+	return ((uint32)LIBAVUTIL_VERSION_MAJOR << 16)
+		| ((uint32)sizeof(AVFrame) & 0xFFFFU);
+}
+
 void*
-renku_venus_video_create(int codecId, int width, int height,
+renku_hw_video_create(int codecId, int width, int height,
 	const uint8_t* extradata, int extradataSize)
 {
 	return VenusVideoBridge::Create((AVCodecID)codecId, width, height,
@@ -611,13 +618,13 @@ renku_venus_video_create(int codecId, int width, int height,
 }
 
 void
-renku_venus_video_destroy(void* handle)
+renku_hw_video_destroy(void* handle)
 {
 	delete static_cast<VenusVideoBridge*>(handle);
 }
 
 status_t
-renku_venus_video_decode(void* handle, const uint8_t* data, size_t size,
+renku_hw_video_decode(void* handle, const uint8_t* data, size_t size,
 	int64_t pts, bool wantBgra32, bool exportScanout, bool skipCpuCopy,
 	AVFrame* outFrame, bool* outFrameReady, uint32* outScanoutToken,
 	bool* outSkippedCpuCopy)
@@ -630,7 +637,7 @@ renku_venus_video_decode(void* handle, const uint8_t* data, size_t size,
 }
 
 status_t
-renku_venus_video_flush(void* handle, bool wantBgra32, bool exportScanout,
+renku_hw_video_flush(void* handle, bool wantBgra32, bool exportScanout,
 	bool skipCpuCopy, AVFrame* outFrame, bool* outFrameReady,
 	uint32* outScanoutToken, bool* outSkippedCpuCopy)
 {
@@ -642,14 +649,14 @@ renku_venus_video_flush(void* handle, bool wantBgra32, bool exportScanout,
 }
 
 void
-renku_venus_video_reset(void* handle)
+renku_hw_video_reset(void* handle)
 {
 	if (handle != NULL)
 		static_cast<VenusVideoBridge*>(handle)->Reset();
 }
 
 const char*
-renku_venus_video_driver_name(const void* handle)
+renku_hw_video_driver_name(const void* handle)
 {
 	if (handle == NULL)
 		return "venus-vaapi";

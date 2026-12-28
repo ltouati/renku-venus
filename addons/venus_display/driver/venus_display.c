@@ -232,7 +232,7 @@ init_hardware(void)
 			|| get_driver_boolean_parameter(settings,
 				"fail_safe_video_mode", false, false)
 			|| get_driver_boolean_parameter(settings,
-				"disable_gpu_microvm", false, false);
+				"native_display_only", false, false);
 		unload_driver_settings(settings);
 		if (disabled)
 			return B_ERROR;
