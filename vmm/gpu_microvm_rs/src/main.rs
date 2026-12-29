@@ -36,6 +36,37 @@ use vmm::system::nvmm::system::NVMMSystem;
 static PAUSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static RESUME_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SELF_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static SIG_WAKE_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn wake_sig_thread() {
+    let fd = SIG_WAKE_WRITE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+        }
+    }
+}
+
+fn create_sig_wake_pipe() -> Option<(libc::c_int, libc::c_int)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    for fd in fds {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            if fd_flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    Some((fds[0], fds[1]))
+}
 
 extern "C" fn handle_power_signal(
     sig: libc::c_int,
@@ -54,9 +85,11 @@ extern "C" fn handle_power_signal(
         };
         if sender_pid != my_pid {
             PAUSE_REQUESTED.store(true, Ordering::Release);
+            wake_sig_thread();
         }
     } else if sig == libc::SIGUSR2 {
         RESUME_REQUESTED.store(true, Ordering::Release);
+        wake_sig_thread();
     }
 }
 
@@ -539,13 +572,17 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     let venus_bg = venus.clone();
     let backend_bg = backend.clone();
     let mach_bg = mach_handle.clone();
+    let wake_pipe = create_sig_wake_pipe();
+    if let Some((_, write_fd)) = wake_pipe {
+        SIG_WAKE_WRITE_FD.store(write_fd, Ordering::Release);
+    }
+    let wake_read_fd = wake_pipe.map(|(r, _)| r).unwrap_or(-1);
     let sig_thread = std::thread::Builder::new()
         .name("gpu-microvm-sig".to_string())
         .spawn(move || {
             let mut last_kdl_seq = 0u32;
             let mut kdl_registered = false;
             let mut kdl_logged = false;
-            let mut tick = 0u32;
             while !stop_bg_clone.load(Ordering::Acquire) {
                 if PAUSE_REQUESTED.swap(false, Ordering::AcqRel) {
                     log::info!("gpu_microvm: SIGUSR1 received -> pausing vCPUs");
@@ -561,9 +598,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                     log::info!("gpu_microvm: SIGUSR2 received -> resuming vCPUs");
                     pause_bg.resume();
                 }
-                tick = tick.wrapping_add(1);
-                if tick.is_multiple_of(5)
-                    && !pause_bg.is_paused()
+                if !pause_bg.is_paused()
                     && let Some(pt_handle) = primary_gpu_pt_handle
                     && let Ok(guard) = venus_bg.try_lock()
                     && let Some(info) = guard.read_kdl_scanout(last_kdl_seq)
@@ -613,7 +648,32 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                     }
                     last_kdl_seq = info.seq;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                let poll_ms = if !kdl_registered && !pause_bg.is_paused() {
+                    250
+                } else {
+                    2000
+                };
+                if wake_read_fd >= 0 {
+                    let mut pfd = libc::pollfd {
+                        fd: wake_read_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&raw mut pfd, 1, poll_ms) };
+                    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                        let mut drain = [0u8; 32];
+                        while unsafe {
+                            libc::read(
+                                wake_read_fd,
+                                drain.as_mut_ptr().cast::<libc::c_void>(),
+                                drain.len(),
+                            )
+                        } > 0
+                        {}
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(poll_ms as u64));
+                }
                 ensure_power_sigusr1_installed();
             }
             if kdl_registered && let Some(pt_handle) = primary_gpu_pt_handle {
@@ -628,8 +688,16 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     drop(vcpus);
 
     stop_bg.store(true, Ordering::Release);
+    wake_sig_thread();
     pause_ctrl.wake_all();
     let _ = sig_thread.join();
+    if let Some((read_fd, write_fd)) = wake_pipe {
+        SIG_WAKE_WRITE_FD.store(-1, Ordering::Release);
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+    }
 
     // Explicit fail-closed teardown order:
     // 1. Stop host Unix control server (no new client attaches).

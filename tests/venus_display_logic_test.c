@@ -588,7 +588,7 @@ test_live_reconnect_and_fb_dirty_copy(void)
 	venus_reconnect_on_attempt_result(&r, true, 2300000);
 	CHECK(!r.disconnected && r.consecutive_failures == 0U);
 	CHECK(!venus_reconnect_should_skip_ipc(&r));
-	CHECK(venus_reconnect_poll_timeout_us(&r, true, 60000U) == 100000LL);
+	CHECK(venus_reconnect_poll_timeout_us(&r, true, 60000U) == 1000000LL);
 	CHECK(r.backoff_us == VENUS_RECONNECT_INITIAL_BACKOFF_US);
 
 	/* Dirty-rect copy: partial sub-rect copies only targeted pixels */

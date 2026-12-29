@@ -796,7 +796,7 @@ venus_reconnect_poll_timeout_us(const struct venus_reconnect_state* r,
 	if (r != NULL && r->disconnected)
 		return VENUS_RECONNECT_POLL_TIMEOUT_US;
 	return reporting_complete
-		? 100000LL
+		? 1000000LL
 		: venus_mode_refresh_interval_us(refresh_mhz);
 }
 
