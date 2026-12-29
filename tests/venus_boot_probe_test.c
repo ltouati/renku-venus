@@ -64,6 +64,12 @@ test_intel_bridge_pair(void)
 		&& audio.address.func == 0 && audio.device_id == 0x0d0c);
 	CHECK(strstr(microvm_profile_default_cmdline(MICROVM_GPU_INTEL),
 		"i915.modeset=1") != NULL);
+	CHECK(strstr(microvm_profile_default_cmdline(MICROVM_GPU_INTEL),
+		"i915.enable_fbc=1") != NULL);
+	CHECK(strstr(microvm_profile_default_cmdline(MICROVM_GPU_INTEL),
+		"snd_hda_intel.power_save=1") != NULL);
+	CHECK(strstr(microvm_profile_default_cmdline(MICROVM_GPU_INTEL),
+		"snd_hda_intel.power_save_controller=Y") != NULL);
 
 	// PCH analog HDA alone must never be matched as companion HDMI audio.
 	struct microvm_probe_state pch_only = {0};

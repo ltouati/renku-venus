@@ -284,13 +284,17 @@ delegate_venus_pci_sysfs(uid_t uid, gid_t gid)
 					(void)chmod(path, 0440);
 			}
 		} else if (((cls >> 8) & 0xFFFFU) == 0x0403U) {
-			/* Companion HDMI/HDA controller runtime PM controls */
-			snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/power/control",
-				de->d_name);
-			chown_best_effort(path, uid, gid);
+			/* Companion HDMI/HDA controller runtime PM controls.
+			 * Enable runtime autosuspend while root so idle HDMI HDA releases
+			 * i915 Power Well 2 and allows deeper Package C-states. */
 			snprintf(path, sizeof(path),
 				"/sys/bus/pci/devices/%s/power/autosuspend_delay_ms",
 				de->d_name);
+			(void)write_sysctl(path, "1000\n");
+			chown_best_effort(path, uid, gid);
+			snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/power/control",
+				de->d_name);
+			(void)write_sysctl(path, "auto\n");
 			chown_best_effort(path, uid, gid);
 		}
 	}

@@ -285,15 +285,19 @@ microvm_profile_default_cmdline(enum microvm_gpu_profile profile)
 		case MICROVM_GPU_INTEL:
 			return "console=ttyS0,115200 "
 				"no-kvmclock nopv reboot=k panic=1 pci=conf1 rdinit=/init "
-				"i915.modeset=1 snd_hda_intel.single_cmd=1 snd_hda_intel.snoop=0";
+				"i915.modeset=1 i915.enable_fbc=1 "
+				"snd_hda_intel.single_cmd=1 snd_hda_intel.snoop=0 "
+				"snd_hda_intel.power_save=1 snd_hda_intel.power_save_controller=Y";
 		case MICROVM_GPU_AMD:
 			return "console=ttyS0,115200 "
 				"no-kvmclock nopv reboot=k panic=1 pci=conf1 rdinit=/init "
-				"amdgpu.modeset=1";
+				"amdgpu.modeset=1 "
+				"snd_hda_intel.power_save=1 snd_hda_intel.power_save_controller=Y";
 		case MICROVM_GPU_NVIDIA:
 			return "console=ttyS0,115200 "
 				"no-kvmclock nopv reboot=k panic=1 pci=conf1 rdinit=/init "
-				"nouveau.config=NvGspRm=1 nouveau.atomic=1";
+				"nouveau.config=NvGspRm=1 nouveau.atomic=1 "
+				"snd_hda_intel.power_save=1 snd_hda_intel.power_save_controller=Y";
 		default:
 			return NULL;
 	}
