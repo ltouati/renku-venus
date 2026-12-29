@@ -6948,8 +6948,10 @@ run_event_loop(struct guestd_state *g)
 			}
 			bool virgl_burst = virgl_needs_poll_fallback && last_work_ns != 0 &&
 				(monotonic_ns() - last_work_ns) < 20ULL * 1000000ULL;
+			bool drm_flip_pending = (drm_idx >= 0 && g->kms != NULL &&
+				kms_drm_flip_pending(g->kms));
 			int poll_ms = exact_blobs_active ? 1
-				: (virgl_burst ? 2 : ((drm_idx >= 0) ? 20 : 250));
+				: (virgl_burst ? 2 : (drm_flip_pending ? 20 : 250));
 			int prc = poll(pfds, nfds, poll_ms);
 			if (prc > 0) {
 				if ((pfds[0].revents & POLLIN) != 0) {

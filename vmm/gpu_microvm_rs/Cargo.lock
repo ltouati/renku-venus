@@ -499,7 +499,7 @@ checksum = "ecfc42efee5fa7862fa4badf58bd49e673ada5589598c19152669bc7433fca84"
 [[package]]
 name = "linux-loader"
 version = "0.13.2"
-source = "git+https://github.com/ltouati/renku-virtualization.git?branch=main#68965cd1f6bad6c458df5bb285476b47cfff8e0c"
+source = "git+https://github.com/ltouati/renku-virtualization.git?branch=main#0dcdba75baac46222fe20945a521b35f7950301b"
 dependencies = [
  "vm-memory",
 ]
@@ -585,7 +585,7 @@ dependencies = [
 [[package]]
 name = "qcow2"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-virtualization.git?branch=main#68965cd1f6bad6c458df5bb285476b47cfff8e0c"
+source = "git+https://github.com/ltouati/renku-virtualization.git?branch=main#0dcdba75baac46222fe20945a521b35f7950301b"
 
 [[package]]
 name = "quote"
@@ -896,7 +896,7 @@ checksum = "503041e3dca68fbd5425c04e4c2ad63c57a31da5b6eb13aaafbcaaf2b9cdc74f"
 [[package]]
 name = "vmm"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-virtualization.git?branch=main#68965cd1f6bad6c458df5bb285476b47cfff8e0c"
+source = "git+https://github.com/ltouati/renku-virtualization.git?branch=main#0dcdba75baac46222fe20945a521b35f7950301b"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
