@@ -55,7 +55,8 @@ case "$VENDOR" in
 		require_eq 'CONFIG_DRM_XE=m'
 		require_eq 'CONFIG_DRM_XE_DISPLAY=y'
 		require_eq 'CONFIG_CMDLINE_BOOL=y'
-		require_eq 'CONFIG_CMDLINE="i915.modeset=1 snd_hda_intel.single_cmd=1 snd_hda_intel.snoop=0"'
+		require_eq 'CONFIG_CMDLINE="i915.modeset=1 i915.enable_fbc=1 snd_hda_intel.single_cmd=1 snd_hda_intel.snoop=0 snd_hda_intel.power_save=1 snd_hda_intel.power_save_controller=Y"'
+		require_eq 'CONFIG_SND_HDA_POWER_SAVE_DEFAULT=1'
 		require_eq 'CONFIG_FW_LOADER_COMPRESS=y'
 		require_eq 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y'
 		;;
