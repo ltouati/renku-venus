@@ -20,6 +20,14 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
+        c_dir.join("venus_capture_policy.c").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        c_dir.join("venus_capture_policy.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         c_dir.join("pci_bus.c").display()
     );
     println!(
@@ -38,6 +46,7 @@ fn main() {
         .include(&include_dir)
         .include(&c_dir)
         .file(c_dir.join("venus_pci_dev.c"))
+        .file(c_dir.join("venus_capture_policy.c"))
         .file(c_dir.join("pci_bus.c"))
         .file(c_dir.join("boot_probe.c"))
         .file(manifest_dir.join("src/shim.c"));

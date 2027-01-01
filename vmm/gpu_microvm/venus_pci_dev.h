@@ -14,6 +14,7 @@
 
 #include <graphics/venus/venus_protocol.h>
 #include "pci_bus.h"
+#include "venus_capture_policy.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +68,8 @@ struct venus_broker_client {
 	uint32_t peer_uid;
 	uint32_t granted_flags;
 	uint64_t connect_ms;
+	uint64_t capture_since_sec;
+	char peer_image_path[VENUS_CAPTURE_MAX_PATH_LEN];
 	uint8_t rx_buf[sizeof(struct venus_ctrl_msg)];
 	size_t rx_len;
 };
@@ -132,6 +135,13 @@ struct venus_pci_dev {
 	bool allow_test_kms_auth;
 	bool allow_test_audio_auth;
 	bool allow_test_capture_auth;
+	char capture_policy_path[VENUS_CAPTURE_MAX_PATH_LEN];
+	char capture_state_path[VENUS_CAPTURE_MAX_PATH_LEN];
+	char test_capture_peer_path[VENUS_CAPTURE_MAX_PATH_LEN];
+	struct venus_capture_denied_entry recent_denied[VENUS_CAPTURE_MAX_DENIED];
+	uint32_t recent_denied_count;
+	bool policy_reload_pending;
+	uint64_t policy_reload_done_seq;
 
 	pthread_t ctrl_thread;
 	bool ctrl_started;
@@ -157,6 +167,9 @@ int venus_pci_dev_start_ctrl_server(struct venus_pci_dev *dev,
 	const char *socket_path);
 
 void venus_pci_dev_stop_ctrl_server(struct venus_pci_dev *dev);
+
+/* Re-evaluate screen-capture allowlist, disconnect revoked capture clients, and refresh state. */
+void venus_pci_dev_reload_capture_policy(struct venus_pci_dev *dev);
 
 /* Raise H2G interrupt into guest (MSI if enabled by guest, else INTx). */
 void venus_pci_dev_kick_guest(struct venus_pci_dev *dev);

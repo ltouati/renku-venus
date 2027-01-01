@@ -296,6 +296,11 @@ run_mode_c() {
 		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
 		"$REPO_ROOT/tests/venus_vaapi_enc_policy_test.c" \
 		-o "$out/venus_vaapi_enc_policy_test"
+	build_c venus_capture_policy_test \
+		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus -I"$REPO_ROOT/vmm/gpu_microvm" \
+		"$REPO_ROOT/tests/venus_capture_policy_test.c" \
+		"$REPO_ROOT/vmm/gpu_microvm/venus_capture_policy.c" \
+		-o "$out/venus_capture_policy_test"
 	build_c venus_guestd_blob_import_test \
 		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
 		"$REPO_ROOT/tests/venus_guestd_blob_import_test.c" \
@@ -336,6 +341,7 @@ run_mode_c() {
 		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
 		"$REPO_ROOT/tests/venus_vmm_host_sec_test.c" \
 		"$REPO_ROOT/vmm/gpu_microvm/venus_pci_dev.c" \
+		"$REPO_ROOT/vmm/gpu_microvm/venus_capture_policy.c" \
 		"$REPO_ROOT/vmm/gpu_microvm/pci_bus.c" \
 		"$REPO_ROOT/lib/venus/venus_client.c" \
 		"$REPO_ROOT/lib/venus_vk/venus_vk_icd.c" \
@@ -378,7 +384,7 @@ run_mode_c() {
 	local asan_noleak="detect_leaks=0:halt_on_error=1:abort_on_error=0"
 
 	# Existing pure-logic & unit regression tests (strict LSan)
-	for t in venus_boot_probe_test venus_audio_route_test venus_display_logic_test venus_vaapi_enc_policy_test; do
+	for t in venus_boot_probe_test venus_audio_route_test venus_display_logic_test venus_vaapi_enc_policy_test venus_capture_policy_test; do
 		run_c_step "$t" 0 env ASAN_OPTIONS="$asan_strict" UBSAN_OPTIONS="$ubsan_opts" "$out/$t"
 	done
 

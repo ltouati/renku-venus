@@ -243,6 +243,13 @@ venus_bridge_stop_ctrl_server(struct venus_bridge_ctx *ctx)
 }
 
 void
+venus_bridge_reload_capture_policy(struct venus_bridge_ctx *ctx)
+{
+	if (ctx != NULL && ctx->initialized)
+		venus_pci_dev_reload_capture_policy(&ctx->dev);
+}
+
+void
 venus_bridge_kick_guest(struct venus_bridge_ctx *ctx)
 {
 	if (ctx != NULL && ctx->initialized)

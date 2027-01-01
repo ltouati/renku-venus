@@ -35,6 +35,7 @@ use vmm::system::nvmm::system::NVMMSystem;
 
 static PAUSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static RESUME_REQUESTED: AtomicBool = AtomicBool::new(false);
+static POLICY_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SELF_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static SIG_WAKE_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
@@ -90,6 +91,9 @@ extern "C" fn handle_power_signal(
     } else if sig == libc::SIGUSR2 {
         RESUME_REQUESTED.store(true, Ordering::Release);
         wake_sig_thread();
+    } else if sig == libc::SIGHUP {
+        POLICY_RELOAD_REQUESTED.store(true, Ordering::Release);
+        wake_sig_thread();
     }
 }
 
@@ -113,6 +117,7 @@ fn install_power_signal_handlers() {
         libc::sigemptyset(&raw mut sa.sa_mask);
         sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
         libc::sigaction(libc::SIGUSR2, &raw const sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGHUP, &raw const sa, std::ptr::null_mut());
     }
 }
 
@@ -597,6 +602,12 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                 if RESUME_REQUESTED.swap(false, Ordering::AcqRel) {
                     log::info!("gpu_microvm: SIGUSR2 received -> resuming vCPUs");
                     pause_bg.resume();
+                }
+                if POLICY_RELOAD_REQUESTED.swap(false, Ordering::AcqRel) {
+                    log::info!("gpu_microvm: SIGHUP received -> reloading screen-capture policy");
+                    if let Ok(guard) = venus_bg.lock() {
+                        guard.reload_capture_policy();
+                    }
                 }
                 if !pause_bg.is_paused()
                     && let Some(pt_handle) = primary_gpu_pt_handle

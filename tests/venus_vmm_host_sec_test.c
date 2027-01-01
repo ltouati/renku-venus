@@ -2370,6 +2370,213 @@ test_sec_62(void)
 }
 
 /* -------------------------------------------------------------------------- */
+/* SEC-63: Dynamic Screen-Capture Policy, Denied Log & Live SIGHUP Revocation */
+/* -------------------------------------------------------------------------- */
+
+static int
+sec63_write_policy(const char *path, const char *json)
+{
+	(void)unlink(path);
+	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+	if (fd < 0)
+		return -1;
+	(void)fchmod(fd, 0644);
+	size_t len = strlen(json);
+	ssize_t n = write(fd, json, len);
+	close(fd);
+	return (n == (ssize_t)len) ? 0 : -1;
+}
+
+static bool
+sec63_file_contains(const char *path, const char *needle)
+{
+	FILE *fp = fopen(path, "r");
+	if (fp == NULL)
+		return false;
+	char buf[4096];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+	fclose(fp);
+	buf[n] = '\0';
+	return strstr(buf, needle) != NULL;
+}
+
+static int
+sec63_attach_capture(const char *sock, int *fd_out, struct venus_ctrl_msg *rsp_out)
+{
+	*fd_out = -1;
+	memset(rsp_out, 0, sizeof(*rsp_out));
+	int fd = connect_unix_socket(sock);
+	if (fd < 0)
+		return -1;
+	struct venus_ctrl_msg req;
+	memset(&req, 0, sizeof(req));
+	req.magic = VENUS_CTRL_MAGIC;
+	req.type = VENUS_CTRL_ATTACH_REQ;
+	req.channel_class = VENUS_CHAN_CLASS_CAPTURE;
+	if (send(fd, &req, sizeof(req), MSG_NOSIGNAL) != (ssize_t)sizeof(req)) {
+		close(fd);
+		return -1;
+	}
+	struct iovec iov = { rsp_out, sizeof(*rsp_out) };
+	union {
+		char buf[CMSG_SPACE(sizeof(int))];
+		struct cmsghdr align;
+	} cmsg_buf;
+	struct msghdr msgh;
+	memset(&msgh, 0, sizeof(msgh));
+	msgh.msg_iov = &iov;
+	msgh.msg_iovlen = 1;
+	msgh.msg_control = cmsg_buf.buf;
+	msgh.msg_controllen = sizeof(cmsg_buf.buf);
+	ssize_t n = recvmsg(fd, &msgh, MSG_WAITALL);
+	for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msgh); cm != NULL;
+	     cm = CMSG_NXTHDR(&msgh, cm)) {
+		if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+			int rfd = -1;
+			memcpy(&rfd, CMSG_DATA(cm), sizeof(int));
+			if (rfd >= 0)
+				close(rfd);
+		}
+	}
+	if (n != (ssize_t)sizeof(*rsp_out)) {
+		close(fd);
+		return -1;
+	}
+	*fd_out = fd;
+	return 0;
+}
+
+static void
+test_sec_63(void)
+{
+	char tmpdir[] = "/tmp/venus_sec63_XXXXXX";
+	if (mkdtemp(tmpdir) == NULL) {
+		report_result("SEC-63", SEC_NOT_REPRODUCED, "mkdtemp failed");
+		return;
+	}
+	(void)chmod(tmpdir, 0755);
+
+	char sock[108];
+	char policy_path[256];
+	char state_path[256];
+	snprintf(sock, sizeof(sock), "%s/venus.sock", tmpdir);
+	snprintf(policy_path, sizeof(policy_path), "%s/policy.json", tmpdir);
+	snprintf(state_path, sizeof(state_path), "%s/capture_state.json", tmpdir);
+
+	if (sec63_write_policy(policy_path, "{\"version\":1,\"apps\":[]}") != 0) {
+		(void)rmdir(tmpdir);
+		report_result("SEC-63", SEC_NOT_REPRODUCED, "policy write failed");
+		return;
+	}
+
+	struct pci_bus bus;
+	pci_bus_init(&bus);
+	struct venus_pci_dev vdev;
+	void *bar2 = NULL;
+	int bar2_fd = -1;
+	int32_t bar2_area = -1;
+	const uint64_t bar2_size = 1ULL << 20;
+	if (create_shm_backing(bar2_size, &bar2, &bar2_fd, &bar2_area) != 0) {
+		pci_bus_destroy(&bus);
+		(void)unlink(policy_path);
+		(void)rmdir(tmpdir);
+		report_result("SEC-63", SEC_NOT_REPRODUCED, "shm backing failed");
+		return;
+	}
+	venus_shm_init(bar2, bar2_size, VENUS_CLIENT_RING_SIZE);
+	venus_pci_dev_init(&vdev, &bus, VENUS_DEFAULT_BAR0_GPA,
+		VENUS_DEFAULT_BAR2_GPA, bar2_size, bar2, bar2_area, bar2_fd,
+		NULL, NULL, NULL);
+	snprintf(vdev.capture_policy_path, sizeof(vdev.capture_policy_path),
+		"%s", policy_path);
+	snprintf(vdev.test_capture_peer_path, sizeof(vdev.test_capture_peer_path),
+		"%s", "/boot/system/apps/Cast");
+	if (venus_pci_dev_start_ctrl_server(&vdev, sock) != VENUS_OK) {
+		venus_pci_dev_destroy(&vdev);
+		pci_bus_destroy(&bus);
+		destroy_shm_backing(bar2, bar2_size, bar2_fd, bar2_area);
+		(void)unlink(policy_path);
+		(void)rmdir(tmpdir);
+		report_result("SEC-63", SEC_NOT_REPRODUCED, "start_ctrl_server failed");
+		return;
+	}
+
+	/* 1. Denied when not in policy; recorded in capture_state.json */
+	int fd1 = -1;
+	struct venus_ctrl_msg rsp1;
+	bool step1_ok = (sec63_attach_capture(sock, &fd1, &rsp1) == 0 &&
+		rsp1.status == VENUS_ERR_PERM);
+	if (fd1 >= 0)
+		close(fd1);
+	bool denied_recorded = sec63_file_contains(state_path,
+		"\"recent_denied\":[{\"path\":\"/boot/system/apps/Cast\"");
+
+	/* 2. Allowed once added to policy; active session published & denied cleared */
+	bool step2_ok = false;
+	bool active_recorded = false;
+	bool revoked_eof = false;
+	bool state_cleared = false;
+	bool step4_denied = false;
+	if (sec63_write_policy(policy_path,
+		"{\"version\":1,\"apps\":[{\"path\":\"/boot/system/apps/Cast\",\"allowed\":true}]}") == 0) {
+		int fd2 = -1;
+		struct venus_ctrl_msg rsp2;
+		if (sec63_attach_capture(sock, &fd2, &rsp2) == 0 &&
+		    rsp2.status == VENUS_OK && rsp2.channel_id >= 1 &&
+		    (rsp2.channel_class & VENUS_CHAN_FLAG_CAPTURE) != 0) {
+			step2_ok = true;
+			active_recorded = sec63_file_contains(state_path,
+				"\"active\":[{\"path\":\"/boot/system/apps/Cast\"") &&
+				sec63_file_contains(state_path, "\"recent_denied\":[]");
+
+			/* 3. Revoke live via reload -> client gets immediate EOF */
+			if (sec63_write_policy(policy_path,
+				"{\"version\":1,\"apps\":[{\"path\":\"/boot/system/apps/Cast\",\"allowed\":false}]}") == 0) {
+				venus_pci_dev_reload_capture_policy(&vdev);
+				struct pollfd pfd = { fd2, POLLIN | POLLHUP, 0 };
+				if (poll(&pfd, 1, 1000) > 0) {
+					char probe = 0;
+					ssize_t rn = recv(fd2, &probe, 1, MSG_DONTWAIT);
+					revoked_eof = (rn == 0 || (rn < 0 && errno != EAGAIN));
+				}
+				state_cleared = sec63_file_contains(state_path, "\"active\":[]");
+			}
+		}
+		if (fd2 >= 0)
+			close(fd2);
+
+		/* 4. Re-attach attempt after revocation is denied */
+		int fd3 = -1;
+		struct venus_ctrl_msg rsp3;
+		step4_denied = (sec63_attach_capture(sock, &fd3, &rsp3) == 0 &&
+			rsp3.status == VENUS_ERR_PERM);
+		if (fd3 >= 0)
+			close(fd3);
+	}
+
+	venus_pci_dev_stop_ctrl_server(&vdev);
+	venus_pci_dev_destroy(&vdev);
+	pci_bus_destroy(&bus);
+	destroy_shm_backing(bar2, bar2_size, bar2_fd, bar2_area);
+	(void)unlink(policy_path);
+	(void)unlink(state_path);
+	(void)rmdir(tmpdir);
+
+	if (step1_ok && denied_recorded && step2_ok && active_recorded &&
+	    revoked_eof && state_cleared && step4_denied) {
+		report_result("SEC-63", SEC_HARDENED,
+			"dynamic capture policy deny/allow, capture_state.json, and live reload revocation verified");
+	} else {
+		char detail[256];
+		snprintf(detail, sizeof(detail),
+			"s1=%d den=%d s2=%d act=%d rev_eof=%d clr=%d s4=%d",
+			step1_ok, denied_recorded, step2_ok, active_recorded,
+			revoked_eof, state_cleared, step4_denied);
+		report_result("SEC-63", SEC_REPRODUCED, detail);
+	}
+}
+
+/* -------------------------------------------------------------------------- */
 /* Main Dispatcher                                                            */
 /* -------------------------------------------------------------------------- */
 
@@ -2416,6 +2623,7 @@ main(int argc, char **argv)
 	if (should_run("SEC-58")) test_sec_58();
 	if (should_run("SEC-60")) test_sec_60();
 	if (should_run("SEC-62")) test_sec_62();
+	if (should_run("SEC-63")) test_sec_63();
 
 	if (g_strict && g_reproduced_count > 0)
 		return 1;
