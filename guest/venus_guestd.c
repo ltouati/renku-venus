@@ -1382,7 +1382,8 @@ guestd_kick_host_ch(struct guestd_state *g, uint32_t ch)
 
 
 static void
-guestd_fault_channel(struct guestd_state *g, uint32_t ch)
+guestd_fault_channel_ex(struct guestd_state *g, uint32_t ch,
+	const char *reason, int err)
 {
 	if (ch >= VENUS_MAX_CHANNELS)
 		return;
@@ -1390,6 +1391,40 @@ guestd_fault_channel(struct guestd_state *g, uint32_t ch)
 	if (c->faulted)
 		return;
 	c->faulted = true;
+
+	uint32_t h2g_head = (c->h2g.head != NULL)
+		? venus_atomic_load_acq(c->h2g.head) : 0U;
+	uint32_t h2g_tail = (c->h2g.tail != NULL)
+		? venus_atomic_load_rlx(c->h2g.tail) : 0U;
+	uint32_t g2h_head = (c->g2h.head != NULL)
+		? venus_atomic_load_rlx(c->g2h.head) : 0U;
+	uint32_t g2h_tail = (c->g2h.tail != NULL)
+		? venus_atomic_load_acq(c->g2h.tail) : 0U;
+
+	if (reason != NULL && strcmp(reason, "h2g_pop") == 0 &&
+	    c->h2g.buf != NULL && venus_is_power_of_two(c->h2g.capacity)) {
+		struct venus_msg_header raw_hdr;
+		memset(&raw_hdr, 0, sizeof(raw_hdr));
+		venus_ring_copy_out(c->h2g.buf, c->h2g.capacity, h2g_tail,
+			&raw_hdr, (uint32_t)sizeof(raw_hdr));
+		fprintf(stderr,
+			"venus_guestd: faulting ch=%u (%s rc=%d gen=%u "
+			"h2g=%u/%u(cap=%u) g2h=%u/%u(cap=%u) "
+			"hdr.magic=0x%08x hdr.opcode=%u hdr.payload=%u hdr.req=%llu)\n",
+			ch, reason, err, c->generation,
+			h2g_head, h2g_tail, c->h2g.capacity,
+			g2h_head, g2h_tail, c->g2h.capacity,
+			raw_hdr.magic, raw_hdr.opcode, raw_hdr.payload_size,
+			(unsigned long long)raw_hdr.request_id);
+	} else {
+		fprintf(stderr,
+			"venus_guestd: faulting ch=%u (%s rc=%d gen=%u "
+			"h2g=%u/%u(cap=%u) g2h=%u/%u(cap=%u))\n",
+			ch, reason != NULL ? reason : "unknown", err, c->generation,
+			h2g_head, h2g_tail, c->h2g.capacity,
+			g2h_head, g2h_tail, c->g2h.capacity);
+	}
+
 	if (c->hdr != NULL) {
 		uint32_t st = venus_atomic_load_rlx(&c->hdr->guest_status);
 		venus_atomic_store_rel(&c->hdr->guest_status, st | VENUS_STATUS_ERROR);
@@ -1419,7 +1454,7 @@ guestd_push_g2h_ch(struct guestd_state *g, uint32_t ch,
 		pthread_mutex_lock(&c->g2h_lock);
 		if (ch > 0 && venus_atomic_load_rlx(c->g2h.head) != c->g2h_head_shadow) {
 			pthread_mutex_unlock(&c->g2h_lock);
-			guestd_fault_channel(g, ch);
+			guestd_fault_channel_ex(g, ch, "g2h_head_tampered", VENUS_ERR_PROTO);
 			return;
 		}
 		int rc = venus_ring_push(&c->g2h, hdr, payload, payload_len,
@@ -1437,7 +1472,7 @@ guestd_push_g2h_ch(struct guestd_state *g, uint32_t ch,
 			return;
 		}
 		if (rc == VENUS_ERR_PROTO) {
-			guestd_fault_channel(g, ch);
+			guestd_fault_channel_ex(g, ch, "g2h_push_proto", rc);
 			return;
 		}
 		if (rc != VENUS_ERR_AGAIN)
@@ -1447,7 +1482,7 @@ guestd_push_g2h_ch(struct guestd_state *g, uint32_t ch,
 			usleep(backoff_us);
 	}
 	if (ch > 0)
-		guestd_fault_channel(g, ch);
+		guestd_fault_channel_ex(g, ch, "g2h_full_timeout", VENUS_ERR_AGAIN);
 }
 
 
@@ -3997,6 +4032,63 @@ guestd_teardown_channel(struct guestd_state *g, uint32_t ch)
 }
 
 
+static void
+guestd_reset_channel0(struct guestd_state *g, uint32_t new_gen)
+{
+	struct guestd_channel *c0 = &g->channels[0];
+	if (!c0->active || c0->hdr == NULL)
+		return;
+
+	bool was_faulted = c0->faulted;
+
+	/* Drain any in-flight KMS worker before cleaning Channel 0 state and rings. */
+	guestd_kms_worker_wait_idle(g);
+	guestd_cleanup_channel_resources(g, 0);
+
+	pthread_mutex_lock(&c0->g2h_lock);
+	venus_atomic_store_rel(&c0->hdr->h2g_head, 0U);
+	venus_atomic_store_rel(&c0->hdr->h2g_tail, 0U);
+	venus_atomic_store_rel(&c0->hdr->g2h_head, 0U);
+	venus_atomic_store_rel(&c0->hdr->g2h_tail, 0U);
+	venus_atomic_store_rel(&c0->hdr->host_waiting, 0U);
+	venus_atomic_store_rel(&c0->hdr->guest_waiting, 0U);
+	venus_atomic_store_rel(&c0->hdr->completed_fence, 0ULL);
+
+	c0->g2h_head_shadow = 0U;
+	c0->highest_completed_fence = 0ULL;
+	c0->max_signaled_fence = 0ULL;
+	c0->pending_fence_count = 0U;
+	c0->faulted = false;
+	c0->failed_gen = 0U;
+	if (new_gen != 0U)
+		c0->generation = new_gen;
+
+	uint32_t st = venus_atomic_load_rlx(&c0->hdr->guest_status);
+	st = (st & ~VENUS_STATUS_ERROR) | VENUS_STATUS_GUEST_READY;
+	venus_atomic_store_rel(&c0->hdr->guest_status, st);
+	pthread_mutex_unlock(&c0->g2h_lock);
+
+	if (g->active_ch == 0)
+		guestd_select_channel(g, 0);
+
+	if (!g->loopback && g->ch0_hdr != NULL &&
+	    g->ch0_hdr->channel_dir.magic == VENUS_CHAN_DIR_MAGIC) {
+		struct venus_channel_slot *ds0 = &g->ch0_hdr->channel_dir.slots[0];
+		venus_atomic_store_rel(&ds0->guest_gen, c0->generation);
+		venus_atomic_store_rel(&ds0->guest_state, VENUS_CHAN_GUEST_ATTACHED);
+		if (g->bar0 != NULL) {
+			pthread_mutex_lock(&g->bar0_lock);
+			g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
+			pthread_mutex_unlock(&g->bar0_lock);
+		}
+	}
+
+	fprintf(stderr,
+		"venus_guestd: reset ch=0 for reconnect (gen=%u, was_faulted=%d)\n",
+		c0->generation, was_faulted ? 1 : 0);
+}
+
+
 static bool
 guestd_sysfs_write_str(const char *path, const char *val)
 {
@@ -5964,6 +6056,16 @@ guestd_sync_pci_channels(struct guestd_state *g)
 		return false;
 
 	bool changed = false;
+	{
+		struct venus_channel_slot *ds0 = &dir->slots[0];
+		uint32_t hstate0 = venus_atomic_load_acq(&ds0->host_state);
+		uint32_t hgen0 = venus_atomic_load_acq(&ds0->generation);
+		if (hstate0 == VENUS_CHAN_STATE_ACTIVE && hgen0 != 0U &&
+		    g->channels[0].active && g->channels[0].generation != hgen0) {
+			guestd_reset_channel0(g, hgen0);
+			changed = true;
+		}
+	}
 	for (uint32_t ch = 1; ch < VENUS_MAX_CHANNELS; ch++) {
 		struct venus_channel_slot *ds = &dir->slots[ch];
 		struct guestd_channel *c = &g->channels[ch];
@@ -6220,10 +6322,12 @@ loopback_disconnect_conn(struct guestd_state *g, uint32_t idx)
 
 	if (was_attached && ch < VENUS_MAX_CHANNELS) {
 		if (ch == 0) {
-			guestd_kms_worker_wait_idle(g);
 			if (g->channels[0].client_fd == fd)
 				g->channels[0].client_fd = -1;
-			guestd_cleanup_channel_resources(g, 0);
+			uint32_t next_gen = g->channels[0].generation + 1U;
+			if (next_gen == 0U)
+				next_gen = 1U;
+			guestd_reset_channel0(g, next_gen);
 		} else {
 			if (g->channels[ch].client_fd == fd)
 				g->channels[ch].client_fd = -1;
@@ -6691,7 +6795,7 @@ guestd_drain_channel(struct guestd_state *g, uint32_t ch, uint32_t max_cmds,
 			break;
 		if (pop_rc != 0) {
 			/* SEC-26: Quarantine corrupted/malformed channel to stop 100% CPU spin. */
-			guestd_fault_channel(g, ch);
+			guestd_fault_channel_ex(g, ch, "h2g_pop", pop_rc);
 			break;
 		}
 		handle_command(g, &req, payload);
@@ -6731,6 +6835,12 @@ guestd_any_channel_has_work(struct guestd_state *g)
 	}
 	if (!g->loopback && g->ch0_hdr != NULL &&
 	    g->ch0_hdr->channel_dir.magic == VENUS_CHAN_DIR_MAGIC) {
+		struct venus_channel_slot *ds0 = &g->ch0_hdr->channel_dir.slots[0];
+		uint32_t hs0 = venus_atomic_load_acq(&ds0->host_state);
+		uint32_t hg0 = venus_atomic_load_acq(&ds0->generation);
+		if (hs0 == VENUS_CHAN_STATE_ACTIVE && hg0 != 0U &&
+		    g->channels[0].active && g->channels[0].generation != hg0)
+			return true;
 		for (uint32_t ch = 1; ch < VENUS_MAX_CHANNELS; ch++) {
 			struct venus_channel_slot *ds = &g->ch0_hdr->channel_dir.slots[ch];
 			uint32_t hs = venus_atomic_load_acq(&ds->host_state);

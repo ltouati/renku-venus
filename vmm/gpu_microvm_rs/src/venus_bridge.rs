@@ -129,6 +129,7 @@ unsafe extern "C" {
     fn venus_bridge_kick_guest(ctx: *mut VenusBridgeCtx);
     fn venus_bridge_set_host_suspend(ctx: *mut VenusBridgeCtx, suspend: bool);
     fn venus_bridge_guest_is_suspended(ctx: *const VenusBridgeCtx) -> bool;
+    fn venus_bridge_guest_is_ready(ctx: *const VenusBridgeCtx) -> bool;
     pub fn venus_bridge_nvmm_set_s3_state(machid: u32, quiesced: bool) -> c_int;
     fn venus_bridge_mmio_read(ctx: *mut VenusBridgeCtx, offset: u32) -> u32;
     fn venus_bridge_mmio_write(ctx: *mut VenusBridgeCtx, offset: u32, val: u32);
@@ -574,6 +575,11 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
     }
 
     #[must_use]
+    pub fn guest_is_ready(&self) -> bool {
+        !self.ctx.is_null() && unsafe { venus_bridge_guest_is_ready(self.ctx) }
+    }
+
+    #[must_use]
     pub fn is_dma_uncertain(&self) -> bool {
         self.dma_uncertain.load(Ordering::Acquire)
             || (!self.ctx.is_null() && unsafe { venus_bridge_dma_uncertain(self.ctx) })
@@ -820,5 +826,26 @@ mod tests {
         // Must match C `struct microvm_pt_bdf` (u16 + 3 x u8 + 1 pad = 6 bytes).
         assert_eq!(std::mem::size_of::<MicrovmPtBdfC>(), 6);
         assert_eq!(std::mem::align_of::<MicrovmPtBdfC>(), 2);
+    }
+
+    #[test]
+    fn test_guest_is_ready_tracks_bar0_status() {
+        let backend = Arc::new(TestBackend::new());
+        let mach = Arc::new(MachineHandleGuard::new(
+            unsafe { NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        ));
+        let wd = Arc::new(AtomicBool::new(false));
+        let dma = Arc::new(AtomicBool::new(false));
+
+        let mut bridge = unsafe {
+            VenusPciBridge::new(backend, mach, 4 * 1024 * 1024, false, wd, dma)
+                .expect("bridge init failed")
+        };
+
+        assert!(!bridge.guest_is_ready());
+        // Write VENUS_STATUS_GUEST_READY (1 << 1) to BAR0 VENUS_REG_STATUS (0x08).
+        bridge.mmio_write(MmioAddress(VENUS_BAR0_GPA), 0x08, &2u32.to_le_bytes());
+        assert!(bridge.guest_is_ready());
     }
 }

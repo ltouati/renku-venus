@@ -390,6 +390,13 @@ fn unlink_if_owned_regular(path: &Path) {
     }
 }
 
+fn maybe_clear_boot_marker(path: &Path, guest_ready: bool, cleared: &mut bool) {
+    if !*cleared && guest_ready {
+        unlink_if_owned_regular(path);
+        *cleared = true;
+    }
+}
+
 fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     if cli.mode == Mode::Auto {
         apply_auto_config(cli)?;
@@ -649,6 +656,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
             let mut last_kdl_seq = 0u32;
             let mut kdl_registered = false;
             let mut kdl_logged = false;
+            let mut boot_marker_cleared = false;
             while !stop_bg_clone.load(Ordering::Acquire) {
                 if PAUSE_REQUESTED.swap(false, Ordering::AcqRel) {
                     log::info!("gpu_microvm: SIGUSR1 received -> pausing vCPUs");
@@ -674,6 +682,17 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                     if let Ok(guard) = venus_bg.lock() {
                         guard.reload_capture_policy();
                     }
+                }
+                if !boot_marker_cleared
+                    && let Ok(guard) = venus_bg.try_lock()
+                {
+                    let ready = guard.guest_is_ready();
+                    drop(guard);
+                    maybe_clear_boot_marker(
+                        Path::new(VENUS_CTRL_BOOT_MARKER),
+                        ready,
+                        &mut boot_marker_cleared,
+                    );
                 }
                 if !pause_bg.is_paused()
                     && let Some(pt_handle) = primary_gpu_pt_handle
@@ -725,7 +744,8 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                     }
                     last_kdl_seq = info.seq;
                 }
-                let poll_ms = if !kdl_registered && !pause_bg.is_paused() {
+                let poll_ms = if (!kdl_registered || !boot_marker_cleared) && !pause_bg.is_paused()
+                {
                     250
                 } else {
                     2000
@@ -954,5 +974,47 @@ mod tests {
             assert!(cli::MAX_SHM_MIB <= 256);
             assert!(venus_bridge::VENUS_BAR2_GPA + (cli::MAX_SHM_MIB << 20) <= 0xE000_0000);
         }
+    }
+
+    #[test]
+    fn test_clear_boot_marker_on_guest_ready() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpu-microvm-boot-marker-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let marker = dir.join("renku-venus.booting");
+        fs::write(&marker, "").unwrap();
+        let mut cleared = false;
+
+        // While guest is not ready yet, keep boot marker intact.
+        maybe_clear_boot_marker(&marker, false, &mut cleared);
+        assert!(!cleared);
+        assert!(marker.exists());
+
+        // Once guest reports VENUS_STATUS_GUEST_READY, remove regular owned marker.
+        maybe_clear_boot_marker(&marker, true, &mut cleared);
+        assert!(cleared);
+        assert!(!marker.exists());
+
+        // Subsequent calls remain idempotent and do not unlink a newly created file.
+        fs::write(&marker, "recreated").unwrap();
+        maybe_clear_boot_marker(&marker, true, &mut cleared);
+        assert!(marker.exists());
+        let _ = fs::remove_file(&marker);
+
+        // Symlink markers must never be unlinked.
+        let target = dir.join("keep_me");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        let mut sym_cleared = false;
+        maybe_clear_boot_marker(&marker, true, &mut sym_cleared);
+        assert!(sym_cleared);
+        assert!(fs::symlink_metadata(&marker).is_ok());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

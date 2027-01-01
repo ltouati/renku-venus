@@ -668,6 +668,39 @@ test_boot_wait_state_machine(void)
 	while (venus_boot_wait_should_retry(&bw, false))
 		retries++;
 	CHECK(retries == VENUS_BOOT_WAIT_GRACE_TICKS - 1U);
+
+	/* 5. Wall-clock bound: when each connect() stalls for 5s (e.g. HELLO
+	 *    timeout against a hung Channel 0) while boot marker persists, stop
+	 *    at VENUS_BOOT_WAIT_MAX_US (20s / 4 attempts) instead of 200 ticks
+	 *    (17 minutes!). */
+	int64_t t = 1000000LL;
+	venus_boot_wait_init_at(&bw, true, t);
+	CHECK(venus_boot_wait_should_retry_at(&bw, true, t + 5000000LL));
+	CHECK(venus_boot_wait_should_retry_at(&bw, true, t + 10000000LL));
+	CHECK(venus_boot_wait_should_retry_at(&bw, true, t + 15000000LL));
+	CHECK(!venus_boot_wait_should_retry_at(&bw, true, t + VENUS_BOOT_WAIT_MAX_US));
+	CHECK(bw.ticks == 4U);
+
+	/* 6. Wall-clock grace bound without boot marker (2.5s): 1.5s connect
+	 *    stalls stop at 3.0s instead of 25 * 1.5s. */
+	venus_boot_wait_init_at(&bw, true, t);
+	CHECK(venus_boot_wait_should_retry_at(&bw, false, t + 1500000LL));
+	CHECK(!venus_boot_wait_should_retry_at(&bw, false, t + 3000000LL));
+
+	/* 7. Wall-clock no-pkg bound (200ms): a single 500ms connect stall
+	 *    terminates immediately. */
+	venus_boot_wait_init_at(&bw, false, t);
+	CHECK(!venus_boot_wait_should_retry_at(&bw, false, t + 500000LL));
+
+	/* 8. Wall-clock bound still applies after boot marker disappears if
+	 *    overall 20s budget is already exhausted. */
+	venus_boot_wait_init_at(&bw, true, t);
+	CHECK(venus_boot_wait_should_retry_at(&bw, true, t + 19000000LL));
+	CHECK(!venus_boot_wait_should_retry_at(&bw, false, t + VENUS_BOOT_WAIT_MAX_US));
+
+	/* 9. Monotonic clock going backwards does not underflow or prematurely fail. */
+	venus_boot_wait_init_at(&bw, true, 5000000LL);
+	CHECK(venus_boot_wait_should_retry_at(&bw, true, 4000000LL));
 }
 
 

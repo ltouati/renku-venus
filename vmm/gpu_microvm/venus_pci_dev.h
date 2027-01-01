@@ -128,6 +128,7 @@ struct venus_pci_dev {
 	struct venus_broker_client clients[VENUS_MAX_BROKER_CONNS];
 	struct venus_broker_slot slots[VENUS_MAX_CHANNELS];
 	int kms_owner_idx;	/* Index in clients[] owning Channel 0, or -1 */
+	bool ch0_ever_attached;	/* True once any KMS owner attached to Channel 0 */
 	uint32_t closing_slot_count;
 	uint64_t closing_timeout_ms;
 	bool dma_uncertain;
@@ -181,6 +182,7 @@ void venus_pci_dev_kick_guest(struct venus_pci_dev *dev);
 /* Host-initiated S3 suspend handshake via BAR0 VENUS_REG_STATUS. */
 void venus_pci_dev_set_host_suspend(struct venus_pci_dev *dev, bool suspend);
 bool venus_pci_dev_guest_is_suspended(const struct venus_pci_dev *dev);
+bool venus_pci_dev_guest_is_ready(const struct venus_pci_dev *dev);
 
 /* BAR0 MMIO dispatch (offset relative to BAR0 base). */
 uint32_t venus_pci_dev_mmio_read(struct venus_pci_dev *dev, uint32_t offset);

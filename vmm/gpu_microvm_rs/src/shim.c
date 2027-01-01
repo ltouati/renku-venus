@@ -285,6 +285,14 @@ venus_bridge_guest_is_suspended(const struct venus_bridge_ctx *ctx)
 	return venus_pci_dev_guest_is_suspended(&ctx->dev);
 }
 
+bool
+venus_bridge_guest_is_ready(const struct venus_bridge_ctx *ctx)
+{
+	if (ctx == NULL || !ctx->initialized)
+		return false;
+	return venus_pci_dev_guest_is_ready(&ctx->dev);
+}
+
 int
 venus_bridge_nvmm_set_s3_state(uint32_t machid, bool quiesced)
 {

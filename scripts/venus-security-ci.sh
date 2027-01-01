@@ -292,6 +292,14 @@ run_mode_c() {
 		"$REPO_ROOT/tests/venus_video_worker_respawn_test.c" \
 		"$REPO_ROOT/lib/venus/venus_client.c" \
 		-o "$out/venus_video_worker_respawn_test" -lpthread -lm
+	build_c venus_ch0_recovery_test \
+		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
+		"$REPO_ROOT/tests/venus_ch0_recovery_test.c" \
+		"$REPO_ROOT/vmm/gpu_microvm/venus_pci_dev.c" \
+		"$REPO_ROOT/vmm/gpu_microvm/venus_capture_policy.c" \
+		"$REPO_ROOT/vmm/gpu_microvm/pci_bus.c" \
+		"$REPO_ROOT/lib/venus/venus_client.c" \
+		-o "$out/venus_ch0_recovery_test" -lpthread -lm
 	build_c venus_vaapi_enc_policy_test \
 		gcc $san -std=c11 -D_GNU_SOURCE $warn $inc_venus \
 		"$REPO_ROOT/tests/venus_vaapi_enc_policy_test.c" \
@@ -406,6 +414,9 @@ run_mode_c() {
 		env VK_DRIVER_FILES="$lvp_icd" ASAN_OPTIONS="$asan_noleak" UBSAN_OPTIONS="$ubsan_opts" \
 		"$out/venus_video_worker_respawn_test" "$out/venus_guestd_asan" \
 		"$out/libvenus_test_vaapi_shim.so"
+	run_c_step venus_ch0_recovery_test 0 \
+		env VK_DRIVER_FILES="$lvp_icd" ASAN_OPTIONS="$asan_noleak" UBSAN_OPTIONS="$ubsan_opts" \
+		"$out/venus_ch0_recovery_test" --guestd "$out/venus_guestd_asan"
 	run_c_step venus_guestd_blob_import_test 0 \
 		env ASAN_OPTIONS="$asan_noleak" UBSAN_OPTIONS="$ubsan_opts" \
 		"$out/venus_guestd_blob_import_test"

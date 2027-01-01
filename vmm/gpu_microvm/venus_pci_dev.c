@@ -646,6 +646,25 @@ venus_pci_dev_guest_is_suspended(const struct venus_pci_dev *dev)
 
 
 bool
+venus_pci_dev_guest_is_ready(const struct venus_pci_dev *dev)
+{
+	if (dev == NULL)
+		return false;
+	struct venus_pci_dev *mdev = (struct venus_pci_dev *)dev;
+	pthread_mutex_lock(&mdev->lock);
+	bool ready = (mdev->status & VENUS_STATUS_GUEST_READY) != 0;
+	if (!ready && mdev->shm_hva != NULL) {
+		const struct venus_shm_header *hdr =
+			(const struct venus_shm_header *)mdev->shm_hva;
+		ready = (venus_atomic_load_acq(&hdr->guest_status)
+			& VENUS_STATUS_GUEST_READY) != 0;
+	}
+	pthread_mutex_unlock(&mdev->lock);
+	return ready;
+}
+
+
+bool
 venus_pci_dev_match_bar0(const struct venus_pci_dev *dev, uint64_t gpa,
 	uint32_t *offset_out)
 {
@@ -931,10 +950,12 @@ venus_disconnect_client_idx(struct venus_pci_dev *dev, int idx)
 	c->peer_image_path[0] = '\0';
 	c->rx_len = 0;
 
+	if (dev->kms_owner_idx == idx)
+		dev->kms_owner_idx = -1;
+
 	if (was_attached) {
 		if (ch == 0) {
-			if (dev->kms_owner_idx == idx)
-				dev->kms_owner_idx = -1;
+			/* kms_owner_idx already cleared above. */
 		} else if (ch < VENUS_MAX_CHANNELS &&
 		           dev->slots[ch].state == VENUS_SLOT_ACTIVE &&
 		           dev->slots[ch].generation == gen) {
@@ -1182,13 +1203,66 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 		int32_t bar2_area = dev->shm_area_id;
 		uint64_t bar2_size = dev->shm_size;
 		int sfd = dev->shm_fd;
+		struct venus_shm_header *hdr = (struct venus_shm_header *)dev->shm_hva;
+
+		/* Reserve Channel 0 ownership before releasing dev->lock for any reset wait. */
 		dev->kms_owner_idx = idx;
+
+		bool need_reset = dev->ch0_ever_attached ||
+			(hdr != NULL &&
+			 (venus_atomic_load_acq(&hdr->guest_status) & VENUS_STATUS_ERROR) != 0U);
+		uint32_t reset_gen = 0U;
+		if (need_reset && hdr != NULL &&
+		    hdr->channel_dir.magic == VENUS_CHAN_DIR_MAGIC) {
+			reset_gen = dev->slots[0].generation + 1U;
+			if (reset_gen == 0U)
+				reset_gen = 1U;
+			dev->slots[0].generation = reset_gen;
+			venus_atomic_store_rel(&hdr->channel_dir.slots[0].generation,
+				reset_gen);
+			venus_atomic_store_rel(&hdr->channel_dir.slots[0].host_state,
+				VENUS_CHAN_STATE_ACTIVE);
+		}
+
+		if (reset_gen != 0U) {
+			pthread_mutex_unlock(&dev->lock);
+			venus_pci_dev_kick_guest(dev);
+
+			/* Wait (bounded 500ms) for guestd to drain kms_worker, reset
+			 * Channel 0 rings/fault state, and acknowledge guest_gen == reset_gen
+			 * before handing BAR2 to the reconnecting app_server. */
+			const uint64_t reset_timeout_ms = 500ULL;
+			uint64_t start_ms = venus_monotonic_ms();
+			bool rekicked = false;
+			while (venus_atomic_load_acq(&hdr->channel_dir.slots[0].guest_gen)
+			       != reset_gen) {
+				uint64_t now_ms = venus_monotonic_ms();
+				uint64_t elapsed = (now_ms >= start_ms) ? (now_ms - start_ms) : 0ULL;
+				if (elapsed >= reset_timeout_ms)
+					break;
+				if (!rekicked && elapsed >= 100ULL) {
+					venus_pci_dev_kick_guest(dev);
+					rekicked = true;
+				}
+				usleep(2000);
+			}
+
+			pthread_mutex_lock(&dev->lock);
+			if (!dev->ctrl_running || dev->clients[idx].fd != cfd ||
+			    dev->kms_owner_idx != idx) {
+				if (dev->kms_owner_idx == idx)
+					dev->kms_owner_idx = -1;
+				pthread_mutex_unlock(&dev->lock);
+				return;
+			}
+		}
+
+		dev->ch0_ever_attached = true;
 		c = &dev->clients[idx];
 		c->attached = true;
 		c->channel_id = 0;
 		c->generation = dev->slots[0].generation;
 		c->granted_flags = granted_flags;
-		struct venus_shm_header *hdr = (struct venus_shm_header *)dev->shm_hva;
 		if (hdr != NULL) {
 			hdr->channel_dir.slots[0].peer_pid = peer_pid;
 			hdr->channel_dir.slots[0].peer_uid = peer_uid;

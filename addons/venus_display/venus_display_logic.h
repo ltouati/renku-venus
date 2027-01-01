@@ -905,16 +905,21 @@ venus_copy_fb_dirty_rect(void* dst, const void* src,
 #define VENUS_BOOT_WAIT_NO_PKG_TICKS	2U
 #define VENUS_BOOT_WAIT_GRACE_TICKS		25U
 #define VENUS_BOOT_WAIT_MAX_TICKS		200U
+#define VENUS_BOOT_WAIT_NO_PKG_US		((int64_t)VENUS_BOOT_WAIT_NO_PKG_TICKS * VENUS_BOOT_WAIT_POLL_US)
+#define VENUS_BOOT_WAIT_GRACE_US		((int64_t)VENUS_BOOT_WAIT_GRACE_TICKS * VENUS_BOOT_WAIT_POLL_US)
+#define VENUS_BOOT_WAIT_MAX_US			((int64_t)VENUS_BOOT_WAIT_MAX_TICKS * VENUS_BOOT_WAIT_POLL_US)
 
 struct venus_boot_wait_state {
 	bool		guest_pkg_present;
 	bool		saw_boot_marker;
 	uint32_t	ticks;
 	uint32_t	post_marker_fail_ticks;
+	int64_t		start_us;
 };
 
 static inline void
-venus_boot_wait_init(struct venus_boot_wait_state* st, bool guest_pkg_present)
+venus_boot_wait_init_at(struct venus_boot_wait_state* st,
+	bool guest_pkg_present, int64_t start_us)
 {
 	if (st == NULL)
 		return;
@@ -922,6 +927,44 @@ venus_boot_wait_init(struct venus_boot_wait_state* st, bool guest_pkg_present)
 	st->saw_boot_marker = false;
 	st->ticks = 0;
 	st->post_marker_fail_ticks = 0;
+	st->start_us = start_us;
+}
+
+static inline void
+venus_boot_wait_init(struct venus_boot_wait_state* st, bool guest_pkg_present)
+{
+	venus_boot_wait_init_at(st, guest_pkg_present, 0LL);
+}
+
+static inline bool
+venus_boot_wait_should_retry_at(struct venus_boot_wait_state* st,
+	bool boot_marker_present, int64_t now_us)
+{
+	if (st == NULL)
+		return false;
+	int64_t elapsed_us = (now_us >= st->start_us)
+		? (now_us - st->start_us) : 0LL;
+	st->ticks++;
+	if (boot_marker_present) {
+		st->saw_boot_marker = true;
+		st->post_marker_fail_ticks = 0;
+		return st->ticks < VENUS_BOOT_WAIT_MAX_TICKS
+			&& elapsed_us < VENUS_BOOT_WAIT_MAX_US;
+	}
+	if (st->saw_boot_marker) {
+		/* Boot marker disappeared: allow 2 final retries in case the socket
+		 * just bound, then fail fast instead of stalling for 20s. */
+		st->post_marker_fail_ticks++;
+		return st->post_marker_fail_ticks < 2U
+			&& st->ticks < VENUS_BOOT_WAIT_MAX_TICKS
+			&& elapsed_us < VENUS_BOOT_WAIT_MAX_US;
+	}
+	if (st->guest_pkg_present) {
+		return st->ticks < VENUS_BOOT_WAIT_GRACE_TICKS
+			&& elapsed_us < VENUS_BOOT_WAIT_GRACE_US;
+	}
+	return st->ticks < VENUS_BOOT_WAIT_NO_PKG_TICKS
+		&& elapsed_us < VENUS_BOOT_WAIT_NO_PKG_US;
 }
 
 static inline bool
@@ -930,22 +973,9 @@ venus_boot_wait_should_retry(struct venus_boot_wait_state* st,
 {
 	if (st == NULL)
 		return false;
-	st->ticks++;
-	if (boot_marker_present) {
-		st->saw_boot_marker = true;
-		st->post_marker_fail_ticks = 0;
-		return st->ticks < VENUS_BOOT_WAIT_MAX_TICKS;
-	}
-	if (st->saw_boot_marker) {
-		/* Boot marker disappeared: allow 2 final retries in case the socket
-		 * just bound, then fail fast instead of stalling for 20s. */
-		st->post_marker_fail_ticks++;
-		return st->post_marker_fail_ticks < 2U
-			&& st->ticks < VENUS_BOOT_WAIT_MAX_TICKS;
-	}
-	if (st->guest_pkg_present)
-		return st->ticks < VENUS_BOOT_WAIT_GRACE_TICKS;
-	return st->ticks < VENUS_BOOT_WAIT_NO_PKG_TICKS;
+	int64_t synth_us = st->start_us
+		+ (int64_t)st->ticks * VENUS_BOOT_WAIT_POLL_US;
+	return venus_boot_wait_should_retry_at(st, boot_marker_present, synth_us);
 }
 
 /* Maximum BAR2 desktop SHM allocation (supports 2-page flipping up to 4K). */

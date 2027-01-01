@@ -849,7 +849,7 @@ venus_init_accelerant(int fd)
 		bool guestPkg = (stat("/boot/system/data/venus", &sb) == 0
 			&& S_ISDIR(sb.st_mode));
 		struct venus_boot_wait_state bootWait;
-		venus_boot_wait_init(&bootWait, guestPkg);
+		venus_boot_wait_init_at(&bootWait, guestPkg, system_time());
 		int rc = -1;
 		for (;;) {
 			rc = venus_client_connect_ex(sock, "venus_display.accelerant",
@@ -858,8 +858,10 @@ venus_init_accelerant(int fd)
 				break;
 			bool booting = (lstat("/var/run/venus/renku-venus.booting", &sb) == 0
 				&& S_ISREG(sb.st_mode) && sb.st_uid == 0);
-			if (!venus_boot_wait_should_retry(&bootWait, booting))
+			if (!venus_boot_wait_should_retry_at(&bootWait, booting,
+					system_time())) {
 				break;
+			}
 			snooze(VENUS_BOOT_WAIT_POLL_US);
 		}
 		if (rc != 0 || st->client == NULL) {
