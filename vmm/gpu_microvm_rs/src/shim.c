@@ -246,7 +246,19 @@ void
 venus_bridge_reload_capture_policy(struct venus_bridge_ctx *ctx)
 {
 	if (ctx != NULL && ctx->initialized)
-		venus_pci_dev_reload_capture_policy(&ctx->dev);
+		venus_pci_dev_request_reload_capture_policy(&ctx->dev);
+}
+
+void
+venus_bridge_signal_write_byte(int fd)
+{
+	if (fd < 0)
+		return;
+	int saved_errno = errno;
+	unsigned char b = 1;
+	ssize_t r = write(fd, &b, 1);
+	(void)r;
+	errno = saved_errno;
 }
 
 void

@@ -14,11 +14,14 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static _Atomic uint64_t g_state_tmp_seq = 0;
 
 static const char *const kBuiltinSystemServers[] = {
 	"/boot/system/servers/app_server",
@@ -111,30 +114,36 @@ venus_capture_path_is_valid_app(const char *path)
 	return true;
 }
 
-static bool
-verify_parent_dir_safe(const char *file_path, bool require_root_owned)
+static int
+open_verified_parent_dir(const char *file_path, bool require_root_owned,
+	const char **base_out)
 {
+	if (file_path == NULL || file_path[0] != '/')
+		return -1;
 	const char *slash = strrchr(file_path, '/');
-	if (slash == NULL || slash == file_path)
-		return false;
+	if (slash == NULL || slash == file_path || slash[1] == '\0')
+		return -1;
 	size_t dir_len = (size_t)(slash - file_path);
 	if (dir_len >= VENUS_CAPTURE_MAX_PATH_LEN)
-		return false;
+		return -1;
 
 	char dir_path[VENUS_CAPTURE_MAX_PATH_LEN];
 	memcpy(dir_path, file_path, dir_len);
 	dir_path[dir_len] = '\0';
 
+	int dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dir_fd < 0)
+		return -1;
+
 	struct stat st;
-	if (lstat(dir_path, &st) != 0)
-		return false;
-	if (!S_ISDIR(st.st_mode))
-		return false;
-	if ((st.st_mode & 0022U) != 0)
-		return false;
-	if (require_root_owned && st.st_uid != 0U)
-		return false;
-	return true;
+	if (fstat(dir_fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    (st.st_mode & 0022U) != 0 ||
+	    (require_root_owned && st.st_uid != 0U)) {
+		close(dir_fd);
+		return -1;
+	}
+	*base_out = slash + 1;
+	return dir_fd;
 }
 
 /* --- Minimal strict JSON reader for {"version":1,"apps":[{"path":"...","allowed":true}]} --- */
@@ -337,6 +346,24 @@ json_skip_value(struct json_cursor *c, int depth)
 }
 
 static bool
+json_parse_uint(struct json_cursor *c, uint64_t *out)
+{
+	json_skip_ws(c);
+	if (c->p >= c->end || !isdigit((unsigned char)*c->p))
+		return false;
+	uint64_t val = 0;
+	while (c->p < c->end && isdigit((unsigned char)*c->p)) {
+		uint64_t d = (uint64_t)(*c->p - '0');
+		if (val > (UINT64_MAX - d) / 10U)
+			return false;
+		val = val * 10U + d;
+		c->p++;
+	}
+	*out = val;
+	return true;
+}
+
+static bool
 parse_policy_json(const char *buf, size_t len, const char *target_app, bool *out_allowed)
 {
 	struct json_cursor c = { buf, buf + len };
@@ -345,6 +372,7 @@ parse_policy_json(const char *buf, size_t len, const char *target_app, bool *out
 	if (!json_consume_char(&c, '{'))
 		return false;
 
+	bool saw_version = false;
 	bool saw_apps = false;
 	bool matched_allow = false;
 	bool matched_deny = false;
@@ -352,7 +380,7 @@ parse_policy_json(const char *buf, size_t len, const char *target_app, bool *out
 	json_skip_ws(&c);
 	if (c.p < c.end && *c.p == '}') {
 		c.p++;
-		return false; /* Missing "apps" array */
+		return false; /* Missing "version" and "apps" */
 	}
 
 	for (;;) {
@@ -362,7 +390,14 @@ parse_policy_json(const char *buf, size_t len, const char *target_app, bool *out
 		if (!json_consume_char(&c, ':'))
 			return false;
 
-		if (strcmp(key, "apps") == 0) {
+		if (strcmp(key, "version") == 0) {
+			if (saw_version)
+				return false;
+			uint64_t ver = 0;
+			if (!json_parse_uint(&c, &ver) || ver != 1U)
+				return false;
+			saw_version = true;
+		} else if (strcmp(key, "apps") == 0) {
 			if (saw_apps)
 				return false;
 			saw_apps = true;
@@ -387,42 +422,48 @@ parse_policy_json(const char *buf, size_t len, const char *target_app, bool *out
 					json_skip_ws(&c);
 					if (c.p < c.end && *c.p == '}') {
 						c.p++;
-					} else {
-						for (;;) {
-							char ekey[64];
-							if (!json_parse_string(&c, ekey, sizeof(ekey)))
-								return false;
-							if (!json_consume_char(&c, ':'))
-								return false;
-							if (strcmp(ekey, "path") == 0) {
-								if (!json_parse_string(&c, entry_path, sizeof(entry_path)))
-									return false;
-								has_path = true;
-							} else if (strcmp(ekey, "allowed") == 0) {
-								if (!json_parse_bool(&c, &entry_allowed))
-									return false;
-								has_allowed = true;
-							} else {
-								if (!json_skip_value(&c, 2))
-									return false;
-							}
-							json_skip_ws(&c);
-							if (c.p >= c.end)
-								return false;
-							if (*c.p == ',') {
-								c.p++;
-								continue;
-							}
-							if (*c.p == '}') {
-								c.p++;
-								break;
-							}
+						return false; /* Empty entry object is malformed */
+					}
+					for (;;) {
+						char ekey[64];
+						if (!json_parse_string(&c, ekey, sizeof(ekey)))
 							return false;
+						if (!json_consume_char(&c, ':'))
+							return false;
+						if (strcmp(ekey, "path") == 0) {
+							if (has_path)
+								return false; /* Reject duplicate "path" key */
+							if (!json_parse_string(&c, entry_path, sizeof(entry_path)))
+								return false;
+							has_path = true;
+						} else if (strcmp(ekey, "allowed") == 0) {
+							if (has_allowed)
+								return false; /* Reject duplicate "allowed" key */
+							if (!json_parse_bool(&c, &entry_allowed))
+								return false;
+							has_allowed = true;
+						} else {
+							if (!json_skip_value(&c, 2))
+								return false;
 						}
+						json_skip_ws(&c);
+						if (c.p >= c.end)
+							return false;
+						if (*c.p == ',') {
+							c.p++;
+							continue;
+						}
+						if (*c.p == '}') {
+							c.p++;
+							break;
+						}
+						return false;
 					}
 
-					if (has_path && has_allowed &&
-					    venus_capture_path_is_valid_app(entry_path) &&
+					if (!has_path || !has_allowed)
+						return false;
+
+					if (venus_capture_path_is_valid_app(entry_path) &&
 					    strcmp(entry_path, target_app) == 0) {
 						if (entry_allowed)
 							matched_allow = true;
@@ -464,7 +505,7 @@ parse_policy_json(const char *buf, size_t len, const char *target_app, bool *out
 	}
 
 	json_skip_ws(&c);
-	if (c.p != c.end || !saw_apps)
+	if (c.p != c.end || !saw_version || !saw_apps)
 		return false;
 
 	/* Deny wins if duplicate entries disagree. */
@@ -486,9 +527,19 @@ venus_capture_policy_check_file(const char *policy_path,
 	const char *path = (policy_path != NULL && policy_path[0] != '\0')
 		? policy_path : VENUS_CAPTURE_POLICY_DEFAULT_PATH;
 
-	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-	if (fd < 0) {
+	const char *base = NULL;
+	int dir_fd = open_verified_parent_dir(path, require_root_owned, &base);
+	if (dir_fd < 0) {
 		if (errno == ENOENT)
+			return venus_capture_is_default_app(app_path);
+		return false;
+	}
+
+	int fd = openat(dir_fd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	int open_err = errno;
+	close(dir_fd);
+	if (fd < 0) {
+		if (open_err == ENOENT)
 			return venus_capture_is_default_app(app_path);
 		return false;
 	}
@@ -497,8 +548,7 @@ venus_capture_policy_check_file(const char *policy_path,
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
 	    st.st_size < 0 || (uint64_t)st.st_size > VENUS_CAPTURE_MAX_POLICY_BYTES ||
 	    (st.st_mode & 0022U) != 0 ||
-	    (require_root_owned && st.st_uid != 0U) ||
-	    !verify_parent_dir_safe(path, require_root_owned)) {
+	    (require_root_owned && st.st_uid != 0U)) {
 		close(fd);
 		return false;
 	}
@@ -591,18 +641,26 @@ venus_capture_state_write_atomic(const char *state_path,
 	const char *path = (state_path != NULL && state_path[0] != '\0')
 		? state_path : VENUS_CAPTURE_STATE_DEFAULT_PATH;
 
-	if (!verify_parent_dir_safe(path, (geteuid() == 0)))
+	const char *base = NULL;
+	int dir_fd = open_verified_parent_dir(path, (geteuid() == 0), &base);
+	if (dir_fd < 0)
 		return venus_neg_errno(EPERM);
 
+	if (active == NULL)
+		active_count = 0;
+	if (denied == NULL)
+		denied_count = 0;
 	if (active_count > 32U)
 		active_count = 32U;
 	if (denied_count > VENUS_CAPTURE_MAX_DENIED)
 		denied_count = VENUS_CAPTURE_MAX_DENIED;
 
-	const size_t cap = 32U * 1024U;
+	const size_t cap = 64U * 1024U;
 	char *buf = (char *)malloc(cap);
-	if (buf == NULL)
+	if (buf == NULL) {
+		close(dir_fd);
 		return venus_neg_errno(ENOMEM);
+	}
 
 	size_t pos = 0;
 	buf[0] = '\0';
@@ -631,25 +689,37 @@ venus_capture_state_write_atomic(const char *state_path,
 	ok = ok && append_lit(buf, cap, &pos, "]}\n");
 	if (!ok) {
 		free(buf);
+		close(dir_fd);
 		return venus_neg_errno(ENOSPC);
 	}
 
-	char tmp_path[VENUS_CAPTURE_MAX_PATH_LEN];
-	int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%u",
-		path, (unsigned int)getpid());
-	if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+	uint64_t seq = atomic_fetch_add_explicit(&g_state_tmp_seq, 1U,
+		memory_order_relaxed);
+	char tmp_name[256];
+	int tn = snprintf(tmp_name, sizeof(tmp_name), ".%s.tmp.%u.%llu",
+		base, (unsigned int)getpid(), (unsigned long long)seq);
+	if (tn <= 0 || (size_t)tn >= sizeof(tmp_name)) {
 		free(buf);
+		close(dir_fd);
 		return venus_neg_errno(ENAMETOOLONG);
 	}
 
-	(void)unlink(tmp_path);
-	int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	int fd = openat(dir_fd, tmp_name,
+		O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
 	if (fd < 0) {
 		int err = venus_neg_errno(errno);
 		free(buf);
+		close(dir_fd);
 		return err;
 	}
-	(void)fchmod(fd, 0644);
+	if (fchmod(fd, 0644) != 0) {
+		int err = venus_neg_errno(errno);
+		close(fd);
+		(void)unlinkat(dir_fd, tmp_name, 0);
+		close(dir_fd);
+		free(buf);
+		return err;
+	}
 
 	size_t written = 0;
 	while (written < pos) {
@@ -659,7 +729,8 @@ venus_capture_state_write_atomic(const char *state_path,
 				continue;
 			int err = venus_neg_errno(errno);
 			close(fd);
-			(void)unlink(tmp_path);
+			(void)unlinkat(dir_fd, tmp_name, 0);
+			close(dir_fd);
 			free(buf);
 			return err;
 		}
@@ -668,10 +739,12 @@ venus_capture_state_write_atomic(const char *state_path,
 	close(fd);
 	free(buf);
 
-	if (rename(tmp_path, path) != 0) {
+	if (renameat(dir_fd, tmp_name, dir_fd, base) != 0) {
 		int err = venus_neg_errno(errno);
-		(void)unlink(tmp_path);
+		(void)unlinkat(dir_fd, tmp_name, 0);
+		close(dir_fd);
 		return err;
 	}
+	close(dir_fd);
 	return 0;
 }

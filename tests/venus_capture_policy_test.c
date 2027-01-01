@@ -111,13 +111,24 @@ main(void)
 	CHECK(!venus_capture_policy_check_file(linkpath, "/boot/system/apps/Cast", false), "symlink policy rejected");
 	(void)unlink(linkpath);
 
-	/* 8. Security: malformed JSON fails closed */
+	/* 8. Security: malformed JSON, duplicate entry keys, wrong version, and FIFO fail closed */
 	write_file(policy, "{\"version\":1,\"apps\":[{\"path\":\"/boot/system/apps/Cast\",\"allowed\":true}", 0644);
 	CHECK(!venus_capture_policy_check_file(policy, "/boot/system/apps/Cast", false), "truncated JSON fails closed");
+	write_file(policy, "{\"version\":2,\"apps\":[{\"path\":\"/boot/system/apps/Cast\",\"allowed\":true}]}", 0644);
+	CHECK(!venus_capture_policy_check_file(policy, "/boot/system/apps/Cast", false), "unsupported version fails closed");
+	write_file(policy, "{\"version\":1,\"apps\":[{\"path\":\"/boot/system/apps/Cast\",\"allowed\":false,\"allowed\":true}]}", 0644);
+	CHECK(!venus_capture_policy_check_file(policy, "/boot/system/apps/Cast", false), "duplicate allowed key fails closed");
 
-	/* 9. Atomic runtime capture_state.json writer */
+	char fifopath[512];
+	snprintf(fifopath, sizeof(fifopath), "%s/fifo.json", tmpdir);
+	CHECK(mkfifo(fifopath, 0644) == 0, "mkfifo");
+	CHECK(!venus_capture_policy_check_file(fifopath, "/boot/system/apps/Cast", false), "FIFO fails closed without blocking");
+	(void)unlink(fifopath);
+
+	/* 9. Atomic runtime capture_state.json writer (including NULL pointer safety) */
 	char statepath[512];
 	snprintf(statepath, sizeof(statepath), "%s/capture_state.json", tmpdir);
+	CHECK(venus_capture_state_write_atomic(statepath, NULL, 3, NULL, 2) == 0, "NULL pointers clamped cleanly");
 	struct venus_capture_active_entry act[1];
 	memset(act, 0, sizeof(act));
 	snprintf(act[0].path, sizeof(act[0].path), "%s", "/boot/system/apps/Cast");

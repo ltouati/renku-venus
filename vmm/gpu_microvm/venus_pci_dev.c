@@ -171,6 +171,7 @@ venus_publish_capture_state(struct venus_pci_dev *dev)
 	size_t active_count = 0;
 	size_t denied_count = 0;
 
+	pthread_mutex_lock(&dev->state_write_lock);
 	pthread_mutex_lock(&dev->lock);
 	if (dev->capture_state_path[0] != '\0') {
 		snprintf(state_path, sizeof(state_path), "%s", dev->capture_state_path);
@@ -204,6 +205,7 @@ venus_publish_capture_state(struct venus_pci_dev *dev)
 
 	(void)venus_capture_state_write_atomic(state_path, active, active_count,
 		denied, denied_count);
+	pthread_mutex_unlock(&dev->state_write_lock);
 }
 
 
@@ -445,6 +447,7 @@ venus_pci_dev_init(struct venus_pci_dev *dev, struct pci_bus *bus,
 		| VENUS_FEAT_MULTI_CLIENT;
 	dev->irq_mask = VENUS_IRQ_H2G_RING;
 	pthread_mutex_init(&dev->lock, NULL);
+	pthread_mutex_init(&dev->state_write_lock, NULL);
 
 	for (uint32_t i = 0; i < VENUS_MAX_BROKER_CONNS; i++)
 		dev->clients[i].fd = -1;
@@ -568,6 +571,7 @@ venus_pci_dev_destroy(struct venus_pci_dev *dev)
 	}
 	dev->closing_slot_count = 0;
 	pthread_mutex_destroy(&dev->lock);
+	pthread_mutex_destroy(&dev->state_write_lock);
 }
 
 
@@ -1098,6 +1102,14 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 				capture_peer_path, sizeof(capture_peer_path));
 		}
 
+		bool haiku_team_uid_ok = true;
+#ifdef __HAIKU__
+		if (test_peer[0] == '\0') {
+			team_info ti;
+			haiku_team_uid_ok = (get_team_info((team_id)peer_pid, &ti) == B_OK &&
+				ti.uid == 0);
+		}
+#endif
 		bool require_root = (geteuid() == 0);
 		bool is_capture_auth = false;
 		if (allow_test_capture) {
@@ -1105,9 +1117,9 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 		} else if (test_peer[0] != '\0' && peer_pid == my_pid) {
 			is_capture_auth = venus_capture_policy_check_file(policy_path,
 				capture_peer_path, require_root);
-		} else if (peer_uid == 0U && peer_pid == my_pid) {
+		} else if (peer_uid == 0U && haiku_team_uid_ok && peer_pid == my_pid) {
 			is_capture_auth = true;
-		} else if (peer_uid == 0U && has_path) {
+		} else if (peer_uid == 0U && haiku_team_uid_ok && has_path) {
 			is_capture_auth = venus_capture_policy_check_file(policy_path,
 				capture_peer_path, require_root);
 		}
@@ -1372,10 +1384,13 @@ venus_apply_capture_policy_reload(struct venus_pci_dev *dev)
 	size_t denied_count = 0;
 	char policy_path[VENUS_CAPTURE_MAX_PATH_LEN];
 	bool allow_test_capture = false;
+	bool has_test_peer = false;
+	uint32_t my_pid = (uint32_t)getpid();
 
 	pthread_mutex_lock(&dev->lock);
 	dev->policy_reload_pending = false;
 	allow_test_capture = dev->allow_test_capture_auth;
+	has_test_peer = (dev->test_capture_peer_path[0] != '\0');
 	if (dev->capture_policy_path[0] != '\0') {
 		snprintf(policy_path, sizeof(policy_path), "%s",
 			dev->capture_policy_path);
@@ -1390,6 +1405,8 @@ venus_apply_capture_policy_reload(struct venus_pci_dev *dev)
 		if ((c->granted_flags & VENUS_CHAN_FLAG_CAPTURE) == 0)
 			continue;
 		if (c->peer_image_path[0] == '\0')
+			continue;
+		if (!has_test_peer && c->peer_pid == my_pid)
 			continue;
 		active_items[active_count].idx = (int)i;
 		active_items[active_count].fd = c->fd;
@@ -1445,6 +1462,21 @@ venus_apply_capture_policy_reload(struct venus_pci_dev *dev)
 
 	pthread_mutex_lock(&dev->lock);
 	dev->policy_reload_done_seq++;
+	pthread_mutex_unlock(&dev->lock);
+}
+
+
+void
+venus_pci_dev_request_reload_capture_policy(struct venus_pci_dev *dev)
+{
+	if (dev == NULL)
+		return;
+
+	pthread_mutex_lock(&dev->lock);
+	if (dev->ctrl_running) {
+		dev->policy_reload_pending = true;
+		venus_wake_ctrl_locked(dev);
+	}
 	pthread_mutex_unlock(&dev->lock);
 }
 

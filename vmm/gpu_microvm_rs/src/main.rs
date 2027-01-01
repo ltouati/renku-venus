@@ -42,9 +42,8 @@ static SIG_WAKE_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::Atom
 fn wake_sig_thread() {
     let fd = SIG_WAKE_WRITE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
-        let byte: u8 = 1;
         unsafe {
-            let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+            venus_bridge::venus_bridge_signal_write_byte(fd);
         }
     }
 }

@@ -124,6 +124,7 @@ unsafe extern "C" {
         socket_path: *const libc::c_char,
     ) -> c_int;
     fn venus_bridge_stop_ctrl_server(ctx: *mut VenusBridgeCtx);
+    pub fn venus_bridge_signal_write_byte(fd: c_int);
     fn venus_bridge_reload_capture_policy(ctx: *mut VenusBridgeCtx);
     fn venus_bridge_mmio_read(ctx: *mut VenusBridgeCtx, offset: u32) -> u32;
     fn venus_bridge_mmio_write(ctx: *mut VenusBridgeCtx, offset: u32, val: u32);

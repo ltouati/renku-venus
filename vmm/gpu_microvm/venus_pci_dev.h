@@ -147,6 +147,7 @@ struct venus_pci_dev {
 	bool ctrl_started;
 	bool ctrl_running;
 	pthread_mutex_t lock;
+	pthread_mutex_t state_write_lock;
 };
 
 int venus_pci_dev_init(struct venus_pci_dev *dev, struct pci_bus *bus,
@@ -168,7 +169,10 @@ int venus_pci_dev_start_ctrl_server(struct venus_pci_dev *dev,
 
 void venus_pci_dev_stop_ctrl_server(struct venus_pci_dev *dev);
 
-/* Re-evaluate screen-capture allowlist, disconnect revoked capture clients, and refresh state. */
+/* Non-blocking trigger for SIGHUP handler thread: wakes ctrl_thread without stalling callers. */
+void venus_pci_dev_request_reload_capture_policy(struct venus_pci_dev *dev);
+
+/* Synchronous reload & revocation (used by tests); waits briefly for ctrl_thread completion. */
 void venus_pci_dev_reload_capture_policy(struct venus_pci_dev *dev);
 
 /* Raise H2G interrupt into guest (MSI if enabled by guest, else INTx). */
