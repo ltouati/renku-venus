@@ -178,6 +178,10 @@ void venus_pci_dev_reload_capture_policy(struct venus_pci_dev *dev);
 /* Raise H2G interrupt into guest (MSI if enabled by guest, else INTx). */
 void venus_pci_dev_kick_guest(struct venus_pci_dev *dev);
 
+/* Host-initiated S3 suspend handshake via BAR0 VENUS_REG_STATUS. */
+void venus_pci_dev_set_host_suspend(struct venus_pci_dev *dev, bool suspend);
+bool venus_pci_dev_guest_is_suspended(const struct venus_pci_dev *dev);
+
 /* BAR0 MMIO dispatch (offset relative to BAR0 base). */
 uint32_t venus_pci_dev_mmio_read(struct venus_pci_dev *dev, uint32_t offset);
 void venus_pci_dev_mmio_write(struct venus_pci_dev *dev, uint32_t offset,

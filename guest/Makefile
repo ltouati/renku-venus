@@ -24,8 +24,8 @@ libvenus_vaapi.so: venus_vaapi_helper.c venus_vaapi_abi.h venus_vaapi_policy.h $
 libvenus_sync_hook.so: venus_sync_hook.c
 	$(CC) -O2 -Wall -Wextra -Werror -std=c11 -march=x86-64 -mno-avx -mno-avx2 -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -shared -fPIC -fvisibility=hidden -o $@ venus_sync_hook.c -Wl,-z,relro,-z,now -ldl -lpthread
 
-guest_init: guest_init.c
-	$(CC) -O2 -Wall -Wextra -Werror -std=c11 -march=x86-64 -mno-avx -mno-avx2 -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -static -o $@ guest_init.c
+guest_init: guest_init.c venus_s3_helpers.h
+	$(CC) -O2 -Wall -Wextra -Werror -std=c11 -I../include -march=x86-64 -mno-avx -mno-avx2 -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -static -o $@ guest_init.c
 
 venus_audio_route_test: $(AUDIO_ROUTE_TEST) venus_guestd_audio.h $(VENUS_HEADERS)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -Wno-unused-function -o $@ $< $(LDFLAGS)

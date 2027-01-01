@@ -51,6 +51,7 @@ require_disabled 'CONFIG_BLOCK'
 
 case "$VENDOR" in
 	intel)
+		require_eq 'CONFIG_SUSPEND=y'
 		require_eq 'CONFIG_DRM_I915=y'
 		require_eq 'CONFIG_DRM_XE=m'
 		require_eq 'CONFIG_DRM_XE_DISPLAY=y'

@@ -617,6 +617,34 @@ venus_pci_dev_kick_guest(struct venus_pci_dev *dev)
 }
 
 
+void
+venus_pci_dev_set_host_suspend(struct venus_pci_dev *dev, bool suspend)
+{
+	if (dev == NULL)
+		return;
+	pthread_mutex_lock(&dev->lock);
+	if (suspend)
+		dev->status |= VENUS_STATUS_HOST_SUSPEND;
+	else
+		dev->status &= ~VENUS_STATUS_HOST_SUSPEND;
+	pthread_mutex_unlock(&dev->lock);
+	venus_pci_dev_kick_guest(dev);
+}
+
+
+bool
+venus_pci_dev_guest_is_suspended(const struct venus_pci_dev *dev)
+{
+	if (dev == NULL)
+		return false;
+	struct venus_pci_dev *mdev = (struct venus_pci_dev *)dev;
+	pthread_mutex_lock(&mdev->lock);
+	bool suspended = (mdev->status & VENUS_STATUS_GUEST_SUSPENDED) != 0;
+	pthread_mutex_unlock(&mdev->lock);
+	return suspended;
+}
+
+
 bool
 venus_pci_dev_match_bar0(const struct venus_pci_dev *dev, uint64_t gpa,
 	uint32_t *offset_out)
@@ -703,12 +731,13 @@ venus_pci_dev_mmio_write(struct venus_pci_dev *dev, uint32_t offset,
 		case VENUS_REG_STATUS:
 			if ((val & VENUS_STATUS_RESET) != 0) {
 				dev->irq_status = 0;
-				dev->status = VENUS_STATUS_HOST_READY;
+				dev->status &= VENUS_STATUS_HOST_OWNED_MASK;
+				dev->status |= VENUS_STATUS_HOST_READY;
 				dev->guest_seen_ready = false;
 				venus_update_intx_locked(dev);
 			} else {
-				dev->status = (dev->status & VENUS_STATUS_HOST_READY)
-					| (val & (VENUS_STATUS_GUEST_READY | VENUS_STATUS_ERROR));
+				dev->status = (dev->status & VENUS_STATUS_HOST_OWNED_MASK)
+					| (val & VENUS_STATUS_GUEST_OWNED_MASK);
 				if ((val & VENUS_STATUS_GUEST_READY) != 0)
 					dev->guest_seen_ready = true;
 			}

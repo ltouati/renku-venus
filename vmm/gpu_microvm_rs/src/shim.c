@@ -22,6 +22,8 @@
 #include <graphics/venus/venus_ring.h>
 #include <graphics/venus/venus_safemode.h>
 
+#include <dlfcn.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -266,6 +268,54 @@ venus_bridge_kick_guest(struct venus_bridge_ctx *ctx)
 {
 	if (ctx != NULL && ctx->initialized)
 		venus_pci_dev_kick_guest(&ctx->dev);
+}
+
+void
+venus_bridge_set_host_suspend(struct venus_bridge_ctx *ctx, bool suspend)
+{
+	if (ctx != NULL && ctx->initialized)
+		venus_pci_dev_set_host_suspend(&ctx->dev, suspend);
+}
+
+bool
+venus_bridge_guest_is_suspended(const struct venus_bridge_ctx *ctx)
+{
+	if (ctx == NULL || !ctx->initialized)
+		return false;
+	return venus_pci_dev_guest_is_suspended(&ctx->dev);
+}
+
+int
+venus_bridge_nvmm_set_s3_state(uint32_t machid, bool quiesced)
+{
+#ifdef __HAIKU__
+	typedef int (*fn_t)(void *mach, bool quiesced);
+	static fn_t s_fn = NULL;
+	static int s_state = 0;
+	if (__atomic_load_n(&s_state, __ATOMIC_ACQUIRE) == 0) {
+		fn_t fn = (fn_t)dlsym(RTLD_DEFAULT, "nvmm_machine_set_s3_state");
+		__atomic_store_n(&s_fn, fn, __ATOMIC_RELEASE);
+		__atomic_store_n(&s_state, 1, __ATOMIC_RELEASE);
+	}
+	fn_t fn = __atomic_load_n(&s_fn, __ATOMIC_ACQUIRE);
+	if (fn == NULL)
+		return -ENOSYS;
+	struct {
+		uint32_t machid;
+		void *pages;
+		void *areas;
+	} mach_stub;
+	memset(&mach_stub, 0, sizeof(mach_stub));
+	mach_stub.machid = machid;
+	errno = 0;
+	if (fn(&mach_stub, quiesced) != 0)
+		return errno != 0 ? -errno : -EIO;
+	return 0;
+#else
+	(void)machid;
+	(void)quiesced;
+	return -ENOSYS;
+#endif
 }
 
 uint32_t

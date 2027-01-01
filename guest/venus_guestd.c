@@ -948,6 +948,7 @@ struct vk_funcs {
 /* -------------------------------------------------------------------------- */
 
 #include "venus_guestd_blob_import.h"
+#include "venus_s3_helpers.h"
 #include "venus_guestd_vk_mem.h"
 #include "venus_exact_sync.h"
 
@@ -1199,6 +1200,7 @@ struct guestd_state {
 	int bar0_fd;
 	int bar2_fd;
 	int bar4_fd;
+	int power_fd;
 	uint64_t bar4_size;
 	bool bar2_has_irq;
 	int uio_fd;
@@ -6757,6 +6759,8 @@ run_event_loop(struct guestd_state *g)
 	uint64_t last_work_ns = 0;
 	uint64_t heartbeat_seq = 0;
 	uint64_t last_hb_ns = 0;
+	uint64_t last_s3_poll_ns = 0;
+	uint64_t last_s3_err_ns = 0;
 	bool h2g_irq_pending = true;
 
 	while (!__atomic_load_n(&g_quit, __ATOMIC_ACQUIRE)) {
@@ -6789,6 +6793,37 @@ run_event_loop(struct guestd_state *g)
 			}
 			__atomic_store_n(&g_quit, 1, __ATOMIC_RELEASE);
 			break;
+		}
+
+		if (!g->loopback && g->bar2_has_irq && g->bar2_fd >= 0 &&
+		    h2g_irq_pending &&
+		    (last_s3_poll_ns == 0 ||
+		     (loop_now >= last_s3_poll_ns &&
+		      loop_now - last_s3_poll_ns >= 100000000ULL)) &&
+		    (last_s3_err_ns == 0 ||
+		     (loop_now >= last_s3_err_ns &&
+		      loop_now - last_s3_err_ns >= 500000000ULL))) {
+			last_s3_poll_ns = loop_now;
+			uint32_t bar0_status = 0;
+			if (ioctl(g->bar2_fd, RENKU_VENUS_IOC_GET_STATUS,
+			    &bar0_status) == 0 &&
+			    venus_s3_status_requests_suspend(bar0_status)) {
+				fprintf(stderr,
+					"venus_guestd: host requested S3 suspend (status=0x%x)\n",
+					bar0_status);
+				int s3_rc = guestd_handle_host_s3_suspend(g, NULL);
+				if (s3_rc != 0) {
+					fprintf(stderr,
+						"venus_guestd: S3 freeze failed: %s\n",
+						strerror(-s3_rc));
+					last_s3_err_ns = monotonic_ns();
+				} else {
+					last_s3_err_ns = 0;
+					fprintf(stderr,
+						"venus_guestd: resumed from host S3 suspend\n");
+				}
+				did_work = true;
+			}
 		}
 
 		if (g->loopback) {
@@ -6959,6 +6994,7 @@ run_event_loop(struct guestd_state *g)
 					ssize_t rr = read(g->bar2_fd, &seq, sizeof(seq));
 					(void)rr;
 					h2g_irq_pending = true;
+					last_s3_poll_ns = 0;
 				}
 				if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN) != 0)
 					guestd_drain_kms_wake_pipe(g);
@@ -6996,7 +7032,7 @@ run_event_loop(struct guestd_state *g)
 
 
 static void
-guestd_harden_fds(bool close_all)
+guestd_harden_fds(bool close_all, int keep_fd)
 {
 	DIR *d = opendir("/proc/self/fd");
 	if (d == NULL)
@@ -7009,7 +7045,7 @@ guestd_harden_fds(bool close_all)
 		int fd = atoi(de->d_name);
 		if (fd <= 2 || fd == dir_fd)
 			continue;
-		if (close_all)
+		if (close_all && fd != keep_fd)
 			close(fd);
 		else
 			(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -7048,8 +7084,20 @@ main(int argc, char **argv)
 		}
 	}
 
+	/* Preserve optional PID-1 power-freeze socketpair fd across FD hardening. */
+	int inherited_power_fd = -1;
+	const char *power_fd_env = getenv("VENUS_POWER_FD");
+	if (power_fd_env != NULL && power_fd_env[0] >= '0' && power_fd_env[0] <= '9') {
+		char *end = NULL;
+		long parsed = strtol(power_fd_env, &end, 10);
+		if (end != power_fd_env && *end == '\0' && parsed >= 3 && parsed <= 1024) {
+			if (fcntl((int)parsed, F_GETFD) >= 0)
+				inherited_power_fd = (int)parsed;
+		}
+	}
+
 	/* SEC-59: Close any stray inherited non-stdio file descriptors on startup. */
-	guestd_harden_fds(true);
+	guestd_harden_fds(true, inherited_power_fd);
 
 	struct guestd_state g;
 	const char *pci_bdf = NULL;
@@ -7060,6 +7108,7 @@ main(int argc, char **argv)
 	g.bar0_fd = -1;
 	g.bar2_fd = -1;
 	g.bar4_fd = -1;
+	g.power_fd = inherited_power_fd;
 	g.uio_fd = -1;
 	g.shm_fd = -1;
 	g.listen_fd = -1;
@@ -7159,14 +7208,14 @@ main(int argc, char **argv)
 	(void)guestd_init_vulkan(&g);
 	guestd_init_hybrid_state(&g);
 	/* SEC-59: Mark DRM/Mesa FDs CLOEXEC before forking the VA-API worker. */
-	guestd_harden_fds(false);
+	guestd_harden_fds(false, -1);
 	(void)guestd_video_init(&g);
 	guestd_audio_probe(&g);
 	(void)guestd_init_virgl(&g);
 	/* SEC-59: Harden third-party driver/library FDs (Mesa, virglrenderer)
 	 * BEFORE open_pci_transport/open_loopback_transport publishes
 	 * VENUS_STATUS_GUEST_READY so no race window exposes non-CLOEXEC FDs. */
-	guestd_harden_fds(false);
+	guestd_harden_fds(false, -1);
 
 	int rc;
 	if (g.loopback)
@@ -7183,7 +7232,7 @@ main(int argc, char **argv)
 	guestd_kms_worker_start(&g);
 	/* SEC-59: Ensure third-party driver/library FDs (Mesa, virglrenderer)
 	 * also carry FD_CLOEXEC before entering the steady-state event loop. */
-	guestd_harden_fds(false);
+	guestd_harden_fds(false, -1);
 	/* SEC-24/SEC-09: Install post-init seccomp-bpf filter on venus_guestd
 	 * after transport, DRM, Vulkan, virglrenderer, and VA-API worker setup. */
 	if (!guestd_install_seccomp_filter()) {
@@ -7259,5 +7308,7 @@ main(int argc, char **argv)
 		close(g.bar2_fd);
 	if (g.bar4_fd >= 0)
 		close(g.bar4_fd);
+	if (g.power_fd >= 0)
+		close(g.power_fd);
 	return 0;
 }

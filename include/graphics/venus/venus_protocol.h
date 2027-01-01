@@ -119,6 +119,19 @@ venus_strerror(int status)
 #define VENUS_STATUS_RESET		(1U << 3)
 #define VENUS_STATUS_HOST_SHUTDOWN	(1U << 4)
 #define VENUS_STATUS_GUEST_BLANKED	(1U << 5)
+#define VENUS_STATUS_HOST_SUSPEND	(1U << 6)
+#define VENUS_STATUS_GUEST_SUSPENDED	(1U << 7)
+
+#define VENUS_STATUS_HOST_OWNED_MASK	\
+	(VENUS_STATUS_HOST_READY | VENUS_STATUS_HOST_SUSPEND)
+#define VENUS_STATUS_GUEST_OWNED_MASK	\
+	(VENUS_STATUS_GUEST_READY | VENUS_STATUS_ERROR | VENUS_STATUS_GUEST_SUSPENDED)
+
+static inline int
+venus_s3_status_requests_suspend(uint32_t status)
+{
+	return (status & VENUS_STATUS_HOST_SUSPEND) != 0;
+}
 
 #define VENUS_IRQ_H2G_RING		(1U << 0)
 

@@ -381,6 +381,7 @@ fi
 CC="${CC:-gcc}"
 "$CC" -O2 -Wall -Wextra -Werror -std=c11 \
 	-march=x86-64 -mno-avx -mno-avx2 \
+	-I"$SCRIPT_DIR/../include" \
 	-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 \
 	-DGUEST_INIT_GPU_MODE="\"$GPU_MODE\"" \
 	-static -o "$STAGE/init" "$SCRIPT_DIR/guest_init.c"

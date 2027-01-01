@@ -31,7 +31,10 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/pgtable.h>
+#include <linux/pm.h>
+#include <linux/pm_wakeup.h>
 #include <linux/poll.h>
+#include <linux/suspend.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/types.h>
@@ -56,9 +59,19 @@ struct renku_venus_export_slice {
 #define RENKU_VENUS_IOC_EXPORT_SLICE \
 	_IOWR(RENKU_VENUS_IOC_MAGIC, 1, struct renku_venus_export_slice)
 
+#define RENKU_VENUS_IOC_GET_STATUS \
+	_IOR(RENKU_VENUS_IOC_MAGIC, 2, __u32)
+
+#define VENUS_REG_STATUS		0x008U
+#define VENUS_STATUS_GUEST_READY	(1U << 1)
+#define VENUS_STATUS_HOST_SUSPEND	(1U << 6)
+#define VENUS_STATUS_GUEST_SUSPENDED	(1U << 7)
+#define RENKU_VENUS_MAX_PM_LINKS	8U
+
 struct renku_venus_dev {
 	struct kref refcount;
 	struct pci_dev *pdev;
+	void __iomem *bar0_va;
 	phys_addr_t bar2_phys;
 	resource_size_t bar2_size;
 	phys_addr_t bar4_phys;
@@ -67,8 +80,12 @@ struct renku_venus_dev {
 	wait_queue_head_t wq;
 	atomic_t irq_seq;
 	atomic_t removed;
+	atomic_t suspended;
+	struct device *pm_consumers[RENKU_VENUS_MAX_PM_LINKS];
+	u32 pm_link_count;
 	int irq;
 	bool irq_enabled;
+	bool irq_wake_enabled;
 	bool bar2_claimed;
 	bool bar4_claimed;
 };
@@ -88,6 +105,10 @@ renku_venus_dev_release(struct kref *kref)
 		struct renku_venus_dev, refcount);
 
 	if (vdev->pdev != NULL) {
+		if (vdev->bar0_va != NULL) {
+			pci_iounmap(vdev->pdev, vdev->bar0_va);
+			vdev->bar0_va = NULL;
+		}
 		if (vdev->bar4_claimed) {
 			pci_release_region(vdev->pdev, 4);
 			vdev->bar4_claimed = false;
@@ -109,6 +130,16 @@ renku_venus_isr(int irq, void *opaque)
 	struct renku_venus_dev *vdev = opaque;
 
 	(void)irq;
+	if (atomic_read(&vdev->suspended) != 0 &&
+	    atomic_read(&vdev->removed) == 0) {
+		bool host_wants_suspend = (vdev->bar0_va != NULL) &&
+			((ioread32(vdev->bar0_va + VENUS_REG_STATUS)
+			& VENUS_STATUS_HOST_SUSPEND) != 0);
+		if (!host_wants_suspend) {
+			pm_wakeup_hard_event(&vdev->pdev->dev);
+			pm_system_wakeup();
+		}
+	}
 	atomic_inc(&vdev->irq_seq);
 	wake_up_interruptible(&vdev->wq);
 	return IRQ_HANDLED;
@@ -531,6 +562,26 @@ renku_venus_shm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	phys_addr_t phys_base;
 	int fd;
 
+	if (cmd == RENKU_VENUS_IOC_GET_STATUS) {
+		__u32 status = 0;
+
+		if ((filp->f_mode & FMODE_READ) == 0)
+			return -EACCES;
+		if (vf == NULL || vf->vdev == NULL)
+			return -ENODEV;
+		mutex_lock(&g_venus_lock);
+		vdev = vf->vdev;
+		if (atomic_read(&vdev->removed) != 0 || vdev->bar0_va == NULL) {
+			mutex_unlock(&g_venus_lock);
+			return -ENODEV;
+		}
+		status = ioread32(vdev->bar0_va + VENUS_REG_STATUS);
+		mutex_unlock(&g_venus_lock);
+		if (copy_to_user((void __user *)arg, &status, sizeof(status)) != 0)
+			return -EFAULT;
+		return 0;
+	}
+
 	if (cmd != RENKU_VENUS_IOC_EXPORT_SLICE)
 		return -ENOTTY;
 	if ((filp->f_mode & FMODE_WRITE) == 0)
@@ -713,6 +764,13 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	kref_init(&vdev->refcount);
 	vdev->pdev = pci_dev_get(pdev);
+	/* BAR0 is left unclaimed so userspace transport can coexist when needed. */
+	if ((pci_resource_flags(pdev, 0) & IORESOURCE_MEM) != 0 &&
+	    pci_resource_len(pdev, 0) >= VENUS_REG_STATUS + sizeof(u32)) {
+		vdev->bar0_va = pci_iomap(pdev, 0, VENUS_REG_STATUS + sizeof(u32));
+	}
+	if (vdev->bar0_va == NULL)
+		dev_warn(&pdev->dev, "failed to map BAR0; S3 status ioctl unavailable\n");
 	vdev->bar2_phys = bar2_phys;
 	vdev->bar2_size = bar2_size;
 	vdev->bar4_phys = bar4_phys;
@@ -723,6 +781,7 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	init_waitqueue_head(&vdev->wq);
 	atomic_set(&vdev->irq_seq, 0);
 	atomic_set(&vdev->removed, 0);
+	atomic_set(&vdev->suspended, 0);
 	vdev->misc.minor = MISC_DYNAMIC_MINOR;
 	vdev->misc.name = "renku_venus_shm";
 	vdev->misc.fops = &renku_venus_shm_fops;
@@ -731,7 +790,8 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	pci_set_master(pdev);
 	if (pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI) == 1) {
 		int irq = pci_irq_vector(pdev, 0);
-		if (request_irq(irq, renku_venus_isr, 0, "renku_venus", vdev) == 0) {
+		if (request_irq(irq, renku_venus_isr, IRQF_NO_SUSPEND | IRQF_NO_THREAD,
+		    "renku_venus", vdev) == 0) {
 			vdev->irq = irq;
 			vdev->irq_enabled = true;
 		} else {
@@ -739,16 +799,38 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		}
 	}
 
+	pci_set_drvdata(pdev, vdev);
+	device_init_wakeup(&pdev->dev, true);
+	{
+		struct pci_dev *other = NULL;
+
+		for_each_pci_dev(other) {
+			u32 cls = other->class;
+
+			if (other == pdev)
+				continue;
+			if ((cls >> 16) != 0x03U && (cls >> 8) != 0x0403U)
+				continue;
+			if (vdev->pm_link_count >= RENKU_VENUS_MAX_PM_LINKS) {
+				pci_dev_put(other);
+				break;
+			}
+			struct device_link *link = device_link_add(&other->dev,
+				&pdev->dev, DL_FLAG_STATELESS);
+			if (link != NULL) {
+				get_device(&other->dev);
+				vdev->pm_consumers[vdev->pm_link_count++] = &other->dev;
+				dev_info(&pdev->dev,
+					"PM dependency link added: %s suspends before renku_venus\n",
+					pci_name(other));
+			}
+		}
+	}
+
 	mutex_lock(&g_venus_lock);
 	if (g_venus_dev != NULL) {
 		mutex_unlock(&g_venus_lock);
-		if (vdev->irq_enabled) {
-			free_irq(vdev->irq, vdev);
-			pci_free_irq_vectors(pdev);
-		}
-		pci_clear_master(pdev);
-		kref_put(&vdev->refcount, renku_venus_dev_release);
-		return -EBUSY;
+		goto err_cleanup_links;
 	}
 	g_venus_dev = vdev;
 	mutex_unlock(&g_venus_lock);
@@ -760,21 +842,33 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			g_venus_dev = NULL;
 		atomic_set(&vdev->removed, 1);
 		mutex_unlock(&g_venus_lock);
-		if (vdev->irq_enabled) {
-			free_irq(vdev->irq, vdev);
-			pci_free_irq_vectors(pdev);
-		}
-		pci_clear_master(pdev);
-		kref_put(&vdev->refcount, renku_venus_dev_release);
-		return rc;
+		goto err_cleanup_links;
 	}
 
-	pci_set_drvdata(pdev, vdev);
 	dev_info(&pdev->dev,
 		"BAR2 SHM %llu MiB at %pa, BAR4 %llu MiB at %pa via /dev/renku_venus_shm (WB, msi_irq=%d)\n",
 		(unsigned long long)(bar2_size >> 20), &bar2_phys,
 		(unsigned long long)(bar4_size >> 20), &bar4_phys, vdev->irq);
 	return 0;
+
+err_cleanup_links:
+	for (u32 i = 0; i < vdev->pm_link_count; i++) {
+		if (vdev->pm_consumers[i] != NULL) {
+			device_link_remove(vdev->pm_consumers[i], &pdev->dev);
+			put_device(vdev->pm_consumers[i]);
+			vdev->pm_consumers[i] = NULL;
+		}
+	}
+	vdev->pm_link_count = 0;
+	device_init_wakeup(&pdev->dev, false);
+	pci_set_drvdata(pdev, NULL);
+	if (vdev->irq_enabled) {
+		free_irq(vdev->irq, vdev);
+		pci_free_irq_vectors(pdev);
+	}
+	pci_clear_master(pdev);
+	kref_put(&vdev->refcount, renku_venus_dev_release);
+	return rc != 0 ? rc : -EBUSY;
 }
 
 static void
@@ -783,14 +877,29 @@ renku_venus_remove(struct pci_dev *pdev)
 	struct renku_venus_dev *vdev = pci_get_drvdata(pdev);
 
 	if (vdev != NULL) {
+		for (u32 i = 0; i < vdev->pm_link_count; i++) {
+			if (vdev->pm_consumers[i] != NULL) {
+				device_link_remove(vdev->pm_consumers[i], &pdev->dev);
+				put_device(vdev->pm_consumers[i]);
+				vdev->pm_consumers[i] = NULL;
+			}
+		}
+		vdev->pm_link_count = 0;
+		device_init_wakeup(&pdev->dev, false);
+
+		void __iomem *bar0_to_unmap;
 		mutex_lock(&g_venus_lock);
 		atomic_set(&vdev->removed, 1);
+		bar0_to_unmap = vdev->bar0_va;
+		vdev->bar0_va = NULL;
 		if (g_venus_dev == vdev)
 			g_venus_dev = NULL;
 		mutex_unlock(&g_venus_lock);
 
 		wake_up_interruptible_all(&vdev->wq);
 		misc_deregister(&vdev->misc);
+		if (bar0_to_unmap != NULL)
+			pci_iounmap(pdev, bar0_to_unmap);
 		if (vdev->irq_enabled) {
 			free_irq(vdev->irq, vdev);
 			pci_free_irq_vectors(pdev);
@@ -800,6 +909,52 @@ renku_venus_remove(struct pci_dev *pdev)
 	}
 	pci_set_drvdata(pdev, NULL);
 }
+
+#ifdef CONFIG_PM_SLEEP
+static int
+renku_venus_suspend_noirq(struct device *dev)
+{
+	struct renku_venus_dev *vdev = dev_get_drvdata(dev);
+
+	if (vdev == NULL || atomic_read(&vdev->removed) != 0)
+		return 0;
+	atomic_set(&vdev->suspended, 1);
+	vdev->irq_wake_enabled = false;
+	if (vdev->irq_enabled && enable_irq_wake(vdev->irq) == 0)
+		vdev->irq_wake_enabled = true;
+	if (vdev->bar0_va != NULL) {
+		iowrite32(VENUS_STATUS_GUEST_READY | VENUS_STATUS_GUEST_SUSPENDED,
+			vdev->bar0_va + VENUS_REG_STATUS);
+		(void)ioread32(vdev->bar0_va + VENUS_REG_STATUS);
+	}
+	return 0;
+}
+
+static int
+renku_venus_resume_noirq(struct device *dev)
+{
+	struct renku_venus_dev *vdev = dev_get_drvdata(dev);
+
+	if (vdev == NULL || atomic_read(&vdev->removed) != 0)
+		return 0;
+	if (vdev->irq_wake_enabled) {
+		(void)disable_irq_wake(vdev->irq);
+		vdev->irq_wake_enabled = false;
+	}
+	atomic_set(&vdev->suspended, 0);
+	if (vdev->bar0_va != NULL) {
+		iowrite32(VENUS_STATUS_GUEST_READY,
+			vdev->bar0_va + VENUS_REG_STATUS);
+		(void)ioread32(vdev->bar0_va + VENUS_REG_STATUS);
+	}
+	return 0;
+}
+
+static const struct dev_pm_ops renku_venus_pm_ops = {
+	.suspend_noirq = renku_venus_suspend_noirq,
+	.resume_noirq = renku_venus_resume_noirq,
+};
+#endif
 
 static const struct pci_device_id renku_venus_ids[] = {
 	{ PCI_DEVICE(RENKU_VENUS_VENDOR_ID, RENKU_VENUS_DEVICE_ID) },
@@ -812,6 +967,11 @@ static struct pci_driver renku_venus_driver = {
 	.id_table = renku_venus_ids,
 	.probe = renku_venus_probe,
 	.remove = renku_venus_remove,
+#ifdef CONFIG_PM_SLEEP
+	.driver = {
+		.pm = &renku_venus_pm_ops,
+	},
+#endif
 };
 
 module_pci_driver(renku_venus_driver);

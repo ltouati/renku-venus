@@ -46,6 +46,11 @@ struct renku_venus_export_slice {
 	_IOWR(RENKU_VENUS_IOC_MAGIC, 1, struct renku_venus_export_slice)
 #endif
 
+#ifndef RENKU_VENUS_IOC_GET_STATUS
+#define RENKU_VENUS_IOC_GET_STATUS \
+	_IOR(RENKU_VENUS_IOC_MAGIC, 2, uint32_t)
+#endif
+
 struct virgl_renderer_resource_import_blob_args {
 	uint32_t res_handle;
 	uint32_t blob_mem;

@@ -126,6 +126,10 @@ unsafe extern "C" {
     fn venus_bridge_stop_ctrl_server(ctx: *mut VenusBridgeCtx);
     pub fn venus_bridge_signal_write_byte(fd: c_int);
     fn venus_bridge_reload_capture_policy(ctx: *mut VenusBridgeCtx);
+    fn venus_bridge_kick_guest(ctx: *mut VenusBridgeCtx);
+    fn venus_bridge_set_host_suspend(ctx: *mut VenusBridgeCtx, suspend: bool);
+    fn venus_bridge_guest_is_suspended(ctx: *const VenusBridgeCtx) -> bool;
+    pub fn venus_bridge_nvmm_set_s3_state(machid: u32, quiesced: bool) -> c_int;
     fn venus_bridge_mmio_read(ctx: *mut VenusBridgeCtx, offset: u32) -> u32;
     fn venus_bridge_mmio_write(ctx: *mut VenusBridgeCtx, offset: u32, val: u32);
     fn venus_bridge_pci_read(ctx: *mut VenusBridgeCtx, offset: u32, len: usize) -> u32;
@@ -550,6 +554,23 @@ impl<B: HypervisorBackend + 'static> VenusPciBridge<B> {
         if !self.ctx.is_null() {
             unsafe { venus_bridge_reload_capture_policy(self.ctx) };
         }
+    }
+
+    pub fn kick_guest(&self) {
+        if !self.ctx.is_null() {
+            unsafe { venus_bridge_kick_guest(self.ctx) };
+        }
+    }
+
+    pub fn set_host_suspend(&self, suspend: bool) {
+        if !self.ctx.is_null() {
+            unsafe { venus_bridge_set_host_suspend(self.ctx, suspend) };
+        }
+    }
+
+    #[must_use]
+    pub fn guest_is_suspended(&self) -> bool {
+        !self.ctx.is_null() && unsafe { venus_bridge_guest_is_suspended(self.ctx) }
     }
 
     #[must_use]

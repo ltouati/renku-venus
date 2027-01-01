@@ -5397,6 +5397,71 @@ guestd_handle_kms_capture_frame(struct guestd_state *g,
 }
 
 static void
+guestd_suspend_quiesce(struct guestd_state *g)
+{
+	struct kms_state *k = g->kms;
+	if (k == NULL || k->suspended)
+		return;
+	if (kms_drm_flip_pending(k))
+		kms_drain_drm_events(k, 25);
+	if (g->vk_ready && g->vk.DeviceWaitIdle != NULL) {
+		pthread_mutex_lock(&g->vk_lock);
+		g->vk.DeviceWaitIdle(g->vk_device);
+		pthread_mutex_unlock(&g->vk_lock);
+	}
+	kms_save_and_blank_backlight(k);
+	kms_publish_kdl_scanout(g, k, -1, 0, 0, 0, 0);
+	if (k->drm_active) {
+		for (uint32_t oi = 0; oi < VENUS_KMS_MAX_OUTPUTS; oi++) {
+			if (k->outputs[oi].active)
+				kms_blank_output(k, &k->outputs[oi]);
+		}
+	}
+	k->suspended = true;
+}
+
+static void
+guestd_resume_restore(struct guestd_state *g)
+{
+	struct kms_state *k = g->kms;
+	if (k == NULL)
+		return;
+	k->suspended = false;
+	for (uint32_t oi = 0; oi < VENUS_KMS_MAX_OUTPUTS; oi++)
+		kms_mark_output_for_modeset(&k->outputs[oi]);
+	if (k->cfg.output_count > 0 &&
+	    k->cfg.outputs[0].dpms_state == VENUS_KMS_DPMS_ON) {
+		kms_restore_backlight(k);
+	}
+	if (g->ch0_hdr != NULL) {
+		uint64_t next_seq = venus_atomic_load_rlx(&g->ch0_hdr->kms_hotplug_seq) + 1ULL;
+		venus_atomic_store_rel(&g->ch0_hdr->kms_hotplug_seq, next_seq);
+	}
+}
+
+static int
+guestd_handle_host_s3_suspend(struct guestd_state *g, const char *power_state_path)
+{
+	if (g->kms == NULL)
+		guestd_kms_init(g);
+	guestd_kms_worker_wait_idle(g);
+	guestd_suspend_quiesce(g);
+	int rc;
+	if (power_state_path == NULL && g->power_fd >= 0)
+		rc = venus_s3_request_freeze_fd(g->power_fd);
+	else
+		rc = venus_s3_write_power_state_freeze(
+			power_state_path != NULL ? power_state_path : "/sys/power/state");
+	guestd_resume_restore(g);
+	if (!g->loopback && g->bar0 != NULL) {
+		pthread_mutex_lock(&g->bar0_lock);
+		g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
+		pthread_mutex_unlock(&g->bar0_lock);
+	}
+	return rc;
+}
+
+static void
 guestd_handle_power_state(struct guestd_state *g, const struct venus_msg_header *req,
 	const uint8_t *payload)
 {
@@ -5413,32 +5478,9 @@ guestd_handle_power_state(struct guestd_state *g, const struct venus_msg_header 
 	struct kms_state *k = g->kms;
 	uint64_t t0 = monotonic_ns();
 	if (cmd.command == VENUS_POWER_CMD_SUSPEND) {
-		if (!k->suspended) {
-			if (kms_drm_flip_pending(k))
-				kms_drain_drm_events(k, 25);
-			if (g->vk_ready && g->vk.DeviceWaitIdle != NULL) {
-				pthread_mutex_lock(&g->vk_lock);
-				g->vk.DeviceWaitIdle(g->vk_device);
-				pthread_mutex_unlock(&g->vk_lock);
-			}
-			kms_save_and_blank_backlight(k);
-			kms_publish_kdl_scanout(g, k, -1, 0, 0, 0, 0);
-			if (k->drm_active) {
-				for (uint32_t oi = 0; oi < VENUS_KMS_MAX_OUTPUTS; oi++) {
-					if (k->outputs[oi].active)
-						kms_blank_output(k, &k->outputs[oi]);
-				}
-			}
-			k->suspended = true;
-		}
+		guestd_suspend_quiesce(g);
 	} else if (cmd.command == VENUS_POWER_CMD_RESUME) {
-		k->suspended = false;
-		for (uint32_t oi = 0; oi < VENUS_KMS_MAX_OUTPUTS; oi++)
-			kms_mark_output_for_modeset(&k->outputs[oi]);
-		if (k->cfg.output_count > 0 &&
-		    k->cfg.outputs[0].dpms_state == VENUS_KMS_DPMS_ON) {
-			kms_restore_backlight(k);
-		}
+		guestd_resume_restore(g);
 	} else if (cmd.command != VENUS_POWER_CMD_QUERY) {
 		send_generic_reply(g, req, VENUS_ERR_INVALID);
 		return;

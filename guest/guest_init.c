@@ -21,14 +21,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include <graphics/venus/venus_protocol.h>
+#include "venus_s3_helpers.h"
 
 #define GUESTD_UID	1000U
 #define GUESTD_GID	1000U
+#define RENKU_VENUS_IOC_MAGIC	'V'
+#define RENKU_VENUS_IOC_GET_STATUS _IOR(RENKU_VENUS_IOC_MAGIC, 2, uint32_t)
 
 #ifndef GUEST_INIT_GPU_MODE
 #define GUEST_INIT_GPU_MODE "auto"
@@ -376,6 +384,75 @@ main(int argc, char **argv)
 	chown_dir_entries("/dev/snd", GUESTD_UID, GUESTD_GID);
 	delegate_venus_pci_sysfs(GUESTD_UID, GUESTD_GID);
 	delegate_backlight_sysfs(GUESTD_UID, GUESTD_GID);
+
+	/* Keep a root-only BAR0 status fd and socketpair so unprivileged
+	 * venus_guestd can request S3 freeze ONLY when HOST_SUSPEND is set. */
+	int shm_status_fd = open("/dev/renku_venus_shm", O_RDONLY | O_CLOEXEC);
+	int sv[2] = { -1, -1 };
+	bool has_power_ipc = (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+	if (has_power_ipc) {
+		pid_t child = fork();
+		if (child > 0) {
+			close(sv[1]);
+			unsigned char req = 0;
+			for (;;) {
+				ssize_t rn = read(sv[0], &req, 1);
+				if (rn < 0 && errno == EINTR)
+					continue;
+				if (rn <= 0)
+					break;
+				unsigned char reply = 0;
+				if (req != 'F') {
+					reply = EINVAL;
+				} else if (shm_status_fd >= 0) {
+					uint32_t st = 0;
+					if (ioctl(shm_status_fd, RENKU_VENUS_IOC_GET_STATUS, &st) != 0
+					    || !venus_s3_status_requests_suspend(st)) {
+						reply = EPERM;
+					}
+				}
+				if (reply == 0) {
+					int frc = venus_s3_write_power_state_freeze("/sys/power/state");
+					if (frc != 0) {
+						int code = -frc;
+						reply = (code > 0 && code <= 127) ? (unsigned char)code : EIO;
+					}
+				}
+				ssize_t wn;
+				do {
+					wn = write(sv[0], &reply, 1);
+				} while (wn < 0 && errno == EINTR);
+				if (wn != 1)
+					break;
+			}
+			close(sv[0]);
+			if (shm_status_fd >= 0)
+				close(shm_status_fd);
+			int status = 0;
+			(void)waitpid(child, &status, 0);
+			for (;;)
+				pause();
+		} else if (child == 0) {
+			close(sv[0]);
+			if (shm_status_fd >= 0) {
+				close(shm_status_fd);
+				shm_status_fd = -1;
+			}
+			int flags = fcntl(sv[1], F_GETFD);
+			if (flags >= 0)
+				(void)fcntl(sv[1], F_SETFD, flags & ~FD_CLOEXEC);
+			char fd_buf[16];
+			snprintf(fd_buf, sizeof(fd_buf), "%d", sv[1]);
+			(void)setenv("VENUS_POWER_FD", fd_buf, 1);
+		} else {
+			close(sv[0]);
+			close(sv[1]);
+			if (shm_status_fd >= 0)
+				close(shm_status_fd);
+		}
+	} else if (shm_status_fd >= 0) {
+		close(shm_status_fd);
+	}
 
 	/* Drop all root privileges and capabilities before execing venus_guestd */
 	if (setgroups(0, NULL) != 0 ||

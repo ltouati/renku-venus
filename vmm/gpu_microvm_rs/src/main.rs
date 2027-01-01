@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod cli;
+mod power_ctrl;
 mod venus_bridge;
 
 use anyhow::{Context, Result, anyhow};
@@ -581,6 +582,67 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         SIG_WAKE_WRITE_FD.store(write_fd, Ordering::Release);
     }
     let wake_read_fd = wake_pipe.map(|(r, _)| r).unwrap_or(-1);
+
+    struct LivePowerHooks {
+        venus: Arc<Mutex<VenusPciBridge<NvmmBackend>>>,
+        backend: Arc<NvmmBackend>,
+        mach: Arc<vmm::system::machine::MachineHandleGuard<NvmmBackend>>,
+        machid: u32,
+        primary_gpu_pt_handle: Option<u32>,
+        pause_ctrl: Arc<VcpuPauseController>,
+    }
+
+    impl power_ctrl::PowerHooks for LivePowerHooks {
+        fn unregister_kdl_fb(&self) {
+            if let Some(pt_handle) = self.primary_gpu_pt_handle {
+                let _ = unsafe {
+                    self.backend
+                        .pci_set_kdl_fb(&self.mach, pt_handle, false, 0, 0, 0, 0, 0, 0)
+                };
+            }
+        }
+        fn set_host_suspend(&self, suspend: bool) {
+            if let Ok(guard) = self.venus.lock() {
+                guard.set_host_suspend(suspend);
+            }
+        }
+        fn guest_is_suspended(&self) -> bool {
+            self.venus
+                .lock()
+                .map(|g| g.guest_is_suspended())
+                .unwrap_or(false)
+        }
+        fn kick_guest(&self) {
+            if let Ok(guard) = self.venus.lock() {
+                guard.kick_guest();
+            }
+        }
+        fn pause_vcpus(&self) {
+            self.pause_ctrl.pause();
+        }
+        fn resume_vcpus(&self) {
+            self.pause_ctrl.resume();
+        }
+        fn set_nvmm_s3_state(&self, quiesced: bool) -> Result<(), i32> {
+            let rc = unsafe { venus_bridge::venus_bridge_nvmm_set_s3_state(self.machid, quiesced) };
+            if rc == 0 { Ok(()) } else { Err(rc) }
+        }
+    }
+
+    let machid = unsafe { (*mach_handle.0.get()).machid };
+    let power_hooks = Arc::new(LivePowerHooks {
+        venus: venus.clone(),
+        backend: backend.clone(),
+        mach: mach_handle.clone(),
+        machid,
+        primary_gpu_pt_handle,
+        pause_ctrl: pause_ctrl.clone(),
+    });
+    let power_thread = power_ctrl::start_power_server(
+        Path::new(power_ctrl::VENUS_POWER_SOCKET_PATH),
+        power_hooks,
+        stop_bg.clone(),
+    );
     let sig_thread = std::thread::Builder::new()
         .name("gpu-microvm-sig".to_string())
         .spawn(move || {
@@ -600,6 +662,11 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                 }
                 if RESUME_REQUESTED.swap(false, Ordering::AcqRel) {
                     log::info!("gpu_microvm: SIGUSR2 received -> resuming vCPUs");
+                    let _ = unsafe { venus_bridge::venus_bridge_nvmm_set_s3_state(machid, false) };
+                    if let Ok(guard) = venus_bg.lock() {
+                        guard.set_host_suspend(false);
+                        guard.kick_guest();
+                    }
                     pause_bg.resume();
                 }
                 if POLICY_RELOAD_REQUESTED.swap(false, Ordering::AcqRel) {
@@ -700,6 +767,9 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     stop_bg.store(true, Ordering::Release);
     wake_sig_thread();
     pause_ctrl.wake_all();
+    if let Some(pt_thr) = power_thread {
+        let _ = pt_thr.join();
+    }
     let _ = sig_thread.join();
     if let Some((read_fd, write_fd)) = wake_pipe {
         SIG_WAKE_WRITE_FD.store(-1, Ordering::Release);
