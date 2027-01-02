@@ -547,6 +547,28 @@ test_underlay_ssbo_cache_and_alpha_scan(void)
 		1, 0, false, 0, 0, 2880, 1800, 2880, 1800)); /* want_crc */
 	CHECK(!venus_can_fullscreen_direct_bypass(true, true, false, false,
 		1, 1, false, 0, 0, 2880, 1800, 2880, 1800)); /* top overlay */
+
+	/* Clamping helper for overlay destination rects (incl. signed/unsigned extremes) */
+	struct venus_underlay_rect clipped;
+	CHECK(venus_clip_overlay_rect(-50, 100, 200, 300, 2880, 1800, &clipped));
+	CHECK(clipped.x == 0 && clipped.y == 100 && clipped.w == 150 && clipped.h == 300);
+	CHECK(venus_clip_overlay_rect(2800, 1700, 200, 200, 2880, 1800, &clipped));
+	CHECK(clipped.x == 2800 && clipped.y == 1700 && clipped.w == 80 && clipped.h == 100);
+	CHECK(venus_clip_overlay_rect(INT32_MIN, INT32_MIN, UINT32_MAX, UINT32_MAX,
+		2880, 1800, &clipped));
+	CHECK(clipped.x == 0 && clipped.y == 0 && clipped.w == 2880 && clipped.h == 1800);
+	CHECK(!venus_clip_overlay_rect(INT32_MIN, 0, 2147483648U, 100,
+		2880, 1800, &clipped));
+	CHECK(venus_clip_overlay_rect(INT32_MAX, 0, UINT32_MAX, 100,
+		UINT32_MAX, 1800, &clipped));
+	CHECK(clipped.x == (uint32_t)INT32_MAX && clipped.w == 2147483648U);
+	CHECK(!venus_clip_overlay_rect(2880, 0, 100, 100, 2880, 1800, &clipped));
+	CHECK(!venus_clip_overlay_rect(-100, 0, 100, 100, 2880, 1800, &clipped));
+	CHECK(!venus_clip_overlay_rect(10, 10, 0, 100, 2880, 1800, &clipped));
+	CHECK(!venus_clip_overlay_rect(10, 10, 100, 0, 2880, 1800, &clipped));
+	CHECK(!venus_clip_overlay_rect(10, 10, 100, 100, 0, 1800, &clipped));
+	CHECK(!venus_clip_overlay_rect(10, 10, 100, 100, 2880, 0, &clipped));
+	CHECK(!venus_clip_overlay_rect(10, 10, 100, 100, 2880, 1800, NULL));
 }
 
 

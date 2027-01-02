@@ -3459,10 +3459,59 @@ kms_wait_overlay_dmabuf_fences(struct guestd_state *g,
 	}
 }
 
+#ifndef VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+#define VK_PIPELINE_STAGE_ALL_COMMANDS_BIT 0x00010000U
+#endif
+#ifndef VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+#define VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT 0x00000800U
+#endif
+#ifndef VK_ACCESS_SHADER_WRITE_BIT
+#define VK_ACCESS_SHADER_WRITE_BIT 0x00000040U
+#endif
+
+static void
+kms_emit_transfer_waw_barrier(struct vk_funcs *vk, VkCommandBuffer cb,
+	VkImage dst_img)
+{
+	if (vk == NULL || vk->CmdPipelineBarrier == NULL || cb == NULL || dst_img == 0)
+		return;
+	struct VkImageMemoryBarrier b;
+	memset(&b, 0, sizeof(b));
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = dst_img;
+	b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.layerCount = 1;
+	vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+/*
+ * Serializes consecutive Vulkan transfer writes to the same OPTIMAL-tiled
+ * destination image subresource (desktop upload -> underlay, underlay ->
+ * underlay, or underlay -> top overlay) so GPU render/blitter caches and
+ * compression blocks never race. Fails closed if tracking state is NULL.
+ */
+static void
+kms_prepare_dst_transfer_write(struct vk_funcs *vk, VkCommandBuffer cb,
+	VkImage dst_img, bool *dst_has_pending_write)
+{
+	if (dst_has_pending_write == NULL || *dst_has_pending_write)
+		kms_emit_transfer_waw_barrier(vk, cb, dst_img);
+	if (dst_has_pending_write != NULL)
+		*dst_has_pending_write = true;
+}
+
 static uint32_t
 kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 	struct kms_output *o, const struct venus_cmd_kms_present_frame *cmd,
-	VkImage dst_img, bool want_underlay)
+	VkImage dst_img, bool want_underlay, bool *dst_has_pending_write)
 {
 	(void)o;
 	struct vk_funcs *vk = &g->vk;
@@ -3475,7 +3524,9 @@ kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 		bool is_underlay = (ov->flags & VENUS_KMS_OVERLAY_UNDERLAY) != 0U;
 		if (is_underlay != want_underlay)
 			continue;
-		if (ov->dst_w == 0 || ov->dst_h == 0)
+		struct venus_underlay_rect clipped_dst;
+		if (!venus_clip_overlay_rect(ov->dst_x, ov->dst_y, ov->dst_w, ov->dst_h,
+			cmd->desktop_width, cmd->desktop_height, &clipped_dst))
 			continue;
 
 		VkImage src_img = 0;
@@ -3545,6 +3596,8 @@ kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 				oreg.imageExtent.width = eff_sw;
 				oreg.imageExtent.height = eff_sh;
 				oreg.imageExtent.depth = 1;
+				kms_prepare_dst_transfer_write(vk, cb, dst_img,
+					dst_has_pending_write);
 				vk->CmdCopyBufferToImage(cb, copy_vk_buf,
 					dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &oreg);
 				done++;
@@ -3566,7 +3619,7 @@ kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 				oimb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 				oimb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 				oimb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
 					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
 
 				struct VkBufferImageCopy oreg;
@@ -3593,7 +3646,7 @@ kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 				oimb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 				oimb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 				oimb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
 				src_img_layout = VK_IMAGE_LAYOUT_GENERAL;
 			}
@@ -3638,6 +3691,8 @@ kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 			icopy.extent.width = u_sx1;
 			icopy.extent.height = u_sy1;
 			icopy.extent.depth = 1;
+			kms_prepare_dst_transfer_write(vk, cb, dst_img,
+				dst_has_pending_write);
 			vk->CmdCopyImage(cb, src_img, src_img_layout,
 				dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &icopy);
 			done++;
@@ -3646,23 +3701,10 @@ kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 
 		int32_t sx1 = (int32_t)u_sx1;
 		int32_t sy1 = (int32_t)u_sy1;
-
-		int64_t dx0_64 = (int64_t)ov->dst_x;
-		int64_t dy0_64 = (int64_t)ov->dst_y;
-		int64_t dx1_64 = dx0_64 + (int64_t)ov->dst_w;
-		int64_t dy1_64 = dy0_64 + (int64_t)ov->dst_h;
-		if (dx0_64 < 0) dx0_64 = 0;
-		if (dy0_64 < 0) dy0_64 = 0;
-		if (dx1_64 > (int64_t)cmd->desktop_width)
-			dx1_64 = (int64_t)cmd->desktop_width;
-		if (dy1_64 > (int64_t)cmd->desktop_height)
-			dy1_64 = (int64_t)cmd->desktop_height;
-		if (dx0_64 >= dx1_64 || dy0_64 >= dy1_64)
-			continue;
-		int32_t dx0 = (int32_t)dx0_64;
-		int32_t dy0 = (int32_t)dy0_64;
-		int32_t dx1 = (int32_t)dx1_64;
-		int32_t dy1 = (int32_t)dy1_64;
+		int32_t dx0 = (int32_t)clipped_dst.x;
+		int32_t dy0 = (int32_t)clipped_dst.y;
+		int32_t dx1 = (int32_t)(clipped_dst.x + clipped_dst.w);
+		int32_t dy1 = (int32_t)(clipped_dst.y + clipped_dst.h);
 
 		struct VkImageBlit blit;
 		memset(&blit, 0, sizeof(blit));
@@ -3682,6 +3724,8 @@ kms_record_overlay_pass(struct guestd_state *g, VkCommandBuffer cb,
 		int ov_filter = ((uint32_t)(dx1 - dx0) == (uint32_t)sx1 &&
 			(uint32_t)(dy1 - dy0) == (uint32_t)sy1)
 			? 0 : 1;
+		kms_prepare_dst_transfer_write(vk, cb, dst_img,
+			dst_has_pending_write);
 		vk->CmdBlitImage(cb, src_img,
 			src_img_layout,
 			dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -4485,11 +4529,13 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				struct VkMemoryBarrier mb;
 				memset(&mb, 0, sizeof(mb));
 				mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-				mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | 0x100U;
+				mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT
+					| VK_ACCESS_SHADER_WRITE_BIT | 0x100U;
 				mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT
 					| VK_ACCESS_TRANSFER_WRITE_BIT;
 				vk->CmdPipelineBarrier(cb,
-					0x400U | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					0x400U | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+						| VK_PIPELINE_STAGE_TRANSFER_BIT,
 					VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
 					1, &mb, 0, NULL, 0, NULL);
 			}
@@ -4508,11 +4554,14 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 				imb.subresourceRange.levelCount = 1;
 				imb.subresourceRange.layerCount = 1;
-				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				vk->CmdPipelineBarrier(cb,
+					flip_slot->initialized ? VK_PIPELINE_STAGE_TRANSFER_BIT
+						: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 
+				bool bypass_dst_written = false;
 				overlays_done += kms_record_overlay_pass(g, cb, o, &cmd,
-					flip_slot->img, true);
+					flip_slot->img, true, &bypass_dst_written);
 
 				memset(&imb, 0, sizeof(imb));
 				imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -4543,9 +4592,12 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 			imb.subresourceRange.levelCount = 1;
 			imb.subresourceRange.layerCount = 1;
-			vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			vk->CmdPipelineBarrier(cb,
+				o->scanout_initialized ? VK_PIPELINE_STAGE_TRANSFER_BIT
+					: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 
+			bool scanout_dst_written = false;
 			if (!overlay_only) {
 				struct VkBufferImageCopy reg;
 				memset(&reg, 0, sizeof(reg));
@@ -4558,11 +4610,12 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				reg.imageExtent.depth = 1;
 				vk->CmdCopyBufferToImage(cb, k->stg_buf, o->scanout_img,
 					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+				scanout_dst_written = true;
 			}
 
 			/* Pass 1: Underlay layers beneath the premultiplied 2D desktop */
 			uint32_t underlays_done = kms_record_overlay_pass(g, cb, o, &cmd,
-				o->scanout_img, true);
+				o->scanout_img, true, &scanout_dst_written);
 			overlays_done += underlays_done;
 
 			/* Pass 2: Premultiplied SRC_OVER blend of obstructed underlay slices only */
@@ -4644,12 +4697,13 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					imb.subresourceRange.layerCount = 1;
 					vk->CmdPipelineBarrier(cb, 0x400U,
 						VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
+					scanout_dst_written = false;
 				}
 			}
 
 			/* Pass 3: Legacy top overlays above the 2D desktop (if any) */
 			overlays_done += kms_record_overlay_pass(g, cb, o, &cmd,
-				o->scanout_img, false);
+				o->scanout_img, false, &scanout_dst_written);
 
 			memset(&imb, 0, sizeof(imb));
 			imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -4680,7 +4734,9 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 				imb.subresourceRange.levelCount = 1;
 				imb.subresourceRange.layerCount = 1;
-				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				vk->CmdPipelineBarrier(cb,
+					flip_slot->initialized ? VK_PIPELINE_STAGE_TRANSFER_BIT
+						: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 
 				if ((!flip_slot->initialized ||
@@ -4843,11 +4899,13 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			} else if (flip_slot != NULL) {
 				o->last_bypass_img = flip_slot->img;
 				o->prev_fullscreen_bypass = true;
+				o->vk_scanout_dirty = true;
 			}
 			used_gpu = 1U;
 			bool clamshell_blank_out0 = (cmd.output_id == 0 &&
 				k->cfg.outputs[0].dpms_state == VENUS_KMS_DPMS_REDUCED_ON);
-			if (!clamshell_blank_out0 && flip_slot != NULL) {
+			bool bypass_unwritten = (fullscreen_bypass && overlays_done == 0U);
+			if (!clamshell_blank_out0 && !bypass_unwritten && flip_slot != NULL) {
 				flip_slot->dirty_full = false;
 				flip_slot->dirty_valid = false;
 				bool want_vsync = (cmd.flags & VENUS_KMS_PRESENT_VSYNC) != 0;
@@ -5203,7 +5261,7 @@ guestd_handle_kms_capture_scanout(struct guestd_state *g,
 			imb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 			imb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 			imb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-			vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 		}
 

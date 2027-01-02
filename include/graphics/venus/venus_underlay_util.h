@@ -47,6 +47,40 @@ venus_rects_intersect(uint32_t ax, uint32_t ay, uint32_t aw, uint32_t ah,
 }
 
 /*
+ * Clips a signed overlay destination rect to [0, target_w) x [0, target_h).
+ * Returns false if the clipped rectangle is empty or arguments are invalid.
+ */
+static inline bool
+venus_clip_overlay_rect(int32_t dst_x, int32_t dst_y, uint32_t dst_w,
+	uint32_t dst_h, uint32_t target_w, uint32_t target_h,
+	struct venus_underlay_rect* out)
+{
+	if (out == NULL || dst_w == 0U || dst_h == 0U
+		|| target_w == 0U || target_h == 0U) {
+		return false;
+	}
+	int64_t x0 = (int64_t)dst_x;
+	int64_t y0 = (int64_t)dst_y;
+	int64_t x1 = x0 + (int64_t)dst_w;
+	int64_t y1 = y0 + (int64_t)dst_h;
+	if (x0 < 0)
+		x0 = 0;
+	if (y0 < 0)
+		y0 = 0;
+	if (x1 > (int64_t)target_w)
+		x1 = (int64_t)target_w;
+	if (y1 > (int64_t)target_h)
+		y1 = (int64_t)target_h;
+	if (x0 >= x1 || y0 >= y1)
+		return false;
+	out->x = (uint32_t)x0;
+	out->y = (uint32_t)y0;
+	out->w = (uint32_t)(x1 - x0);
+	out->h = (uint32_t)(y1 - y0);
+	return true;
+}
+
+/*
  * Returns true when a cached underlay desktop SSBO slice can be reused
  * without re-copying from BAR2 SHM:
  *   - cache is valid for the same output and exact slice rect, AND
