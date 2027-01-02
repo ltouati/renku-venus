@@ -36,6 +36,7 @@
 
 #include <graphics/venus/venus_protocol.h>
 #include "venus_s3_helpers.h"
+#include "venus_seccomp.h"
 
 #define GUESTD_UID	1000U
 #define GUESTD_GID	1000U
@@ -415,12 +416,13 @@ main(int argc, char **argv)
 	delegate_venus_pci_sysfs(GUESTD_UID, GUESTD_GID);
 	delegate_backlight_sysfs(GUESTD_UID, GUESTD_GID);
 
-	/* Keep a root-only BAR0 status fd and socketpair so unprivileged
-	 * venus_guestd can request S3 freeze ONLY when HOST_SUSPEND is set.
-	 * Use a SIGCHLD self-pipe + poll() so PID 1 decouples child supervision
-	 * and orphan reaping from the unprivileged-controlled power socket. */
+	/* Keep a root-only BAR0 status fd, pre-opened /sys/power/state fd, and
+	 * socketpair so unprivileged venus_guestd can request S3 freeze ONLY when
+	 * HOST_SUSPEND is set while PID 1 drops capabilities and runs under a
+	 * strict allowlist seccomp-BPF filter. */
 	(void)signal(SIGPIPE, SIG_IGN);
 	int shm_status_fd = open("/dev/renku_venus_shm", O_RDONLY | O_CLOEXEC);
+	int power_state_fd = open("/sys/power/state", O_WRONLY | O_CLOEXEC);
 	int chld_pipe[2] = { -1, -1 };
 	int sv[2] = { -1, -1 };
 	bool has_ipc_infra = (pipe2(chld_pipe, O_CLOEXEC | O_NONBLOCK) == 0) &&
@@ -436,6 +438,8 @@ main(int argc, char **argv)
 		}
 		if (shm_status_fd >= 0)
 			close(shm_status_fd);
+		if (power_state_fd >= 0)
+			close(power_state_fd);
 		fprintf(stderr, "renku-venus-init: failed to set up supervisor IPC (errno=%d)\n",
 			errno);
 		guest_init_trigger_reboot_if_pid1();
@@ -453,6 +457,26 @@ main(int argc, char **argv)
 	pid_t child = fork();
 	if (child > 0) {
 		close(sv[1]);
+		if (!venus_guest_init_drop_caps_keep_boot() ||
+		    !guest_init_install_seccomp_filter((uint32_t)RENKU_VENUS_IOC_GET_STATUS)) {
+			fprintf(stderr,
+				"renku-venus-init: fatal: supervisor confinement failed (errno=%d); aborting\n",
+				errno);
+			(void)kill(child, SIGKILL);
+			int dummy_st = 0;
+			while (waitpid(child, &dummy_st, 0) < 0 && errno == EINTR)
+				;
+			g_sigchld_write_fd = -1;
+			close(sv[0]);
+			close(chld_pipe[0]);
+			close(chld_pipe[1]);
+			if (shm_status_fd >= 0)
+				close(shm_status_fd);
+			if (power_state_fd >= 0)
+				close(power_state_fd);
+			guest_init_trigger_reboot_if_pid1();
+			return 1;
+		}
 		int ipc_fd = sv[0];
 		int child_status = 0;
 		bool child_exited = false;
@@ -508,8 +532,8 @@ main(int argc, char **argv)
 				unsigned char reply = 0;
 				if (req != 'F') {
 					reply = EINVAL;
-				} else if (shm_status_fd < 0) {
-					/* Fail closed when BAR0 status verification is unavailable. */
+				} else if (shm_status_fd < 0 || power_state_fd < 0) {
+					/* Fail closed when BAR0 status or /sys/power/state is unavailable. */
 					reply = EPERM;
 				} else {
 					uint32_t st = 0;
@@ -519,7 +543,7 @@ main(int argc, char **argv)
 					}
 				}
 				if (reply == 0) {
-					int frc = venus_s3_write_power_state_freeze("/sys/power/state");
+					int frc = venus_s3_write_power_state_freeze_fd(power_state_fd);
 					if (frc != 0) {
 						int code = -frc;
 						reply = (code > 0 && code <= 127) ? (unsigned char)code : EIO;
@@ -542,6 +566,8 @@ main(int argc, char **argv)
 		close(chld_pipe[1]);
 		if (shm_status_fd >= 0)
 			close(shm_status_fd);
+		if (power_state_fd >= 0)
+			close(power_state_fd);
 		if (!child_exited) {
 			pid_t wrc;
 			do {
@@ -572,6 +598,10 @@ main(int argc, char **argv)
 			close(shm_status_fd);
 			shm_status_fd = -1;
 		}
+		if (power_state_fd >= 0) {
+			close(power_state_fd);
+			power_state_fd = -1;
+		}
 		int flags = fcntl(sv[1], F_GETFD);
 		if (flags >= 0)
 			(void)fcntl(sv[1], F_SETFD, flags & ~FD_CLOEXEC);
@@ -586,12 +616,23 @@ main(int argc, char **argv)
 		close(sv[1]);
 		if (shm_status_fd >= 0)
 			close(shm_status_fd);
+		if (power_state_fd >= 0)
+			close(power_state_fd);
 		fprintf(stderr, "renku-venus-init: fork() failed (errno=%d)\n", errno);
 		guest_init_trigger_reboot_if_pid1();
 		return 1;
 	}
 
-	/* Drop all root privileges and capabilities before execing venus_guestd */
+	/* Drop all bounding/ambient/root capabilities and privileges before execing venus_guestd */
+	for (unsigned long cap = 0; cap < 64UL; cap++) {
+		if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0) {
+			if (errno == EINVAL)
+				break;
+			fprintf(stderr, "renku-venus-init: PR_CAPBSET_DROP(%lu) failed (errno=%d)\n",
+				cap, errno);
+			return 1;
+		}
+	}
 	if (setgroups(0, NULL) != 0 ||
 	    setresgid(GUESTD_GID, GUESTD_GID, GUESTD_GID) != 0 ||
 	    setresuid(GUESTD_UID, GUESTD_UID, GUESTD_UID) != 0) {

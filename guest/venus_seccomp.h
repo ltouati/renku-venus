@@ -20,6 +20,7 @@
 #include <sys/syscall.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
+#include <linux/reboot.h>
 #include <linux/seccomp.h>
 
 #define VSEC_ALLOW_SYSCALL(nr) \
@@ -36,7 +37,7 @@
  * privilege changes, and arbitrary filesystem mutations while permitting
  * DRM/VA-API ioctls, memory allocation, memfd/DMA-BUF mmap, and SEQPACKET IPC.
  */
-static bool
+static inline bool
 vaapi_worker_install_seccomp_filter(void)
 {
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
@@ -147,7 +148,7 @@ vaapi_worker_install_seccomp_filter(void)
  * kernel module loading, mounts, ptrace, namespaces, BPF, io_uring, and
  * execve while remaining compatible with Mesa Vulkan ICDs and sanitizers.
  */
-static bool
+static inline bool
 guestd_install_seccomp_filter(void)
 {
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
@@ -271,10 +272,108 @@ guestd_install_seccomp_filter(void)
 	return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
 }
 
+/*
+ * Tight allowlist seccomp-bpf filter for the PID-1 guest_init supervisor
+ * after it finishes module loading, sysfs delegation, pre-opening
+ * /sys/power/state + /dev/renku_venus_shm, and forking unprivileged
+ * venus_guestd. Permits only the supervisor poll/wait/IPC/freeze/reboot
+ * loop and restricts ioctl() strictly to allowed_ioctl_cmd.
+ */
+static inline bool
+guest_init_install_seccomp_filter(uint32_t allowed_ioctl_cmd)
+{
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+		return false;
+
+	struct sock_filter filter[] = {
+		/* Validate x86_64 architecture */
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			(uint32_t)offsetof(struct seccomp_data, arch)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+
+		/* Load syscall number and reject x32 ABI (nr >= __X32_SYSCALL_BIT) */
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			(uint32_t)offsetof(struct seccomp_data, nr)),
+		BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000U, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+
+		/* Restrict ioctl(fd, cmd, ...) strictly to allowed_ioctl_cmd (64-bit) */
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_ioctl, 0, 6),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			(uint32_t)(offsetof(struct seccomp_data, args[1]) + 4)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 0, 2),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			(uint32_t)offsetof(struct seccomp_data, args[1])),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, allowed_ioctl_cmd, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K,
+			SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+
+		/* Restrict reboot() strictly to LINUX_REBOOT_CMD_RESTART (args[2]) */
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_reboot, 0, 6),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			(uint32_t)(offsetof(struct seccomp_data, args[2]) + 4)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 0, 2),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+			(uint32_t)offsetof(struct seccomp_data, args[2])),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+			(uint32_t)LINUX_REBOOT_CMD_RESTART, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K,
+			SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+
+		/* Supervisor I/O, IPC, signal return, child reaping & crash reboot */
+		VSEC_ALLOW_SYSCALL(__NR_read),
+		VSEC_ALLOW_SYSCALL(__NR_write),
+		VSEC_ALLOW_SYSCALL(__NR_pwrite64),
+		VSEC_ALLOW_SYSCALL(__NR_writev),
+		VSEC_ALLOW_SYSCALL(__NR_lseek),
+		VSEC_ALLOW_SYSCALL(__NR_close),
+		VSEC_ALLOW_SYSCALL(__NR_poll),
+		VSEC_ALLOW_SYSCALL(__NR_ppoll),
+		VSEC_ALLOW_SYSCALL(__NR_sendto),
+		VSEC_ALLOW_SYSCALL(__NR_wait4),
+		VSEC_ALLOW_SYSCALL(__NR_waitid),
+		VSEC_ALLOW_SYSCALL(__NR_getpid),
+		VSEC_ALLOW_SYSCALL(__NR_fstat),
+#ifdef __NR_newfstatat
+		VSEC_ALLOW_SYSCALL(__NR_newfstatat),
+#endif
+		VSEC_ALLOW_SYSCALL(__NR_rt_sigreturn),
+#ifdef __NR_restart_syscall
+		VSEC_ALLOW_SYSCALL(__NR_restart_syscall),
+#endif
+		VSEC_ALLOW_SYSCALL(__NR_sync),
+		VSEC_ALLOW_SYSCALL(__NR_exit),
+		VSEC_ALLOW_SYSCALL(__NR_exit_group),
+
+		/* Default deny */
+		BPF_STMT(BPF_RET | BPF_K,
+			SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+	};
+
+	struct sock_fprog prog;
+	prog.len = (unsigned short)(sizeof(filter) / sizeof(filter[0]));
+	prog.filter = filter;
+#if defined(__NR_seccomp) && defined(SECCOMP_SET_MODE_FILTER) && defined(SECCOMP_FILTER_FLAG_TSYNC)
+	if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
+		SECCOMP_FILTER_FLAG_TSYNC, &prog) == 0) {
+		return true;
+	}
+#endif
+	return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
+}
+
 #else
 
-static bool vaapi_worker_install_seccomp_filter(void) { return false; }
-static bool guestd_install_seccomp_filter(void) { return false; }
+static inline bool vaapi_worker_install_seccomp_filter(void) { return false; }
+static inline bool guestd_install_seccomp_filter(void) { return false; }
+static inline bool guest_init_install_seccomp_filter(uint32_t cmd)
+{
+	(void)cmd;
+	return false;
+}
 
 #endif /* __linux__ && __x86_64__ */
 

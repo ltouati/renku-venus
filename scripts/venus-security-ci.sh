@@ -524,6 +524,7 @@ run_mode_b2() {
 	# working cleanly with 0 BusyBox / 0 /bin/sh in hardened initramfs.
 	cat > "$out/sec24_boot.c" <<'EOF'
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/reboot.h>
@@ -536,9 +537,9 @@ run_mode_b2() {
 #include <unistd.h>
 
 static bool
-pid1_has_seccomp2(void)
+status_matches(const char *path, bool require_ppid1)
 {
-	int fd = open("/proc/1/status", O_RDONLY | O_CLOEXEC);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return false;
 	char buf[4096];
@@ -547,7 +548,56 @@ pid1_has_seccomp2(void)
 	if (n <= 0)
 		return false;
 	buf[n] = '\0';
-	return strstr(buf, "Seccomp:\t2") != NULL;
+	if (strstr(buf, "Seccomp:\t2\n") == NULL)
+		return false;
+	if (require_ppid1 && strstr(buf, "PPid:\t1\n") == NULL)
+		return false;
+	return true;
+}
+
+static bool
+guestd_and_pid1_have_seccomp2(void)
+{
+	if (!status_matches("/proc/1/status", false))
+		return false;
+	DIR *d = opendir("/proc");
+	if (d == NULL)
+		return false;
+	bool guestd_ready = false;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] < '1' || de->d_name[0] > '9')
+			continue;
+		char *end = NULL;
+		long pid = strtol(de->d_name, &end, 10);
+		if (end == de->d_name || *end != '\0' || pid <= 0)
+			continue;
+		char cpath[64], comm[64];
+		snprintf(cpath, sizeof(cpath), "/proc/%ld/comm", pid);
+		int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		ssize_t n = read(fd, comm, sizeof(comm) - 1);
+		close(fd);
+		if (n <= 0)
+			continue;
+		comm[n] = '\0';
+		char *nl = strchr(comm, '\n');
+		if (nl != NULL)
+			*nl = '\0';
+		if (strcmp(comm, "venus_guestd") == 0) {
+			char spath[64];
+			snprintf(spath, sizeof(spath), "/proc/%ld/status", pid);
+			/* Match only primary venus_guestd (PID 1 or direct child of PID 1),
+			 * never --vaapi-worker or --vaapi-zygote. */
+			if (status_matches(spath, pid != 1)) {
+				guestd_ready = true;
+				break;
+			}
+		}
+	}
+	closedir(d);
+	return guestd_ready;
 }
 
 int
@@ -559,9 +609,10 @@ main(void)
 		setenv("PATH", "/bin:/usr/bin:/sbin:/usr/sbin", 1);
 		setenv("LD_LIBRARY_PATH", "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/lib", 1);
 
-		/* Wait up to 20s in TCG for PID 1 (/init -> venus_guestd) to enter seccomp mode 2 */
+		/* Wait up to 20s in TCG for PID 1 (guest_init) and primary
+		 * venus_guestd to both enter seccomp mode 2. */
 		for (int i = 0; i < 200; i++) {
-			if (pid1_has_seccomp2())
+			if (guestd_and_pid1_have_seccomp2())
 				break;
 			usleep(100000);
 		}

@@ -26,12 +26,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/poll.h>
+#include <sys/reboot.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "../guest/venus_crash_diag.h"
 #include "../guest/venus_s3_helpers.h"
+#include "../guest/venus_seccomp.h"
 
 static void
 disable_core_dumps(void)
@@ -308,6 +313,135 @@ test_guest_init_child_exit_helpers(void)
 	printf("  [PASS] guest_init_child_exit_helpers\n");
 }
 
+static void
+test_guest_init_supervisor_sandbox(void)
+{
+	/* Verify PID-1 supervisor drops capabilities (keeping at most CAP_SYS_BOOT)
+	 * and installs a strict allowlist seccomp-BPF filter that permits only
+	 * supervisor loop operations while blocking openat/socket/execve/bad ioctl. */
+	const uint32_t kAllowedIoctl = (uint32_t)_IOR('V', 2, uint32_t);
+
+	char tmpl[] = "/tmp/venus_init_sandbox_XXXXXX";
+	int power_fd = mkstemp(tmpl);
+	assert(power_fd >= 0);
+	assert(unlink(tmpl) == 0);
+
+	int sv[2] = { -1, -1 };
+	assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+
+	pid_t pid = fork();
+	assert(pid >= 0);
+	if (pid == 0) {
+		disable_core_dumps();
+		close(sv[1]);
+
+		if (!venus_guest_init_drop_caps_keep_boot())
+			_exit(10);
+		if (!guest_init_install_seccomp_filter(kAllowedIoctl))
+			_exit(11);
+
+		/* Signal parent that sandbox is active so parent inspects /proc/<pid>/status */
+		unsigned char ready = 'R';
+		if (send(sv[0], &ready, 1, MSG_NOSIGNAL | MSG_DONTWAIT) != 1)
+			_exit(12);
+
+		/* Wait for parent's 'G' (go) via poll() + read() */
+		struct pollfd pfd = { .fd = sv[0], .events = POLLIN, .revents = 0 };
+		if (poll(&pfd, 1, 5000) != 1 || (pfd.revents & POLLIN) == 0)
+			_exit(13);
+		unsigned char go = 0;
+		if (read(sv[0], &go, 1) != 1 || go != 'G')
+			_exit(14);
+
+		/* Allowed supervisor operations must succeed */
+		if (venus_s3_write_power_state_freeze_fd(power_fd) != 0)
+			_exit(15);
+		if (getpid() <= 0)
+			_exit(16);
+		int wst = 0;
+		errno = 0;
+		if (waitpid(-1, &wst, WNOHANG) != -1 || errno != ECHILD)
+			_exit(17);
+		/* Exact allowed ioctl cmd must pass seccomp and reach kernel (ENOTTY on file) */
+		uint32_t dummy = 0;
+		errno = 0;
+		if (ioctl(power_fd, (unsigned long)kAllowedIoctl, &dummy) == 0 || errno == EPERM)
+			_exit(18);
+
+		/* Disallowed syscalls & smuggled arguments MUST fail with EPERM */
+		errno = 0;
+		if (open("/etc/passwd", O_RDONLY) >= 0 || errno != EPERM)
+			_exit(20);
+		errno = 0;
+		if (socket(AF_INET, SOCK_STREAM, 0) >= 0 || errno != EPERM)
+			_exit(21);
+		errno = 0;
+		if (ioctl(power_fd, 0xDEADBEEFUL, &dummy) == 0 || errno != EPERM)
+			_exit(22);
+		errno = 0;
+		if (ioctl(power_fd, ((unsigned long)1ULL << 32) | kAllowedIoctl, &dummy) == 0
+		    || errno != EPERM)
+			_exit(24);
+		errno = 0;
+		if (reboot(LINUX_REBOOT_CMD_POWER_OFF) == 0 || errno != EPERM)
+			_exit(25);
+		errno = 0;
+		char *argv_bad[] = { "/bin/true", NULL };
+		char *envp_bad[] = { NULL };
+		if (execve("/bin/true", argv_bad, envp_bad) == 0 || errno != EPERM)
+			_exit(23);
+
+		close(power_fd);
+		close(sv[0]);
+		_exit(0);
+	}
+
+	close(sv[0]);
+	unsigned char ready = 0;
+	ssize_t rn = read(sv[1], &ready, 1);
+	assert(rn == 1 && ready == 'R');
+
+	/* Inspect /proc/<child>/status from parent to confirm Seccomp=2, NNP=1 & Caps */
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+	int sfd = open(path, O_RDONLY | O_CLOEXEC);
+	assert(sfd >= 0);
+	char sbuf[4096];
+	ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+	close(sfd);
+	assert(sn > 0);
+	sbuf[sn] = '\0';
+	assert(strstr(sbuf, "Seccomp:\t2\n") != NULL);
+	assert(strstr(sbuf, "NoNewPrivs:\t1\n") != NULL);
+	const char *cap_eff_line = strstr(sbuf, "CapEff:\t");
+	const char *cap_prm_line = strstr(sbuf, "CapPrm:\t");
+	const char *cap_inh_line = strstr(sbuf, "CapInh:\t");
+	const char *cap_amb_line = strstr(sbuf, "CapAmb:\t");
+	assert(cap_eff_line != NULL && cap_prm_line != NULL &&
+		cap_inh_line != NULL && cap_amb_line != NULL);
+	assert((strtoull(cap_eff_line + 8, NULL, 16) & ~(1ULL << 22)) == 0ULL);
+	assert((strtoull(cap_prm_line + 8, NULL, 16) & ~(1ULL << 22)) == 0ULL);
+	assert(strtoull(cap_inh_line + 8, NULL, 16) == 0ULL);
+	assert(strtoull(cap_amb_line + 8, NULL, 16) == 0ULL);
+
+	/* Release child to execute allowed & denied syscall checks */
+	unsigned char go = 'G';
+	assert(write(sv[1], &go, 1) == 1);
+	close(sv[1]);
+
+	int status = 0;
+	pid_t wrc = waitpid_eintr(pid, &status);
+	assert(wrc == pid);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+	char fbuf[16];
+	memset(fbuf, 0, sizeof(fbuf));
+	assert(pread(power_fd, fbuf, sizeof(fbuf) - 1, 0) == 7);
+	assert(strcmp(fbuf, "freeze\n") == 0);
+	close(power_fd);
+	printf("  [PASS] guest_init_supervisor_sandbox\n");
+}
+
 int
 main(void)
 {
@@ -316,6 +450,7 @@ main(void)
 	test_maps_parser_and_lookup();
 	test_e2e_null_call_and_nonzero_rip_diag();
 	test_guest_init_child_exit_helpers();
+	test_guest_init_supervisor_sandbox();
 	printf("=== VENUS_GUEST_CRASH_RECOVERY_TEST_PASS ===\n");
 	return 0;
 }

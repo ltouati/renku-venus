@@ -11,10 +11,17 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/capability.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 static inline int
 venus_guest_init_child_exit_code(int status)
@@ -49,10 +56,87 @@ venus_guest_init_format_child_exit(pid_t pid, int status, char *buf,
 	}
 }
 
+static inline bool
+venus_guest_init_drop_caps(bool keep_sys_boot)
+{
+#if defined(__linux__)
+	_Static_assert(CAP_SYS_BOOT < 32, "CAP_SYS_BOOT fits in cap data[0]");
+	_Static_assert(CAP_SETPCAP < 32, "CAP_SETPCAP fits in cap data[0]");
+
+	struct __user_cap_header_struct hdr;
+	struct __user_cap_data_struct data[2];
+	memset(&hdr, 0, sizeof(hdr));
+	memset(data, 0, sizeof(data));
+	hdr.version = _LINUX_CAPABILITY_VERSION_3;
+	hdr.pid = 0;
+	if (syscall(SYS_capget, &hdr, data) != 0)
+		return false;
+
+	bool has_setpcap = (data[0].effective & (1U << CAP_SETPCAP)) != 0U;
+
+	/* Drop all bounding capabilities (keeping CAP_SYS_BOOT only when requested
+	 * for PID-1 crash reboot). When CAP_SETPCAP is held, fail closed on any
+	 * unexpected PR_CAPBSET_DROP error other than EINVAL (past CAP_LAST_CAP). */
+	for (unsigned long cap = 0; cap < 64UL; cap++) {
+		if (keep_sys_boot && cap == CAP_SYS_BOOT)
+			continue;
+		if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0) {
+			if (errno == EINVAL)
+				break;
+			if (has_setpcap)
+				return false;
+		}
+	}
+#ifdef PR_CAP_AMBIENT_CLEAR_ALL
+	(void)prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+#endif
+	const uint32_t keep_mask = keep_sys_boot ? (1U << CAP_SYS_BOOT) : 0U;
+	data[0].permitted &= keep_mask;
+	data[0].effective &= keep_mask;
+	data[0].inheritable = 0U;
+	data[1].permitted = 0U;
+	data[1].effective = 0U;
+	data[1].inheritable = 0U;
+	return syscall(SYS_capset, &hdr, data) == 0;
+#else
+	(void)keep_sys_boot;
+	return false;
+#endif
+}
+
+static inline bool
+venus_guest_init_drop_caps_keep_boot(void)
+{
+	return venus_guest_init_drop_caps(true);
+}
+
+static inline int
+venus_s3_write_power_state_freeze_fd(int fd)
+{
+	static const char kFreezeCmd[] = "freeze\n";
+	if (fd < 0)
+		return -EINVAL;
+
+	size_t total = sizeof(kFreezeCmd) - 1;
+	size_t written = 0;
+	while (written < total) {
+		ssize_t n = pwrite(fd, kFreezeCmd + written, total - written,
+			(off_t)written);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -errno;
+		}
+		if (n == 0)
+			return -EIO;
+		written += (size_t)n;
+	}
+	return 0;
+}
+
 static inline int
 venus_s3_write_power_state_freeze(const char *path)
 {
-	static const char kFreezeCmd[] = "freeze\n";
 	if (path == NULL || path[0] == '\0')
 		return -EINVAL;
 
@@ -60,23 +144,7 @@ venus_s3_write_power_state_freeze(const char *path)
 	if (fd < 0)
 		return -errno;
 
-	size_t total = sizeof(kFreezeCmd) - 1;
-	size_t written = 0;
-	int rc = 0;
-	while (written < total) {
-		ssize_t n = write(fd, kFreezeCmd + written, total - written);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			rc = -errno;
-			break;
-		}
-		if (n == 0) {
-			rc = -EIO;
-			break;
-		}
-		written += (size_t)n;
-	}
+	int rc = venus_s3_write_power_state_freeze_fd(fd);
 	close(fd);
 	return rc;
 }

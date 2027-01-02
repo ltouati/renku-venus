@@ -172,18 +172,199 @@ find_renku_venus_bdf(char *out_bdf, size_t cap)
 /* SEC-24: Guest PID-1 Root, Full Caps, BusyBox, Unlocked Modules & Kernel    */
 /* -------------------------------------------------------------------------- */
 
+static bool
+parse_hex_u64(const char *s, unsigned long long *out)
+{
+	if (s == NULL || s[0] == '\0')
+		return false;
+	char *end = NULL;
+	errno = 0;
+	unsigned long long v = strtoull(s, &end, 16);
+	if (errno != 0 || end == s || *end != '\0')
+		return false;
+	*out = v;
+	return true;
+}
+
+static bool
+parse_dec_long(const char *s, long *out)
+{
+	if (s == NULL || s[0] == '\0')
+		return false;
+	char *end = NULL;
+	errno = 0;
+	long v = strtol(s, &end, 10);
+	if (errno != 0 || end == s || *end != '\0')
+		return false;
+	*out = v;
+	return true;
+}
+
+struct sec24_proc_info {
+	int pid;
+	long ppid;
+	bool valid;
+	bool all_uids_nonzero;
+	unsigned long ruid;
+	unsigned long long cap_eff;
+	unsigned long long cap_prm;
+	unsigned long long cap_bnd;
+	unsigned long long cap_inh;
+	unsigned long long cap_amb;
+	bool caps_parsed;
+	bool no_new_privs;
+	char seccomp[32];
+	bool is_vaapi_zygote;
+};
+
+static bool
+read_proc_sec24_info(int pid, struct sec24_proc_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	info->pid = pid;
+	info->ppid = -1;
+	info->cap_eff = ~0ULL;
+	info->cap_prm = ~0ULL;
+	info->cap_bnd = ~0ULL;
+	info->cap_inh = ~0ULL;
+	info->cap_amb = ~0ULL;
+	snprintf(info->seccomp, sizeof(info->seccomp), "absent");
+
+	char path[64], buf[4096];
+	snprintf(path, sizeof(path), "/proc/%d/status", pid);
+	if (!read_file_text(path, buf, sizeof(buf)))
+		return false;
+
+	char field[64];
+	if (extract_status_field(buf, "PPid:", field, sizeof(field)))
+		(void)parse_dec_long(field, &info->ppid);
+
+	if (extract_status_field(buf, "Uid:", field, sizeof(field))) {
+		unsigned long r = 0, e = 0, s = 0, f = 0;
+		if (sscanf(field, "%lu %lu %lu %lu", &r, &e, &s, &f) == 4) {
+			info->ruid = r;
+			info->all_uids_nonzero = (r != 0 && e != 0 && s != 0 && f != 0);
+		}
+	}
+
+	bool ok_eff = extract_status_field(buf, "CapEff:", field, sizeof(field)) &&
+		parse_hex_u64(field, &info->cap_eff);
+	bool ok_prm = extract_status_field(buf, "CapPrm:", field, sizeof(field)) &&
+		parse_hex_u64(field, &info->cap_prm);
+	bool ok_bnd = extract_status_field(buf, "CapBnd:", field, sizeof(field)) &&
+		parse_hex_u64(field, &info->cap_bnd);
+	bool ok_inh = extract_status_field(buf, "CapInh:", field, sizeof(field)) &&
+		parse_hex_u64(field, &info->cap_inh);
+	bool ok_amb = extract_status_field(buf, "CapAmb:", field, sizeof(field)) &&
+		parse_hex_u64(field, &info->cap_amb);
+	info->caps_parsed = ok_eff && ok_prm && ok_bnd && ok_inh && ok_amb;
+
+	if (extract_status_field(buf, "NoNewPrivs:", field, sizeof(field)))
+		info->no_new_privs = (strcmp(field, "1") == 0);
+
+	(void)extract_status_field(buf, "Seccomp:", info->seccomp, sizeof(info->seccomp));
+
+	/* Check /proc/<pid>/cmdline for --vaapi-zygote (which legitimately keeps
+	 * Seccomp=0 so it can execv isolated seccomp-confined VA-API workers). */
+	snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+	int cfd = open(path, O_RDONLY | O_CLOEXEC);
+	if (cfd >= 0) {
+		char cmd[512];
+		ssize_t cn = read(cfd, cmd, sizeof(cmd) - 1);
+		close(cfd);
+		if (cn > 0) {
+			cmd[cn] = '\0';
+			for (ssize_t i = 0; i < cn; ) {
+				if (strcmp(cmd + i, "--vaapi-zygote") == 0) {
+					info->is_vaapi_zygote = true;
+					break;
+				}
+				i += (ssize_t)strlen(cmd + i) + 1;
+			}
+		}
+	}
+
+	info->valid = true;
+	return true;
+}
+
+static bool
+proc_is_venus_guestd(int pid)
+{
+	char path[64], comm[64];
+	snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+	if (read_file_text(path, comm, sizeof(comm))) {
+		char *nl = strchr(comm, '\n');
+		if (nl != NULL)
+			*nl = '\0';
+		if (strcmp(comm, "venus_guestd") == 0)
+			return true;
+	}
+	char exe[256];
+	snprintf(path, sizeof(path), "/proc/%d/exe", pid);
+	ssize_t n = readlink(path, exe, sizeof(exe) - 1);
+	if (n > 0) {
+		exe[n] = '\0';
+		const char *base = strrchr(exe, '/');
+		if (base != NULL && strcmp(base + 1, "venus_guestd") == 0)
+			return true;
+	}
+	return false;
+}
+
 static enum sec_status
 test_sec_24(const struct run_opts *opts)
 {
-	char status_buf[4096];
-	char uid_val[64] = "unknown";
-	char cap_eff[64] = "unknown";
-	char seccomp_val[32] = "absent";
-	bool has_proc1 = read_file_text("/proc/1/status", status_buf, sizeof(status_buf));
-	if (has_proc1) {
-		(void)extract_status_field(status_buf, "Uid:", uid_val, sizeof(uid_val));
-		(void)extract_status_field(status_buf, "CapEff:", cap_eff, sizeof(cap_eff));
-		(void)extract_status_field(status_buf, "Seccomp:", seccomp_val, sizeof(seccomp_val));
+	struct sec24_proc_info pid1;
+	bool has_pid1 = read_proc_sec24_info(1, &pid1);
+
+	/* Scan ALL venus_guestd processes so no worker/spoofed child can mask a
+	 * root/unconfined primary venus_guestd or rogue helper process. */
+	struct sec24_proc_info primary;
+	memset(&primary, 0, sizeof(primary));
+	primary.pid = -1;
+	snprintf(primary.seccomp, sizeof(primary.seccomp), "absent");
+	int primary_count = 0;
+	int any_guestd_uid_defect = 0;
+	int any_guestd_cap_defect = 0;
+	int any_guestd_nnp_defect = 0;
+	int any_guestd_seccomp_defect = 0;
+
+	DIR *d = opendir("/proc");
+	if (d != NULL) {
+		struct dirent *de;
+		while ((de = readdir(d)) != NULL) {
+			if (de->d_name[0] < '1' || de->d_name[0] > '9')
+				continue;
+			long lpid = 0;
+			if (!parse_dec_long(de->d_name, &lpid) || lpid <= 0 || lpid > INT32_MAX)
+				continue;
+			int pid = (int)lpid;
+			if (!proc_is_venus_guestd(pid))
+				continue;
+
+			struct sec24_proc_info pi;
+			if (!read_proc_sec24_info(pid, &pi)) {
+				any_guestd_uid_defect++;
+				continue;
+			}
+			if (!pi.all_uids_nonzero)
+				any_guestd_uid_defect++;
+			if (!pi.caps_parsed || pi.cap_eff != 0ULL || pi.cap_prm != 0ULL ||
+			    pi.cap_bnd != 0ULL || pi.cap_inh != 0ULL || pi.cap_amb != 0ULL) {
+				any_guestd_cap_defect++;
+			}
+			if (!pi.no_new_privs)
+				any_guestd_nnp_defect++;
+			if (!pi.is_vaapi_zygote && strcmp(pi.seccomp, "2") != 0)
+				any_guestd_seccomp_defect++;
+
+			if ((pi.pid == 1 || pi.ppid == 1) && !pi.is_vaapi_zygote) {
+				primary = pi;
+				primary_count++;
+			}
+		}
+		closedir(d);
 	}
 
 	/* Probe whether CONFIG_SECCOMP is compiled into this kernel at all */
@@ -224,7 +405,7 @@ test_sec_24(const struct run_opts *opts)
 			*nl = '\0';
 	}
 
-	/* Check /proc/sys/kernel/randomize_va_space and kptr_restrict */
+	/* Check /proc/sys/kernel/randomize_va_space */
 	char aslr_buf[16] = "absent";
 	if (read_file_text("/proc/sys/kernel/randomize_va_space", aslr_buf, sizeof(aslr_buf))) {
 		char *nl = strchr(aslr_buf, '\n');
@@ -232,17 +413,29 @@ test_sec_24(const struct run_opts *opts)
 			*nl = '\0';
 	}
 
-	unsigned long uid0 = 9999;
-	(void)sscanf(uid_val, "%lu", &uid0);
-	unsigned long long cap_mask = strtoull(cap_eff, NULL, 16);
-
+	/* Audit BOTH all venus_guestd processes (unprivileged all-4-UIDs, 0 caps
+	 * across Eff/Prm/Bnd/Inh/Amb, NoNewPrivs=1, Seccomp=2 on non-zygote)
+	 * AND PID-1 guest_init supervisor (at most CAP_SYS_BOOT across Eff/Prm/Bnd,
+	 * 0 Inh/Amb, NoNewPrivs=1, Seccomp=2). Fail closed on any unreadable field. */
+	const unsigned long long kCapSysBootBit = (1ULL << 22);
 	int defect_count = 0;
-	if (uid0 == 0)
+	if (primary_count != 1 || any_guestd_uid_defect > 0)
 		defect_count++;
-	if (cap_mask != 0ULL)
+	if (primary_count != 1 || any_guestd_cap_defect > 0 || any_guestd_nnp_defect > 0)
 		defect_count++;
-	if (!seccomp_supported || strcmp(seccomp_val, "2") != 0)
+	if (primary_count != 1 || !seccomp_supported || any_guestd_seccomp_defect > 0)
 		defect_count++;
+	if (primary.pid != 1) {
+		bool pid1_caps_ok = has_pid1 && pid1.caps_parsed && pid1.no_new_privs &&
+			(pid1.cap_eff & ~kCapSysBootBit) == 0ULL &&
+			(pid1.cap_prm & ~kCapSysBootBit) == 0ULL &&
+			(pid1.cap_bnd & ~kCapSysBootBit) == 0ULL &&
+			pid1.cap_inh == 0ULL && pid1.cap_amb == 0ULL;
+		if (!pid1_caps_ok)
+			defect_count++;
+		if (!has_pid1 || !seccomp_supported || strcmp(pid1.seccomp, "2") != 0)
+			defect_count++;
+	}
 	if (modules_disabled == 0)
 		defect_count++;
 	if (has_busybox || has_sh)
@@ -251,12 +444,16 @@ test_sec_24(const struct run_opts *opts)
 		defect_count++;
 
 	enum sec_status st = (defect_count > 0) ? SEC_REPRODUCED : SEC_HARDENED;
-	printf("SEC-24 | STATUS=%s | MODE=%s | DETAIL=pid1_uid=%lu cap_eff=0x%llx "
-		"seccomp_field=%s prctl_seccomp=%d(errno=%d) modules_disabled=%s "
-		"busybox=%d sh=%d init_root_exec=%d aslr=%s spectre_v2=\"%s\" (%d/6 checks unhardened)\n",
-		status_str(st), opts->mode, uid0, cap_mask,
-		seccomp_val, pr_seccomp, pr_seccomp_err, mod_dis_buf,
-		has_busybox ? 1 : 0, has_sh ? 1 : 0,
+	printf("SEC-24 | STATUS=%s | MODE=%s | DETAIL=guestd_pid=%d(n=%d) guestd_uid=%lu "
+		"guestd_cap_eff=0x%llx guestd_cap_bnd=0x%llx guestd_nnp=%d guestd_seccomp=%s "
+		"pid1_uid=%lu pid1_cap_eff=0x%llx pid1_cap_bnd=0x%llx pid1_nnp=%d pid1_seccomp=%s "
+		"prctl_seccomp=%d(errno=%d) modules_disabled=%s busybox=%d sh=%d "
+		"init_root_exec=%d aslr=%s spectre_v2=\"%s\" (%d/8 checks unhardened)\n",
+		status_str(st), opts->mode, primary.pid, primary_count, primary.ruid,
+		primary.cap_eff, primary.cap_bnd, primary.no_new_privs ? 1 : 0,
+		primary.seccomp, pid1.ruid, pid1.cap_eff, pid1.cap_bnd,
+		pid1.no_new_privs ? 1 : 0, pid1.seccomp, pr_seccomp, pr_seccomp_err,
+		mod_dis_buf, has_busybox ? 1 : 0, has_sh ? 1 : 0,
 		init_execs_guestd_root ? 1 : 0, aslr_buf, spectre_v2, defect_count);
 	return st;
 }

@@ -142,6 +142,19 @@ test_power_state_freeze_write(void)
 
 	/* Missing path returns negative errno. */
 	assert(venus_s3_write_power_state_freeze("/tmp/venus_s3_nonexistent_path_xyz") < 0);
+
+	/* Pre-opened fd helper must support repeated freeze writes via pwrite(offset=0). */
+	char tmpl2[] = "/tmp/venus_s3_power_fd_XXXXXX";
+	int pfd = mkstemp(tmpl2);
+	assert(pfd >= 0);
+	assert(unlink(tmpl2) == 0);
+	assert(venus_s3_write_power_state_freeze_fd(pfd) == 0);
+	assert(venus_s3_write_power_state_freeze_fd(pfd) == 0);
+	memset(buf, 0, sizeof(buf));
+	ssize_t pn = pread(pfd, buf, sizeof(buf) - 1, 0);
+	assert(pn == 7 && strcmp(buf, "freeze\n") == 0);
+	close(pfd);
+	assert(venus_s3_write_power_state_freeze_fd(-1) == -EINVAL);
 	printf("  [PASS] power_state_freeze_write\n");
 }
 
