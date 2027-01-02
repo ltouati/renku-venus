@@ -432,6 +432,8 @@ run_mode_c() {
 	fi
 	run_c_step venus_guest_firmware_test 0 \
 		"$REPO_ROOT/tests/venus_guest_firmware_test.sh"
+	run_c_step venus_launch_rotation_test 0 \
+		"$REPO_ROOT/tests/venus_launch_rotation_test.sh"
 	run_c_step venus_sync_hook_border_test 0 \
 		env LD_PRELOAD="$out/libvenus_sync_hook.so" \
 		"$out/venus_sync_hook_border_test"

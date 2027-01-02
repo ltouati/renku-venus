@@ -95,6 +95,34 @@ ensure_runtime_dir() {
 	[ ! -L "$_dir" ] && [ -d "$_dir" ] && [ -O "$_dir" ]
 }
 
+rotate_prev_log() {
+	_log="$1"
+	_prev="$2"
+	if [ "$_log" = "$_prev" ]; then
+		echo "venus-microvm-launch: LOG and PREV_LOG must differ ('$_log')" >&2
+		return 1
+	fi
+	ensure_runtime_dir "$(dirname -- "$_log")" || return 1
+	ensure_runtime_dir "$(dirname -- "$_prev")" || return 1
+	if [ -L "$_log" ]; then
+		echo "venus-microvm-launch: refusing symlinked log '$_log'" >&2
+		return 1
+	fi
+	if [ -L "$_prev" ]; then
+		echo "venus-microvm-launch: refusing symlinked prev log '$_prev'" >&2
+		return 1
+	fi
+	if [ -e "$_prev" ] && { [ ! -f "$_prev" ] || [ ! -O "$_prev" ]; }; then
+		echo "venus-microvm-launch: refusing non-regular or unowned prev log '$_prev'" >&2
+		return 1
+	fi
+	if [ -s "$_log" ] && [ -f "$_log" ] && [ -O "$_log" ] && [ ! -L "$_log" ] && [ ! -L "$_prev" ]; then
+		chmod 0600 -- "$_log" 2>/dev/null || true
+		mv -f -- "$_log" "$_prev" 2>/dev/null || return 1
+	fi
+	return 0
+}
+
 if [ "$AUTO_MODE" -eq 0 ]; then
 	parse_conf "$CONF" || exit 0
 	[ "${ENABLED:-0}" = "1" ] || exit 0
@@ -116,6 +144,15 @@ VMM_BIN="$PACKAGED_VMM"
 SHUTDOWN_REQUESTED=0
 SIGNAL_EPOCH=0
 CHILD_PID=""
+IPC_OWNED=0
+
+cleanup_ipc() {
+	if [ "$IPC_OWNED" -eq 1 ]; then
+		[ ! -L "$BOOT_MARKER" ] && rm -f -- "$BOOT_MARKER"
+		[ ! -L "$SOCK" ] && rm -f -- "$SOCK"
+		IPC_OWNED=0
+	fi
+}
 
 on_shutdown() {
 	SHUTDOWN_REQUESTED=1
@@ -126,6 +163,7 @@ on_shutdown() {
 }
 
 trap on_shutdown TERM INT HUP
+trap cleanup_ipc EXIT
 
 WATCHDOG_SEC="$(sanitize_uint "${WATCHDOG_SEC:-15}" 0 3600 15)"
 MAX_CRASHES="$(sanitize_uint "${MAX_CRASHES:-5}" 1 20 5)"
@@ -160,20 +198,15 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 		echo "venus-microvm-launch: refusing symlinked IPC path" >&2
 		exit 1
 	fi
-	rm -f "$SOCK" "$BOOT_MARKER"
+	rm -f -- "$SOCK" "$BOOT_MARKER"
 	( umask 022; set -C; : > "$BOOT_MARKER" ) 2>/dev/null || true
+	IPC_OWNED=1
 
 	START_TS="$(date +%s)"
 
-	# Rotate previous log on restart so crash diagnostics are preserved
-	ensure_runtime_dir "$(dirname "$LOG")" || exit 1
-	if [ -L "$LOG" ] || [ -L "$PREV_LOG" ]; then
-		echo "venus-microvm-launch: refusing symlinked log '$LOG'" >&2
-		exit 1
-	fi
-	if [ "$CRASH_COUNT" -gt 0 ] && [ -f "$LOG" ] && [ ! -L "$PREV_LOG" ]; then
-		mv -f "$LOG" "$PREV_LOG" 2>/dev/null || true
-	fi
+	# Rotate previous non-empty log on every boot and restart so crash and
+	# black-screen diagnostics survive across reboots and supervisor respawns.
+	rotate_prev_log "$LOG" "$PREV_LOG" || exit 1
 
 	# Atomically create & open log once with 0600 permissions on FD 3 (no close/reopen TOCTOU).
 	# Use `command exec` so POSIX sh does not abort on special-builtin noclobber failure,

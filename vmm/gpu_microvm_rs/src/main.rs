@@ -397,6 +397,72 @@ fn maybe_clear_boot_marker(path: &Path, guest_ready: bool, cleared: &mut bool) {
     }
 }
 
+/// Edge-triggered, pause-aware boot-readiness watchdog: accumulates active
+/// (unpaused) duration and fires once if the guest fails to advertise
+/// `VENUS_STATUS_GUEST_READY` within `timeout_sec` seconds of active boot time.
+/// Disarms permanently once ready, and never counts host S3 pause intervals.
+struct BootWatchdog {
+    timeout: std::time::Duration,
+    active_elapsed: std::time::Duration,
+    ready: bool,
+    tripped: bool,
+}
+
+impl BootWatchdog {
+    fn new(timeout_sec: u32) -> Self {
+        Self {
+            timeout: std::time::Duration::from_secs(u64::from(timeout_sec)),
+            active_elapsed: std::time::Duration::ZERO,
+            ready: false,
+            tripped: false,
+        }
+    }
+
+    fn mark_ready(&mut self) {
+        self.ready = true;
+    }
+
+    #[cfg(test)]
+    fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    #[cfg(test)]
+    fn is_tripped(&self) -> bool {
+        self.tripped
+    }
+
+    fn advance(&mut self, dt: std::time::Duration, paused: bool) -> bool {
+        if self.timeout.is_zero() || self.ready || self.tripped || paused {
+            return false;
+        }
+        self.active_elapsed = self.active_elapsed.saturating_add(dt);
+        if self.active_elapsed >= self.timeout {
+            self.tripped = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// Returns `true` when `SIGTERM` has an active non-default handler installed
+/// (e.g. by `Linux64Guest::run`'s `signal_hook` thread), preventing self-`SIGTERM`
+/// from hard-killing `gpu_microvm` with `SIG_DFL` before teardown can run.
+fn sigterm_handler_installed() -> bool {
+    let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
+    if unsafe { libc::sigaction(libc::SIGTERM, std::ptr::null(), &raw mut cur) } != 0 {
+        return false;
+    }
+    cur.sa_sigaction != libc::SIG_DFL && cur.sa_sigaction != libc::SIG_IGN
+}
+
+/// Returns whether `run_vm()` teardown should unlink `VENUS_CTRL_BOOT_MARKER`.
+/// Preserves the marker across an immediate supervisor watchdog restart (unless
+/// DMA quarantine is active, which halts the supervisor).
+fn should_unlink_boot_marker(is_dma_uncertain: bool, is_watchdog_exit: bool) -> bool {
+    is_dma_uncertain || !is_watchdog_exit
+}
+
 fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     if cli.mode == Mode::Auto {
         apply_auto_config(cli)?;
@@ -581,6 +647,8 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     let pause_bg = pause_ctrl.clone();
     let stop_bg = Arc::new(AtomicBool::new(false));
     let stop_bg_clone = stop_bg.clone();
+    let watchdog_tripped_bg = watchdog_tripped.clone();
+    let watchdog_sec = cli.watchdog_sec;
     let venus_bg = venus.clone();
     let backend_bg = backend.clone();
     let mach_bg = mach_handle.clone();
@@ -657,6 +725,9 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
             let mut kdl_registered = false;
             let mut kdl_logged = false;
             let mut boot_marker_cleared = false;
+            let mut boot_watchdog = BootWatchdog::new(watchdog_sec);
+            let mut last_tick = std::time::Instant::now();
+            let mut shutdown_signaled = false;
             while !stop_bg_clone.load(Ordering::Acquire) {
                 if PAUSE_REQUESTED.swap(false, Ordering::AcqRel) {
                     log::info!("gpu_microvm: SIGUSR1 received -> pausing vCPUs");
@@ -688,11 +759,47 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                 {
                     let ready = guard.guest_is_ready();
                     drop(guard);
+                    if ready {
+                        boot_watchdog.mark_ready();
+                    }
                     maybe_clear_boot_marker(
                         Path::new(VENUS_CTRL_BOOT_MARKER),
                         ready,
                         &mut boot_marker_cleared,
                     );
+                }
+                let now = std::time::Instant::now();
+                let dt = now.saturating_duration_since(last_tick);
+                last_tick = now;
+                if boot_watchdog.advance(dt, pause_bg.is_paused()) {
+                    // Re-check readiness under the lock to prevent a false-positive
+                    // trip when try_lock() experienced transient contention.
+                    let ready_now = venus_bg
+                        .lock()
+                        .map(|g| g.guest_is_ready())
+                        .unwrap_or(false);
+                    if ready_now {
+                        boot_watchdog.mark_ready();
+                        maybe_clear_boot_marker(
+                            Path::new(VENUS_CTRL_BOOT_MARKER),
+                            true,
+                            &mut boot_marker_cleared,
+                        );
+                    } else {
+                        eprintln!(
+                            "gpu_microvm: boot watchdog tripped after {watchdog_sec}s (guest did not advertise VENUS_STATUS_GUEST_READY); stopping VM for supervisor restart"
+                        );
+                        watchdog_tripped_bg.store(true, Ordering::Release);
+                    }
+                }
+                if watchdog_tripped_bg.load(Ordering::Acquire)
+                    && !shutdown_signaled
+                    && sigterm_handler_installed()
+                {
+                    shutdown_signaled = true;
+                    unsafe {
+                        libc::kill(libc::getpid(), libc::SIGTERM);
+                    }
                 }
                 if !pause_bg.is_paused()
                     && let Some(pt_handle) = primary_gpu_pt_handle
@@ -829,13 +936,21 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         quarantined = true;
     }
 
-    drop(_pid_guard);
-    unlink_if_owned_regular(Path::new(VENUS_CTRL_BOOT_MARKER));
+    let is_dma_uncertain = quarantined || dma_uncertain.load(Ordering::Acquire);
+    let is_watchdog_exit = wd_tripped || watchdog_tripped.load(Ordering::Acquire);
 
-    if quarantined || dma_uncertain.load(Ordering::Acquire) {
+    drop(_pid_guard);
+    // Preserve the boot marker across an immediate supervisor watchdog restart
+    // so venus_display.accelerant keeps waiting cleanly; venus-microvm-launch
+    // removes the marker on clean exit, DMA quarantine, or circuit-breaker halt.
+    if should_unlink_boot_marker(is_dma_uncertain, is_watchdog_exit) {
+        unlink_if_owned_regular(Path::new(VENUS_CTRL_BOOT_MARKER));
+    }
+
+    if is_dma_uncertain {
         return Ok(EXIT_DMA_UNCERTAIN);
     }
-    if wd_tripped || watchdog_tripped.load(Ordering::Acquire) {
+    if is_watchdog_exit {
         return Ok(EXIT_WATCHDOG);
     }
     if let Err(err) = run_res {
@@ -1016,5 +1131,54 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_boot_watchdog_disabled_when_zero() {
+        let mut wd = BootWatchdog::new(0);
+        assert!(!wd.advance(std::time::Duration::from_secs(3600), false));
+        assert!(!wd.is_tripped());
+    }
+
+    #[test]
+    fn test_boot_watchdog_trips_once_when_guest_never_ready() {
+        let mut wd = BootWatchdog::new(15);
+        assert!(!wd.advance(std::time::Duration::from_secs(14), false));
+        assert!(wd.advance(std::time::Duration::from_secs(1), false));
+        assert!(wd.is_tripped());
+        // Edge-triggered: does not fire repeatedly once tripped.
+        assert!(!wd.advance(std::time::Duration::from_secs(30), false));
+    }
+
+    #[test]
+    fn test_boot_watchdog_disarms_once_guest_ready() {
+        let mut wd = BootWatchdog::new(15);
+        assert!(!wd.advance(std::time::Duration::from_secs(4), false));
+        wd.mark_ready();
+        assert!(wd.is_ready());
+        assert!(!wd.advance(std::time::Duration::from_secs(120), false));
+        assert!(!wd.is_tripped());
+    }
+
+    #[test]
+    fn test_boot_watchdog_suppressed_while_paused() {
+        let mut wd = BootWatchdog::new(15);
+        assert!(!wd.advance(std::time::Duration::from_secs(5), false));
+        // A 60-second host S3 pause must NOT consume the remaining 10s boot budget.
+        assert!(!wd.advance(std::time::Duration::from_secs(60), true));
+        assert!(!wd.is_tripped());
+        // Resuming still leaves 10s of active boot budget.
+        assert!(!wd.advance(std::time::Duration::from_secs(9), false));
+        assert!(!wd.is_tripped());
+        assert!(wd.advance(std::time::Duration::from_secs(1), false));
+        assert!(wd.is_tripped());
+    }
+
+    #[test]
+    fn test_should_unlink_boot_marker_policy() {
+        assert!(should_unlink_boot_marker(false, false));
+        assert!(!should_unlink_boot_marker(false, true));
+        assert!(should_unlink_boot_marker(true, false));
+        assert!(should_unlink_boot_marker(true, true));
     }
 }

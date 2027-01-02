@@ -848,8 +848,9 @@ venus_init_accelerant(int fd)
 		struct stat sb;
 		bool guestPkg = (stat("/boot/system/data/venus", &sb) == 0
 			&& S_ISDIR(sb.st_mode));
+		int64_t waitStartUs = system_time();
 		struct venus_boot_wait_state bootWait;
-		venus_boot_wait_init_at(&bootWait, guestPkg, system_time());
+		venus_boot_wait_init_at(&bootWait, guestPkg, waitStartUs);
 		int rc = -1;
 		for (;;) {
 			rc = venus_client_connect_ex(sock, "venus_display.accelerant",
@@ -865,20 +866,48 @@ venus_init_accelerant(int fd)
 			snooze(VENUS_BOOT_WAIT_POLL_US);
 		}
 		if (rc != 0 || st->client == NULL) {
+			int64_t nowUs = system_time();
+			int64_t elapsedMs = (nowUs >= waitStartUs)
+				? ((nowUs - waitStartUs) / 1000LL) : 0LL;
+			bool markerNow = (lstat("/var/run/venus/renku-venus.booting", &sb) == 0
+				&& S_ISREG(sb.st_mode) && sb.st_uid == 0);
+			bool sockNow = (lstat(sock, &sb) == 0 && S_ISSOCK(sb.st_mode));
+			syslog(LOG_ERR,
+				"venus_display.accelerant: failed to connect to gpu_microvm "
+				"(rc=%d, elapsed=%lldms, ticks=%u, guest_pkg=%d, "
+				"saw_boot_marker=%d, marker_now=%d, sock_now=%d)\n",
+				rc, (long long)elapsedMs, bootWait.ticks, guestPkg ? 1 : 0,
+				bootWait.saw_boot_marker ? 1 : 0, markerNow ? 1 : 0,
+				sockNow ? 1 : 0);
 			status = B_ERROR;
 			goto fail;
 		}
 	}
 
-	if (venus_client_ctx_create(st->client, VENUS_CAPSET_ID_VENUS,
-			"venus_display.accelerant", &st->ctx_id) != 0
-		|| venus_client_kms_get_config(st->client, &st->kms_config) != 0) {
-		status = B_ERROR;
-		goto fail;
+	{
+		int ctxRc = venus_client_ctx_create(st->client, VENUS_CAPSET_ID_VENUS,
+			"venus_display.accelerant", &st->ctx_id);
+		if (ctxRc != 0) {
+			syslog(LOG_ERR,
+				"venus_display.accelerant: venus_client_ctx_create failed (rc=%d)\n",
+				ctxRc);
+			status = B_ERROR;
+			goto fail;
+		}
+		int cfgRc = venus_client_kms_get_config(st->client, &st->kms_config);
+		if (cfgRc != 0) {
+			syslog(LOG_ERR,
+				"venus_display.accelerant: venus_client_kms_get_config failed (rc=%d)\n",
+				cfgRc);
+			status = B_ERROR;
+			goto fail;
+		}
 	}
 
 	sanitize_kms_config(&st->kms_config);
 	if (st->kms_config.output_count == 0) {
+		syslog(LOG_ERR,
+			"venus_display.accelerant: guest reported 0 usable KMS outputs\n");
 		status = B_ERROR;
 		goto fail;
 	}
