@@ -11,8 +11,43 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+static inline int
+venus_guest_init_child_exit_code(int status)
+{
+	if (WIFSIGNALED(status))
+		return 128 + WTERMSIG(status);
+	if (WIFEXITED(status)) {
+		int code = WEXITSTATUS(status);
+		return code != 0 ? code : 1;
+	}
+	return 1;
+}
+
+static inline void
+venus_guest_init_format_child_exit(pid_t pid, int status, char *buf,
+	size_t buf_len)
+{
+	if (buf == NULL || buf_len == 0)
+		return;
+	if (WIFSIGNALED(status)) {
+		snprintf(buf, buf_len,
+			"renku-venus-init: venus_guestd (pid=%d) terminated by signal %d",
+			(int)pid, WTERMSIG(status));
+	} else if (WIFEXITED(status)) {
+		snprintf(buf, buf_len,
+			"renku-venus-init: venus_guestd (pid=%d) exited with status %d",
+			(int)pid, WEXITSTATUS(status));
+	} else {
+		snprintf(buf, buf_len,
+			"renku-venus-init: venus_guestd (pid=%d) stopped unexpectedly (raw=0x%x)",
+			(int)pid, (unsigned)status);
+	}
+}
 
 static inline int
 venus_s3_write_power_state_freeze(const char *path)

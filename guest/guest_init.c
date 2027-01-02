@@ -16,6 +16,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/reboot.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +27,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -41,6 +45,32 @@
 #ifndef GUEST_INIT_GPU_MODE
 #define GUEST_INIT_GPU_MODE "auto"
 #endif
+
+static volatile int g_sigchld_write_fd = -1;
+
+static void
+guest_init_on_sigchld(int sig)
+{
+	(void)sig;
+	int saved = errno;
+	int fd = g_sigchld_write_fd;
+	if (fd >= 0) {
+		unsigned char b = 1;
+		ssize_t wn = write(fd, &b, 1);
+		(void)wn;
+	}
+	errno = saved;
+}
+
+static void
+guest_init_trigger_reboot_if_pid1(void)
+{
+	fflush(stderr);
+	if (getpid() == 1) {
+		sync();
+		(void)reboot(LINUX_REBOOT_CMD_RESTART);
+	}
+}
 
 static bool
 write_sysctl(const char *path, const char *val)
@@ -386,25 +416,102 @@ main(int argc, char **argv)
 	delegate_backlight_sysfs(GUESTD_UID, GUESTD_GID);
 
 	/* Keep a root-only BAR0 status fd and socketpair so unprivileged
-	 * venus_guestd can request S3 freeze ONLY when HOST_SUSPEND is set. */
+	 * venus_guestd can request S3 freeze ONLY when HOST_SUSPEND is set.
+	 * Use a SIGCHLD self-pipe + poll() so PID 1 decouples child supervision
+	 * and orphan reaping from the unprivileged-controlled power socket. */
+	(void)signal(SIGPIPE, SIG_IGN);
 	int shm_status_fd = open("/dev/renku_venus_shm", O_RDONLY | O_CLOEXEC);
+	int chld_pipe[2] = { -1, -1 };
 	int sv[2] = { -1, -1 };
-	bool has_power_ipc = (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
-	if (has_power_ipc) {
-		pid_t child = fork();
-		if (child > 0) {
+	bool has_ipc_infra = (pipe2(chld_pipe, O_CLOEXEC | O_NONBLOCK) == 0) &&
+		(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+	if (!has_ipc_infra) {
+		if (chld_pipe[0] >= 0) {
+			close(chld_pipe[0]);
+			close(chld_pipe[1]);
+		}
+		if (sv[0] >= 0) {
+			close(sv[0]);
 			close(sv[1]);
-			unsigned char req = 0;
-			for (;;) {
-				ssize_t rn = read(sv[0], &req, 1);
-				if (rn < 0 && errno == EINTR)
+		}
+		if (shm_status_fd >= 0)
+			close(shm_status_fd);
+		fprintf(stderr, "renku-venus-init: failed to set up supervisor IPC (errno=%d)\n",
+			errno);
+		guest_init_trigger_reboot_if_pid1();
+		return 1;
+	}
+
+	g_sigchld_write_fd = chld_pipe[1];
+	struct sigaction sa_chld;
+	memset(&sa_chld, 0, sizeof(sa_chld));
+	sa_chld.sa_handler = guest_init_on_sigchld;
+	sigemptyset(&sa_chld.sa_mask);
+	sa_chld.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+	(void)sigaction(SIGCHLD, &sa_chld, NULL);
+
+	pid_t child = fork();
+	if (child > 0) {
+		close(sv[1]);
+		int ipc_fd = sv[0];
+		int child_status = 0;
+		bool child_exited = false;
+		while (!child_exited) {
+			struct pollfd pfds[2];
+			nfds_t nfds = 0;
+			pfds[nfds].fd = chld_pipe[0];
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			nfds++;
+			int ipc_idx = -1;
+			if (ipc_fd >= 0) {
+				ipc_idx = (int)nfds;
+				pfds[nfds].fd = ipc_fd;
+				pfds[nfds].events = POLLIN;
+				pfds[nfds].revents = 0;
+				nfds++;
+			}
+
+			int prc = poll(pfds, nfds, -1);
+			if (prc < 0) {
+				if (errno == EINTR)
 					continue;
-				if (rn <= 0)
+				break;
+			}
+			if ((pfds[0].revents & POLLIN) != 0) {
+				unsigned char drain[32];
+				while (read(chld_pipe[0], drain, sizeof(drain)) > 0)
+					;
+				int st = 0;
+				pid_t wp;
+				while ((wp = waitpid(-1, &st, WNOHANG)) > 0) {
+					if (wp == child) {
+						child_status = st;
+						child_exited = true;
+					}
+				}
+				if (child_exited)
 					break;
+			}
+			if (ipc_idx >= 0 && pfds[ipc_idx].revents != 0) {
+				unsigned char req = 0;
+				ssize_t rn = read(ipc_fd, &req, 1);
+				if (rn <= 0) {
+					if (rn < 0 && errno == EINTR)
+						continue;
+					/* IPC closed while child may still be alive; drop IPC only
+					 * and keep supervising child via SIGCHLD/waitpid. */
+					close(ipc_fd);
+					ipc_fd = -1;
+					continue;
+				}
 				unsigned char reply = 0;
 				if (req != 'F') {
 					reply = EINVAL;
-				} else if (shm_status_fd >= 0) {
+				} else if (shm_status_fd < 0) {
+					/* Fail closed when BAR0 status verification is unavailable. */
+					reply = EPERM;
+				} else {
 					uint32_t st = 0;
 					if (ioctl(shm_status_fd, RENKU_VENUS_IOC_GET_STATUS, &st) != 0
 					    || !venus_s3_status_requests_suspend(st)) {
@@ -420,38 +527,68 @@ main(int argc, char **argv)
 				}
 				ssize_t wn;
 				do {
-					wn = write(sv[0], &reply, 1);
+					wn = send(ipc_fd, &reply, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
 				} while (wn < 0 && errno == EINTR);
-				if (wn != 1)
-					break;
+				if (wn != 1) {
+					close(ipc_fd);
+					ipc_fd = -1;
+				}
 			}
-			close(sv[0]);
-			if (shm_status_fd >= 0)
-				close(shm_status_fd);
-			int status = 0;
-			(void)waitpid(child, &status, 0);
-			for (;;)
-				pause();
-		} else if (child == 0) {
-			close(sv[0]);
-			if (shm_status_fd >= 0) {
-				close(shm_status_fd);
-				shm_status_fd = -1;
-			}
-			int flags = fcntl(sv[1], F_GETFD);
-			if (flags >= 0)
-				(void)fcntl(sv[1], F_SETFD, flags & ~FD_CLOEXEC);
-			char fd_buf[16];
-			snprintf(fd_buf, sizeof(fd_buf), "%d", sv[1]);
-			(void)setenv("VENUS_POWER_FD", fd_buf, 1);
-		} else {
-			close(sv[0]);
-			close(sv[1]);
-			if (shm_status_fd >= 0)
-				close(shm_status_fd);
 		}
-	} else if (shm_status_fd >= 0) {
-		close(shm_status_fd);
+		if (ipc_fd >= 0)
+			close(ipc_fd);
+		g_sigchld_write_fd = -1;
+		close(chld_pipe[0]);
+		close(chld_pipe[1]);
+		if (shm_status_fd >= 0)
+			close(shm_status_fd);
+		if (!child_exited) {
+			pid_t wrc;
+			do {
+				wrc = waitpid(child, &child_status, 0);
+			} while (wrc < 0 && errno == EINTR);
+			child_exited = (wrc == child);
+		}
+		if (child_exited) {
+			char exit_msg[160];
+			venus_guest_init_format_child_exit(child, child_status,
+				exit_msg, sizeof(exit_msg));
+			fprintf(stderr, "%s; triggering VM restart\n", exit_msg);
+		} else {
+			fprintf(stderr,
+				"renku-venus-init: venus_guestd supervisor wait failed (errno=%d); triggering VM restart\n",
+				errno);
+		}
+		guest_init_trigger_reboot_if_pid1();
+		return venus_guest_init_child_exit_code(child_status);
+	} else if (child == 0) {
+		g_sigchld_write_fd = -1;
+		(void)signal(SIGCHLD, SIG_DFL);
+		(void)signal(SIGPIPE, SIG_DFL);
+		close(chld_pipe[0]);
+		close(chld_pipe[1]);
+		close(sv[0]);
+		if (shm_status_fd >= 0) {
+			close(shm_status_fd);
+			shm_status_fd = -1;
+		}
+		int flags = fcntl(sv[1], F_GETFD);
+		if (flags >= 0)
+			(void)fcntl(sv[1], F_SETFD, flags & ~FD_CLOEXEC);
+		char fd_buf[16];
+		snprintf(fd_buf, sizeof(fd_buf), "%d", sv[1]);
+		(void)setenv("VENUS_POWER_FD", fd_buf, 1);
+	} else {
+		g_sigchld_write_fd = -1;
+		close(chld_pipe[0]);
+		close(chld_pipe[1]);
+		close(sv[0]);
+		close(sv[1]);
+		if (shm_status_fd >= 0)
+			close(shm_status_fd);
+		fprintf(stderr, "renku-venus-init: fork() failed (errno=%d)\n", errno);
+		guest_init_trigger_reboot_if_pid1();
+		return 1;
 	}
 
 	/* Drop all root privileges and capabilities before execing venus_guestd */
@@ -490,7 +627,6 @@ main(int argc, char **argv)
 		execv("/bin/venus_guestd", default_args);
 	}
 	fprintf(stderr, "renku-venus-init: execv(/bin/venus_guestd) failed (errno=%d)\n", errno);
-	for (;;)
-		pause();
-	return 1;
+	fflush(stderr);
+	_exit(127);
 }

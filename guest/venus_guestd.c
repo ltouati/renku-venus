@@ -38,6 +38,7 @@
 #include <graphics/venus/venus_ring.h>
 #include <graphics/venus/venus_kms_wire.h>
 #include <graphics/venus/venus_hybrid_policy.h>
+#include "venus_crash_diag.h"
 
 /* -------------------------------------------------------------------------- */
 /* Minimal ABI-exact Vulkan 1.0/1.3 definitions for dlopen("libvulkan.so.1")  */
@@ -68,6 +69,7 @@ typedef uint64_t VkPipeline;
 typedef uint64_t VkPipelineCache;
 
 #define VK_SUCCESS				0
+#define VK_INCOMPLETE				5
 #define VK_WHOLE_SIZE				(~0ULL)
 #define VK_API_VERSION_1_0			((1U << 22) | (0U << 12) | 0U)
 #define VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU	1U
@@ -1638,6 +1640,7 @@ vk_find_host_staging_memory_type(
 static bool
 guestd_init_vulkan(struct guestd_state *g)
 {
+	venus_crash_set_stage("vk:dlopen");
 	g->vk_slot_sync_fd[0] = -1;
 	g->vk_slot_sync_fd[1] = -1;
 	struct vk_funcs *vk = &g->vk;
@@ -1755,9 +1758,15 @@ guestd_init_vulkan(struct guestd_state *g)
 	ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
 	ici.pApplicationInfo = &app;
 
-	if (vk->CreateInstance(&ici, NULL, &g->vk_instance) != VK_SUCCESS)
+	venus_crash_set_stage("vk:create_instance");
+	g->vk_instance = NULL;
+	if (vk->CreateInstance(&ici, NULL, &g->vk_instance) != VK_SUCCESS ||
+	    g->vk_instance == NULL) {
+		g->vk_instance = NULL;
 		goto fail;
+	}
 
+	venus_crash_set_stage("vk:enum_phys");
 	uint32_t dev_count = 0;
 	if (vk->EnumeratePhysicalDevices(g->vk_instance, &dev_count, NULL) != VK_SUCCESS ||
 	    dev_count == 0)
@@ -1766,7 +1775,9 @@ guestd_init_vulkan(struct guestd_state *g)
 	if (dev_count > 16)
 		dev_count = 16;
 	VkPhysicalDevice devs[16];
-	if (vk->EnumeratePhysicalDevices(g->vk_instance, &dev_count, devs) != VK_SUCCESS)
+	memset(devs, 0, sizeof(devs));
+	VkResult enum_rc = vk->EnumeratePhysicalDevices(g->vk_instance, &dev_count, devs);
+	if ((enum_rc != VK_SUCCESS && enum_rc != VK_INCOMPLETE) || dev_count == 0)
 		goto fail;
 
 	/* Select GPU according to --gpu (auto|discrete|integrated|cpu|<substr>). */
@@ -1844,6 +1855,8 @@ guestd_init_vulkan(struct guestd_state *g)
 	    && (g->gpu_selector == NULL || strcmp(g->gpu_selector, "auto") == 0)) {
 		g->vk_phys = g->vk_phys_igpu;
 	}
+	if (g->vk_phys == NULL)
+		goto fail;
 	memset(&g->vk_props, 0, sizeof(g->vk_props));
 	vk->GetPhysicalDeviceProperties(g->vk_phys, &g->vk_props);
 	vk->GetPhysicalDeviceMemoryProperties(g->vk_phys, &g->vk_mem_props);
@@ -1885,6 +1898,7 @@ guestd_init_vulkan(struct guestd_state *g)
 	bool has_maint1 = false;
 	bool has_ext_fence = false;
 	bool has_ext_fence_fd = false;
+	venus_crash_set_stage("vk:enum_dev_exts");
 	if (vk->EnumerateDeviceExtensionProperties != NULL) {
 		uint32_t ext_cnt = 0;
 		if (vk->EnumerateDeviceExtensionProperties(g->vk_phys, NULL, &ext_cnt, NULL) == VK_SUCCESS &&
@@ -1932,6 +1946,7 @@ guestd_init_vulkan(struct guestd_state *g)
 		&& vk->GetImageSubresourceLayout != NULL && vk->CmdBlitImage != NULL;
 	bool want_drm_modifier = want_dmabuf && has_drm_modifier;
 
+	venus_crash_set_stage("vk:queue_families");
 	uint32_t qcount = 0;
 	vk->GetPhysicalDeviceQueueFamilyProperties(g->vk_phys, &qcount, NULL);
 	if (qcount == 0)
@@ -1939,7 +1954,10 @@ guestd_init_vulkan(struct guestd_state *g)
 	if (qcount > 16)
 		qcount = 16;
 	struct VkQueueFamilyProperties qprops[16];
+	memset(qprops, 0, sizeof(qprops));
 	vk->GetPhysicalDeviceQueueFamilyProperties(g->vk_phys, &qcount, qprops);
+	if (qcount == 0)
+		goto fail;
 
 	g->vk_queue_family = UINT32_MAX;
 	g->vk_queue_flags = 0;
@@ -2002,6 +2020,7 @@ guestd_init_vulkan(struct guestd_state *g)
 	struct VkPhysicalDeviceFeatures_min enabled_feats;
 	memset(&avail_feats, 0, sizeof(avail_feats));
 	memset(&enabled_feats, 0, sizeof(enabled_feats));
+	venus_crash_set_stage("vk:phys_features");
 	void (*fn_get_phys_feats)(VkPhysicalDevice, struct VkPhysicalDeviceFeatures_min *) = NULL;
 	*(void **)(&fn_get_phys_feats) = dlsym(vk->lib, "vkGetPhysicalDeviceFeatures");
 	if (fn_get_phys_feats != NULL) {
@@ -2019,14 +2038,21 @@ guestd_init_vulkan(struct guestd_state *g)
 	dci.ppEnabledExtensionNames = dev_ext_count ? dev_exts : NULL;
 	dci.pEnabledFeatures = enabled_feats.robustBufferAccess ? &enabled_feats : NULL;
 
-	if (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) != VK_SUCCESS) {
+	venus_crash_set_stage("vk:create_device");
+	g->vk_device = NULL;
+	if (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) != VK_SUCCESS ||
+	    g->vk_device == NULL) {
 		bool created = false;
+		g->vk_device = NULL;
 		if (want_drm_modifier) {
 			/* Retry with base DMA-BUF extensions (without DRM format modifier) */
 			want_drm_modifier = false;
 			dci.enabledExtensionCount = base_dmabuf_ext_count;
 			dci.ppEnabledExtensionNames = base_dmabuf_ext_count ? dev_exts : NULL;
-			created = (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) == VK_SUCCESS);
+			created = (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) == VK_SUCCESS &&
+				g->vk_device != NULL);
+			if (!created)
+				g->vk_device = NULL;
 		}
 		if (!created && dev_ext_count > 0) {
 			/* Retry without optional external-memory/fence extensions */
@@ -2036,12 +2062,16 @@ guestd_init_vulkan(struct guestd_state *g)
 			want_sync_fd = false;
 			dci.enabledExtensionCount = 0;
 			dci.ppEnabledExtensionNames = NULL;
-			created = (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) == VK_SUCCESS);
+			created = (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) == VK_SUCCESS &&
+				g->vk_device != NULL);
+			if (!created)
+				g->vk_device = NULL;
 		}
 		if (!created)
 			goto fail;
 	}
 
+	venus_crash_set_stage("vk:dev_procs");
 	if (g->vk_has_ext_mem_host && vk->GetDeviceProcAddr != NULL) {
 		*(void **)(&vk->GetMemoryHostPointerPropertiesEXT) =
 			vk->GetDeviceProcAddr(g->vk_device,
@@ -2069,25 +2099,37 @@ guestd_init_vulkan(struct guestd_state *g)
 			g->vk_has_sync_fd_export = true;
 	}
 
+	venus_crash_set_stage("vk:get_queue");
+	g->vk_queue = NULL;
 	vk->GetDeviceQueue(g->vk_device, g->vk_queue_family, 0, &g->vk_queue);
+	if (g->vk_queue == NULL)
+		goto fail;
 
+	venus_crash_set_stage("vk:cmd_pool");
 	struct VkCommandPoolCreateInfo cpci;
 	memset(&cpci, 0, sizeof(cpci));
 	cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 	cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 	cpci.queueFamilyIndex = g->vk_queue_family;
-	if (vk->CreateCommandPool(g->vk_device, &cpci, NULL, &g->vk_cmd_pool) != VK_SUCCESS)
+	if (vk->CreateCommandPool(g->vk_device, &cpci, NULL, &g->vk_cmd_pool) != VK_SUCCESS ||
+	    g->vk_cmd_pool == NULL)
 		goto fail;
 
+	venus_crash_set_stage("vk:alloc_cmd");
 	struct VkCommandBufferAllocateInfo cbai;
 	memset(&cbai, 0, sizeof(cbai));
 	cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
 	cbai.commandPool = g->vk_cmd_pool;
 	cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 	cbai.commandBufferCount = 2;
-	if (vk->AllocateCommandBuffers(g->vk_device, &cbai, g->vk_reusable_cmd) != VK_SUCCESS)
+	if (vk->AllocateCommandBuffers(g->vk_device, &cbai, g->vk_reusable_cmd) != VK_SUCCESS ||
+	    g->vk_reusable_cmd[0] == NULL || g->vk_reusable_cmd[1] == NULL) {
+		g->vk_reusable_cmd[0] = NULL;
+		g->vk_reusable_cmd[1] = NULL;
 		goto fail;
+	}
 
+	venus_crash_set_stage("vk:create_fence");
 	struct VkExportFenceCreateInfo efci;
 	memset(&efci, 0, sizeof(efci));
 	efci.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO;
@@ -2100,13 +2142,19 @@ guestd_init_vulkan(struct guestd_state *g)
 		fci.pNext = &efci;
 	for (uint32_t i = 0; i < 2; i++) {
 		g->vk_slot_sync_fd[i] = -1;
-		if (vk->CreateFence(g->vk_device, &fci, NULL, &g->vk_reusable_fence[i]) != VK_SUCCESS) {
+		g->vk_reusable_fence[i] = NULL;
+		if (vk->CreateFence(g->vk_device, &fci, NULL, &g->vk_reusable_fence[i]) != VK_SUCCESS ||
+		    g->vk_reusable_fence[i] == NULL) {
+			g->vk_reusable_fence[i] = NULL;
 			if (g->vk_has_sync_fd_export) {
 				/* Driver rejected SYNC_FD exportable fence: disable and retry plain fence. */
 				g->vk_has_sync_fd_export = false;
 				fci.pNext = NULL;
-				if (vk->CreateFence(g->vk_device, &fci, NULL, &g->vk_reusable_fence[i]) != VK_SUCCESS)
+				if (vk->CreateFence(g->vk_device, &fci, NULL, &g->vk_reusable_fence[i]) != VK_SUCCESS ||
+				    g->vk_reusable_fence[i] == NULL) {
+					g->vk_reusable_fence[i] = NULL;
 					goto fail;
+				}
 			} else {
 				goto fail;
 			}
@@ -2127,6 +2175,8 @@ guestd_init_vulkan(struct guestd_state *g)
 	return true;
 
 fail:
+	fprintf(stderr, "venus_guestd: Vulkan init failed at stage '%s'\n",
+		venus_crash_get_stage());
 	for (uint32_t i = 0; i < 2; i++) {
 		if (g->vk_slot_sync_fd[i] >= 0) {
 			close(g->vk_slot_sync_fd[i]);
@@ -2142,12 +2192,22 @@ fail:
 		g->vk_reusable_cmd[0] = NULL;
 		g->vk_reusable_cmd[1] = NULL;
 	}
-	if (g->vk_cmd_pool != NULL)
+	if (g->vk_cmd_pool != NULL) {
 		vk->DestroyCommandPool(g->vk_device, g->vk_cmd_pool, NULL);
-	if (g->vk_device != NULL)
+		g->vk_cmd_pool = NULL;
+	}
+	if (g->vk_device != NULL) {
 		vk->DestroyDevice(g->vk_device, NULL);
-	if (g->vk_instance != NULL)
+		g->vk_device = NULL;
+	}
+	if (g->vk_instance != NULL) {
 		vk->DestroyInstance(g->vk_instance, NULL);
+		g->vk_instance = NULL;
+	}
+	g->vk_queue = NULL;
+	g->vk_phys = NULL;
+	g->vk_phys_igpu = NULL;
+	g->vk_phys_dgpu = NULL;
 	if (vk->lib != NULL)
 		dlclose(vk->lib);
 	memset(vk, 0, sizeof(*vk));
@@ -7310,23 +7370,32 @@ main(int argc, char **argv)
 		}
 	}
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+	venus_crash_install_handlers();
+#endif
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
 	/* Probe KMS before Vulkan so DRM is ready before GPU allocations */
+	venus_crash_set_stage("kms:init");
 	guestd_kms_init(&g);
 	(void)guestd_init_vulkan(&g);
+	venus_crash_set_stage("hybrid:init");
 	guestd_init_hybrid_state(&g);
 	/* SEC-59: Mark DRM/Mesa FDs CLOEXEC before forking the VA-API worker. */
 	guestd_harden_fds(false, -1);
+	venus_crash_set_stage("video:init");
 	(void)guestd_video_init(&g);
+	venus_crash_set_stage("audio:probe");
 	guestd_audio_probe(&g);
+	venus_crash_set_stage("virgl:init");
 	(void)guestd_init_virgl(&g);
 	/* SEC-59: Harden third-party driver/library FDs (Mesa, virglrenderer)
 	 * BEFORE open_pci_transport/open_loopback_transport publishes
 	 * VENUS_STATUS_GUEST_READY so no race window exposes non-CLOEXEC FDs. */
 	guestd_harden_fds(false, -1);
 
+	venus_crash_set_stage("transport:open");
 	int rc;
 	if (g.loopback)
 		rc = open_loopback_transport(&g, loopback_sock, shm_size);
@@ -7339,6 +7408,7 @@ main(int argc, char **argv)
 		return 1;
 	}
 
+	venus_crash_set_stage("kms:worker_start");
 	guestd_kms_worker_start(&g);
 	/* SEC-59: Ensure third-party driver/library FDs (Mesa, virglrenderer)
 	 * also carry FD_CLOEXEC before entering the steady-state event loop. */
@@ -7351,7 +7421,9 @@ main(int argc, char **argv)
 		if (!g.loopback)
 			return 1;
 	}
+	venus_crash_set_stage("event_loop");
 	run_event_loop(&g);
+	venus_crash_set_stage("shutdown");
 
 	guestd_stop_exact_sync_server(&g);
 	guestd_kms_worker_stop(&g);

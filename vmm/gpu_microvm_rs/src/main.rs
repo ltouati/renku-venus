@@ -37,6 +37,7 @@ use vmm::system::nvmm::system::NVMMSystem;
 static PAUSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static RESUME_REQUESTED: AtomicBool = AtomicBool::new(false);
 static POLICY_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
+static HOST_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SELF_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static SIG_WAKE_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
@@ -94,6 +95,19 @@ extern "C" fn handle_power_signal(
     } else if sig == libc::SIGHUP {
         POLICY_RELOAD_REQUESTED.store(true, Ordering::Release);
         wake_sig_thread();
+    } else if sig == libc::SIGTERM || sig == libc::SIGINT {
+        // Record host-initiated shutdown signals (chained underneath
+        // Linux64Guest::run's signal_hook handler). Ignore internal self-SIGTERM
+        // from BootWatchdog so watchdog exits never look like clean host shutdowns.
+        let my_pid = SELF_PID.load(Ordering::Relaxed);
+        let sender_pid = if !info.is_null() {
+            unsafe { (*info).si_pid() }
+        } else {
+            0
+        };
+        if sender_pid != my_pid {
+            HOST_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -110,6 +124,7 @@ fn install_power_sigusr1_handler() {
 }
 
 fn install_power_signal_handlers() {
+    HOST_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
     install_power_sigusr1_handler();
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -118,6 +133,11 @@ fn install_power_signal_handlers() {
         sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
         libc::sigaction(libc::SIGUSR2, &raw const sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGHUP, &raw const sa, std::ptr::null_mut());
+        // Chained underneath Linux64Guest::run()'s signal_hook handler so
+        // classify_vm_exit() can distinguish real host SIGTERM/SIGINT from
+        // unexpected guest exits (reset, triple fault, VmExit::Unknown, AP error).
+        libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
     }
 }
 
@@ -445,22 +465,48 @@ impl BootWatchdog {
     }
 }
 
-/// Returns `true` when `SIGTERM` has an active non-default handler installed
-/// (e.g. by `Linux64Guest::run`'s `signal_hook` thread), preventing self-`SIGTERM`
-/// from hard-killing `gpu_microvm` with `SIG_DFL` before teardown can run.
+/// Returns `true` when `Linux64Guest::run`'s `signal_hook` handler has taken
+/// over `SIGTERM`, preventing self-`SIGTERM` from firing before `vmm-signal-handler`
+/// is armed to wake the vCPU loop cleanly.
 fn sigterm_handler_installed() -> bool {
     let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
     if unsafe { libc::sigaction(libc::SIGTERM, std::ptr::null(), &raw mut cur) } != 0 {
         return false;
     }
-    cur.sa_sigaction != libc::SIG_DFL && cur.sa_sigaction != libc::SIG_IGN
+    cur.sa_sigaction != libc::SIG_DFL
+        && cur.sa_sigaction != libc::SIG_IGN
+        && cur.sa_sigaction != (handle_power_signal as *const () as usize)
 }
 
-/// Returns whether `run_vm()` teardown should unlink `VENUS_CTRL_BOOT_MARKER`.
-/// Preserves the marker across an immediate supervisor watchdog restart (unless
-/// DMA quarantine is active, which halts the supervisor).
-fn should_unlink_boot_marker(is_dma_uncertain: bool, is_watchdog_exit: bool) -> bool {
-    is_dma_uncertain || !is_watchdog_exit
+/// Classifies VM exit status fail-closed and decides whether `run_vm()` teardown
+/// should unlink `VENUS_CTRL_BOOT_MARKER`.
+///
+/// Returns `(exit_code, unlink_boot_marker)`:
+/// - `EXIT_DMA_UNCERTAIN` always takes highest priority and unlinks the marker.
+/// - `EXIT_WATCHDOG` preserves the marker for immediate supervisor restart.
+/// - `EXIT_OK` is returned **only** when `host_shutdown_requested && !run_failed`
+///   (clean host `SIGTERM`/`SIGINT`).
+/// - Every other exit (guest reset/reboot, kernel panic, triple fault
+///   `VmExit::Shutdown`, `VmExit::Unknown`, AP vCPU error, or `run_res` `Err`)
+///   fails closed to `EXIT_GUEST_CRASH` so the supervisor restarts cleanly,
+///   preserving the boot marker if the guest never reached `GUEST_READY`.
+fn classify_vm_exit(
+    is_dma_uncertain: bool,
+    is_watchdog_exit: bool,
+    run_failed: bool,
+    host_shutdown_requested: bool,
+    guest_was_ready: bool,
+) -> (i32, bool) {
+    if is_dma_uncertain {
+        return (EXIT_DMA_UNCERTAIN, true);
+    }
+    if is_watchdog_exit {
+        return (EXIT_WATCHDOG, false);
+    }
+    if !run_failed && host_shutdown_requested {
+        return (EXIT_OK, true);
+    }
+    (EXIT_GUEST_CRASH, guest_was_ready)
 }
 
 fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
@@ -504,6 +550,8 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
 
     let watchdog_tripped = Arc::new(AtomicBool::new(false));
     let dma_uncertain = Arc::new(AtomicBool::new(false));
+    let guest_reset_evt = Arc::new(AtomicBool::new(false));
+    let guest_was_ready = Arc::new(AtomicBool::new(false));
 
     // Share machine handle for Venus PCI + passthrough devices
     let mach_handle = machine.raw_handle();
@@ -525,6 +573,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     let mut guest = Linux64Guest::new(kernel_path, cmdline, ram_mib, None, cli.initrd_path.clone())
         .with_cpus(cli.num_vcpus)
         .with_pause_controller(pause_ctrl.clone())
+        .with_shutdown_flag(guest_reset_evt.clone())
         .with_extra_pci_device(ExtraPciDevice {
             slot: VENUS_PCI_SLOT,
             func: 0,
@@ -648,6 +697,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
     let stop_bg = Arc::new(AtomicBool::new(false));
     let stop_bg_clone = stop_bg.clone();
     let watchdog_tripped_bg = watchdog_tripped.clone();
+    let guest_was_ready_bg = guest_was_ready.clone();
     let watchdog_sec = cli.watchdog_sec;
     let venus_bg = venus.clone();
     let backend_bg = backend.clone();
@@ -760,6 +810,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                     let ready = guard.guest_is_ready();
                     drop(guard);
                     if ready {
+                        guest_was_ready_bg.store(true, Ordering::Release);
                         boot_watchdog.mark_ready();
                     }
                     maybe_clear_boot_marker(
@@ -779,6 +830,7 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
                         .map(|g| g.guest_is_ready())
                         .unwrap_or(false);
                     if ready_now {
+                        guest_was_ready_bg.store(true, Ordering::Release);
                         boot_watchdog.mark_ready();
                         maybe_clear_boot_marker(
                             Path::new(VENUS_CTRL_BOOT_MARKER),
@@ -888,7 +940,11 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
         })
         .context("failed to spawn signal/KDL relay thread")?;
 
-    let run_res = guest.run(&mut vcpus, &guest_mem, None, None, None, None, false);
+    let run_res = if HOST_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        Ok(())
+    } else {
+        guest.run(&mut vcpus, &guest_mem, None, None, None, None, false)
+    };
     drop(vcpus);
 
     stop_bg.store(true, Ordering::Release);
@@ -919,10 +975,11 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
             quarantined = true;
         }
     }
-    let (bridge_uncertain, wd_tripped) = {
+    let (bridge_uncertain, wd_tripped, ready_before_teardown) = {
         let mut guard = venus.lock().expect("venus lock");
+        let ready = guard.guest_is_ready();
         guard.teardown();
-        (guard.is_dma_uncertain(), guard.is_watchdog_tripped())
+        (guard.is_dma_uncertain(), guard.is_watchdog_tripped(), ready)
     };
     if bridge_uncertain {
         quarantined = true;
@@ -938,26 +995,38 @@ fn run_vm(cli: &mut MicrovmCli) -> Result<i32> {
 
     let is_dma_uncertain = quarantined || dma_uncertain.load(Ordering::Acquire);
     let is_watchdog_exit = wd_tripped || watchdog_tripped.load(Ordering::Acquire);
+    let is_guest_reset = guest_reset_evt.load(Ordering::Acquire);
+    let host_shutdown = HOST_SHUTDOWN_REQUESTED.load(Ordering::Acquire);
+    let was_ready = ready_before_teardown || guest_was_ready.load(Ordering::Acquire);
+    let run_failed = if let Err(ref err) = run_res {
+        log::error!("gpu_microvm: guest terminated with error: {err:#}");
+        true
+    } else {
+        false
+    };
+    if !is_dma_uncertain && !is_watchdog_exit && !run_failed && !host_shutdown {
+        eprintln!(
+            "gpu_microvm: guest exited unexpectedly (guest_reset={is_guest_reset}, guest_ready={was_ready}); stopping VM for supervisor restart"
+        );
+    }
+
+    let (exit_code, unlink_marker) = classify_vm_exit(
+        is_dma_uncertain,
+        is_watchdog_exit,
+        run_failed,
+        host_shutdown,
+        was_ready,
+    );
 
     drop(_pid_guard);
-    // Preserve the boot marker across an immediate supervisor watchdog restart
+    // Preserve the boot marker across an immediate pre-ready supervisor restart
     // so venus_display.accelerant keeps waiting cleanly; venus-microvm-launch
     // removes the marker on clean exit, DMA quarantine, or circuit-breaker halt.
-    if should_unlink_boot_marker(is_dma_uncertain, is_watchdog_exit) {
+    if unlink_marker {
         unlink_if_owned_regular(Path::new(VENUS_CTRL_BOOT_MARKER));
     }
 
-    if is_dma_uncertain {
-        return Ok(EXIT_DMA_UNCERTAIN);
-    }
-    if is_watchdog_exit {
-        return Ok(EXIT_WATCHDOG);
-    }
-    if let Err(err) = run_res {
-        log::error!("gpu_microvm: guest terminated with error: {err:#}");
-        return Ok(EXIT_GUEST_CRASH);
-    }
-    Ok(EXIT_OK)
+    Ok(exit_code)
 }
 
 fn main() -> ExitCode {
@@ -1175,10 +1244,52 @@ mod tests {
     }
 
     #[test]
-    fn test_should_unlink_boot_marker_policy() {
-        assert!(should_unlink_boot_marker(false, false));
-        assert!(!should_unlink_boot_marker(false, true));
-        assert!(should_unlink_boot_marker(true, false));
-        assert!(should_unlink_boot_marker(true, true));
+    fn test_classify_vm_exit_matrix() {
+        // 1. DMA uncertain always returns EXIT_DMA_UNCERTAIN and unlinks boot marker
+        assert_eq!(
+            classify_vm_exit(true, false, false, true, true),
+            (EXIT_DMA_UNCERTAIN, true)
+        );
+        assert_eq!(
+            classify_vm_exit(true, true, true, false, false),
+            (EXIT_DMA_UNCERTAIN, true)
+        );
+        // 2. Watchdog exit preserves boot marker for immediate supervisor restart
+        assert_eq!(
+            classify_vm_exit(false, true, false, false, false),
+            (EXIT_WATCHDOG, false)
+        );
+        assert_eq!(
+            classify_vm_exit(false, true, false, true, false),
+            (EXIT_WATCHDOG, false)
+        );
+        // 3. Clean host SIGTERM/SIGINT (no run error) returns EXIT_OK & unlinks marker
+        assert_eq!(
+            classify_vm_exit(false, false, false, true, true),
+            (EXIT_OK, true)
+        );
+        assert_eq!(
+            classify_vm_exit(false, false, false, true, false),
+            (EXIT_OK, true)
+        );
+        // 4. Guest exit without host shutdown (guest_init reboot, triple fault,
+        //    VmExit::Unknown, AP error) fails closed to EXIT_GUEST_CRASH
+        assert_eq!(
+            classify_vm_exit(false, false, false, false, false),
+            (EXIT_GUEST_CRASH, false)
+        );
+        assert_eq!(
+            classify_vm_exit(false, false, false, false, true),
+            (EXIT_GUEST_CRASH, true)
+        );
+        // 5. VMM run error returns EXIT_GUEST_CRASH even if host_shutdown also raced
+        assert_eq!(
+            classify_vm_exit(false, false, true, false, false),
+            (EXIT_GUEST_CRASH, false)
+        );
+        assert_eq!(
+            classify_vm_exit(false, false, true, true, true),
+            (EXIT_GUEST_CRASH, true)
+        );
     }
 }

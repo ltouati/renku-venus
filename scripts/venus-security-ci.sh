@@ -321,6 +321,11 @@ run_mode_c() {
 		gcc $san -std=c11 -D_GNU_SOURCE $warn -I"$REPO_ROOT/guest" \
 		"$REPO_ROOT/tests/venus_exact_sync_test.c" \
 		-o "$out/venus_exact_sync_test"
+	build_c venus_guest_crash_recovery_test \
+		gcc -O1 -g -fsanitize=undefined -fno-omit-frame-pointer -std=c11 -D_GNU_SOURCE \
+		-Wall -Wextra -Werror -I"$REPO_ROOT/include" \
+		"$REPO_ROOT/tests/venus_guest_crash_recovery_test.c" \
+		-o "$out/venus_guest_crash_recovery_test" -lpthread
 	build_c libvenus_sync_hook_ci \
 		gcc -O2 -Wall -Wextra -Werror -std=c11 -shared -fPIC -fvisibility=hidden \
 		"$REPO_ROOT/guest/venus_sync_hook.c" \
@@ -426,6 +431,9 @@ run_mode_c() {
 	run_c_step venus_exact_sync_test 0 \
 		env ASAN_OPTIONS="$asan_strict" UBSAN_OPTIONS="$ubsan_opts" \
 		"$out/venus_exact_sync_test"
+	run_c_step venus_guest_crash_recovery_test 0 \
+		env UBSAN_OPTIONS="$ubsan_opts" \
+		"$out/venus_guest_crash_recovery_test"
 	if command -v cargo >/dev/null 2>&1; then
 		run_c_step gpu_microvm_rs_test 0 \
 			cargo test --manifest-path "$REPO_ROOT/vmm/gpu_microvm_rs/Cargo.toml"
