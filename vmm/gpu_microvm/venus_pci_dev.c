@@ -939,6 +939,7 @@ venus_disconnect_client_idx(struct venus_pci_dev *dev, int idx)
 	bool was_attached = c->attached;
 	bool was_capture = was_attached &&
 		((c->granted_flags & VENUS_CHAN_FLAG_CAPTURE) != 0);
+	uint64_t privacy_sid = c->privacy_session_id;
 	uint32_t ch = c->channel_id;
 	uint32_t gen = c->generation;
 	c->attached = false;
@@ -947,6 +948,7 @@ venus_disconnect_client_idx(struct venus_pci_dev *dev, int idx)
 	c->granted_flags = 0;
 	c->connect_ms = 0;
 	c->capture_since_sec = 0;
+	c->privacy_session_id = 0;
 	c->peer_image_path[0] = '\0';
 	c->rx_len = 0;
 
@@ -982,6 +984,8 @@ venus_disconnect_client_idx(struct venus_pci_dev *dev, int idx)
 	}
 	if (was_capture)
 		venus_publish_capture_state(dev);
+	if (privacy_sid != 0)
+		venus_privacy_session_end(privacy_sid);
 }
 
 
@@ -1064,6 +1068,7 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 	uint32_t my_uid = (uint32_t)geteuid();
 	char capture_peer_path[VENUS_CAPTURE_MAX_PATH_LEN];
 	capture_peer_path[0] = '\0';
+	bool capture_used_privacy_server = false;
 
 	if (req->channel_class == VENUS_CHAN_CLASS_KMS_REALTIME) {
 		if (peer_uid != 0U && peer_uid != my_uid) {
@@ -1162,6 +1167,10 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 #endif
 		bool require_root = (geteuid() == 0);
 		bool is_capture_auth = false;
+		bool use_privacy_server = (!allow_test_capture && test_peer[0] == '\0' &&
+			dev->capture_policy_path[0] == '\0' &&
+			venus_privacy_server_available());
+		capture_used_privacy_server = use_privacy_server;
 		if (allow_test_capture) {
 			is_capture_auth = true;
 		} else if (test_peer[0] != '\0' && peer_pid == my_pid) {
@@ -1169,6 +1178,8 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 				capture_peer_path, require_root);
 		} else if (peer_uid == 0U && haiku_team_uid_ok && peer_pid == my_pid) {
 			is_capture_auth = true;
+		} else if (use_privacy_server && peer_uid == 0U && haiku_team_uid_ok) {
+			is_capture_auth = venus_privacy_check_screen_recording(peer_pid, true);
 		} else if (peer_uid == 0U && haiku_team_uid_ok && has_path) {
 			is_capture_auth = venus_capture_policy_check_file(policy_path,
 				capture_peer_path, require_root);
@@ -1463,8 +1474,25 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 	rsp.channel_class = granted_flags;
 	pthread_mutex_unlock(&dev->lock);
 
-	if ((granted_flags & VENUS_CHAN_FLAG_CAPTURE) != 0)
+	if ((granted_flags & VENUS_CHAN_FLAG_CAPTURE) != 0) {
 		venus_publish_capture_state(dev);
+		if (capture_used_privacy_server) {
+			uint64_t sid = 0;
+			if (venus_privacy_session_begin(peer_pid, &sid) && sid != 0) {
+				bool keep = false;
+				pthread_mutex_lock(&dev->lock);
+				if (dev->ctrl_running && dev->clients[idx].fd == cfd &&
+				    dev->clients[idx].attached &&
+				    dev->clients[idx].generation == gen) {
+					dev->clients[idx].privacy_session_id = sid;
+					keep = true;
+				}
+				pthread_mutex_unlock(&dev->lock);
+				if (!keep)
+					venus_privacy_session_end(sid);
+			}
+		}
+	}
 
 	venus_pci_dev_kick_guest(dev);
 	if (venus_send_attach_rsp(cfd, &rsp, slot_fd) != VENUS_OK)
@@ -1479,6 +1507,7 @@ venus_apply_capture_policy_reload(struct venus_pci_dev *dev)
 		int idx;
 		int fd;
 		uint32_t gen;
+		uint32_t peer_pid;
 		char path[VENUS_CAPTURE_MAX_PATH_LEN];
 	};
 	struct capture_check_item active_items[VENUS_MAX_BROKER_CONNS];
@@ -1514,6 +1543,7 @@ venus_apply_capture_policy_reload(struct venus_pci_dev *dev)
 		active_items[active_count].idx = (int)i;
 		active_items[active_count].fd = c->fd;
 		active_items[active_count].gen = c->generation;
+		active_items[active_count].peer_pid = c->peer_pid;
 		snprintf(active_items[active_count].path,
 			sizeof(active_items[active_count].path), "%s",
 			c->peer_image_path);
@@ -1529,13 +1559,19 @@ venus_apply_capture_policy_reload(struct venus_pci_dev *dev)
 	pthread_mutex_unlock(&dev->lock);
 
 	bool require_root = (geteuid() == 0);
+	bool use_privacy_server = (!allow_test_capture && !has_test_peer &&
+		dev->capture_policy_path[0] == '\0' &&
+		venus_privacy_server_available());
 
 	if (!allow_test_capture) {
 		for (size_t i = 0; i < active_count; i++) {
-			if (venus_capture_policy_check_file(policy_path,
-				active_items[i].path, require_root)) {
+			bool still_allowed = use_privacy_server
+				? venus_privacy_check_screen_recording(
+					active_items[i].peer_pid, false)
+				: venus_capture_policy_check_file(policy_path,
+					active_items[i].path, require_root);
+			if (still_allowed)
 				continue;
-			}
 			bool should_disconnect = false;
 			pthread_mutex_lock(&dev->lock);
 			const struct venus_broker_client *c =
@@ -1552,12 +1588,14 @@ venus_apply_capture_policy_reload(struct venus_pci_dev *dev)
 	}
 
 	/* Remove apps from recent_denied once the user has allowed them. */
-	for (size_t i = 0; i < denied_count; i++) {
-		if (venus_capture_policy_check_file(policy_path, denied_paths[i],
-			require_root)) {
-			pthread_mutex_lock(&dev->lock);
-			venus_remove_denied_capture_locked(dev, denied_paths[i]);
-			pthread_mutex_unlock(&dev->lock);
+	if (!use_privacy_server) {
+		for (size_t i = 0; i < denied_count; i++) {
+			if (venus_capture_policy_check_file(policy_path, denied_paths[i],
+				require_root)) {
+				pthread_mutex_lock(&dev->lock);
+				venus_remove_denied_capture_locked(dev, denied_paths[i]);
+				pthread_mutex_unlock(&dev->lock);
+			}
 		}
 	}
 
@@ -1886,6 +1924,65 @@ venus_ctrl_server_thread(void *arg)
 }
 
 
+#ifdef __HAIKU__
+struct venus_privacy_revoked_event_wire {
+	uint32_t magic;
+	uint32_t version;
+	int32_t capability;
+	uint32_t team_count;
+	int32_t teams[32];
+	char path[512];
+};
+
+static void *
+venus_privacy_revoke_thread(void *arg)
+{
+	struct venus_pci_dev *dev = (struct venus_pci_dev *)arg;
+	int32_t port = dev->privacy_notify_port;
+	if (venus_privacy_subscribe_revoked(port) == VENUS_PRIVACY_B_UNSUPPORTED)
+		return NULL;
+
+	for (;;) {
+		port_message_info msg_info;
+		status_t info_rc = get_port_message_info_etc(port, &msg_info,
+			B_RELATIVE_TIMEOUT, 30000000LL);
+		if (info_rc == B_INTERRUPTED)
+			continue;
+		if (info_rc == B_TIMED_OUT) {
+			if (venus_privacy_subscribe_revoked(port) == VENUS_PRIVACY_B_UNSUPPORTED)
+				break;
+			continue;
+		}
+		if (info_rc != B_OK)
+			break;
+
+		int32_t code = 0;
+		struct venus_privacy_revoked_event_wire ev;
+		memset(&ev, 0, sizeof(ev));
+		ssize_t n = read_port_etc(port, &code, &ev, sizeof(ev),
+			B_RELATIVE_TIMEOUT, 0);
+		if (n == B_INTERRUPTED || n == B_TIMED_OUT)
+			continue;
+		if (n < 0)
+			break;
+		if (!venus_privacy_is_verified_server_team(msg_info.sender_team))
+			continue;
+		/* PRIVACY_EVENT_REVOKED = 'PRrv' (0x50527276), magic = 'RPV1' (0x52505631) */
+		if ((uint32_t)code != 0x50527276U ||
+		    (size_t)n < sizeof(ev) ||
+		    ev.magic != 0x52505631U ||
+		    ev.version != 1U ||
+		    ev.capability != 0) {
+			continue;
+		}
+		venus_pci_dev_request_reload_capture_policy(dev);
+	}
+	venus_privacy_unsubscribe(port);
+	return NULL;
+}
+#endif
+
+
 int
 venus_pci_dev_start_ctrl_server(struct venus_pci_dev *dev,
 	const char *socket_path)
@@ -2009,6 +2106,22 @@ venus_pci_dev_start_ctrl_server(struct venus_pci_dev *dev,
 		return VENUS_ERR_AGAIN;
 	}
 	dev->ctrl_started = true;
+#ifdef __HAIKU__
+	dev->privacy_notify_port = -1;
+	dev->privacy_thread_started = false;
+	if (venus_privacy_server_available()) {
+		dev->privacy_notify_port = create_port(16, "gpu_microvm privacy revoke");
+		if (dev->privacy_notify_port >= 0) {
+			if (pthread_create(&dev->privacy_thread, NULL,
+				venus_privacy_revoke_thread, dev) == 0) {
+				dev->privacy_thread_started = true;
+			} else {
+				delete_port(dev->privacy_notify_port);
+				dev->privacy_notify_port = -1;
+			}
+		}
+	}
+#endif
 	return VENUS_OK;
 }
 
@@ -2018,6 +2131,18 @@ venus_pci_dev_stop_ctrl_server(struct venus_pci_dev *dev)
 {
 	if (dev == NULL)
 		return;
+#ifdef __HAIKU__
+	if (dev->privacy_notify_port >= 0)
+		close_port(dev->privacy_notify_port);
+	if (dev->privacy_thread_started) {
+		pthread_join(dev->privacy_thread, NULL);
+		dev->privacy_thread_started = false;
+	}
+	if (dev->privacy_notify_port >= 0) {
+		delete_port(dev->privacy_notify_port);
+		dev->privacy_notify_port = -1;
+	}
+#endif
 	if (dev->ctrl_started) {
 		pthread_mutex_lock(&dev->lock);
 		dev->ctrl_running = false;

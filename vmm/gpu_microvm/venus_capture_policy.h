@@ -76,6 +76,31 @@ int venus_capture_state_write_atomic(const char *state_path,
 	const struct venus_capture_active_entry *active, size_t active_count,
 	const struct venus_capture_denied_entry *denied, size_t denied_count);
 
+#define VENUS_PRIVACY_B_UNSUPPORTED	(-2147459058) /* Haiku B_UNSUPPORTED */
+
+/*
+ * Pure decision helper: determines whether gpu_microvm should enforce screen
+ * capture via libprivacy.so (true) or fall back to legacy file-based policy
+ * (false). Fails closed when renku_privacy is installed on RenkuOS even if
+ * privacy_server was killed, while falling back cleanly when renku_privacy is
+ * absent or running on stock Haiku without RenkuOS enforcer hooks.
+ */
+bool venus_privacy_should_enforce_probe(bool installed, int32_t ping_status);
+
+/*
+ * Dynamic runtime bridge to RenkuOS libprivacy.so (privacy_server).
+ * Returns false / no-op on non-Haiku hosts or images without libprivacy.so so
+ * gpu_microvm builds cleanly without a hard link dependency and falls back to
+ * file-based policy where needed.
+ */
+bool venus_privacy_server_available(void);
+bool venus_privacy_check_screen_recording(uint32_t peer_pid, bool trigger_prompt);
+bool venus_privacy_session_begin(uint32_t peer_pid, uint64_t *out_session_id);
+void venus_privacy_session_end(uint64_t session_id);
+int32_t venus_privacy_subscribe_revoked(int32_t notify_port);
+void venus_privacy_unsubscribe(int32_t notify_port);
+bool venus_privacy_is_verified_server_team(int32_t team);
+
 #ifdef __cplusplus
 }
 #endif

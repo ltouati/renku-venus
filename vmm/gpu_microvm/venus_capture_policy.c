@@ -20,6 +20,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __HAIKU__
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/statvfs.h>
+#endif
 
 static _Atomic uint64_t g_state_tmp_seq = 0;
 
@@ -748,3 +753,222 @@ venus_capture_state_write_atomic(const char *state_path,
 	close(dir_fd);
 	return 0;
 }
+
+bool
+venus_privacy_should_enforce_probe(bool installed, int32_t ping_status)
+{
+	if (!installed)
+		return false;
+	if (ping_status == VENUS_PRIVACY_B_UNSUPPORTED)
+		return false;
+	return true;
+}
+
+#ifdef __HAIKU__
+/* ABI constants matching RenkuPrivacy include/PrivacyProtocol.h */
+#define VENUS_PRIVACY_CAP_SCREEN_RECORDING 0
+#define VENUS_PRIVACY_EVENT_MASK_REVOKED   (1U << 0)
+#define VENUS_PRIVACY_LIB_PATH             "/boot/system/lib/libprivacy.so"
+
+typedef bool (*venus_fn_privacy_is_installed_t)(void);
+typedef int32_t (*venus_fn_privacy_ping_t)(int64_t timeout);
+typedef int32_t (*venus_fn_privacy_check_t)(int32_t team, int32_t cap, bool trigger_prompt);
+typedef int32_t (*venus_fn_privacy_session_begin_t)(int32_t team, int32_t cap, uint64_t *out_sid);
+typedef int32_t (*venus_fn_privacy_session_end_t)(uint64_t sid);
+typedef int32_t (*venus_fn_privacy_subscribe_t)(int32_t port, uint32_t mask);
+typedef int32_t (*venus_fn_privacy_unsubscribe_t)(int32_t port);
+typedef bool (*venus_fn_privacy_is_verified_server_team_t)(int32_t team);
+
+struct venus_privacy_lib {
+	void *handle;
+	venus_fn_privacy_is_installed_t is_installed;
+	venus_fn_privacy_ping_t ping;
+	venus_fn_privacy_check_t check_access;
+	venus_fn_privacy_session_begin_t session_begin;
+	venus_fn_privacy_session_end_t session_end;
+	venus_fn_privacy_subscribe_t subscribe;
+	venus_fn_privacy_unsubscribe_t unsubscribe;
+	venus_fn_privacy_is_verified_server_team_t is_verified_server_team;
+};
+
+static pthread_mutex_t g_privacy_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct venus_privacy_lib g_privacy_lib;
+
+static bool
+venus_is_readonly_package_file(const char *path)
+{
+	struct stat st;
+	if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+		return false;
+	if (st.st_uid != 0U || (st.st_mode & 0022U) != 0U)
+		return false;
+	struct stat sys_st;
+	if (stat("/boot/system", &sys_st) != 0 || st.st_dev != sys_st.st_dev)
+		return false;
+	struct statvfs sv;
+	if (statvfs(path, &sv) != 0)
+		return false;
+	return (sv.f_flag & ST_RDONLY) != 0;
+}
+
+static bool
+venus_privacy_ensure_loaded(void)
+{
+	pthread_mutex_lock(&g_privacy_lock);
+	if (g_privacy_lib.handle != NULL) {
+		pthread_mutex_unlock(&g_privacy_lock);
+		return true;
+	}
+	if (!venus_is_readonly_package_file(VENUS_PRIVACY_LIB_PATH)) {
+		pthread_mutex_unlock(&g_privacy_lock);
+		return false;
+	}
+	void *h = dlopen(VENUS_PRIVACY_LIB_PATH, RTLD_LAZY | RTLD_LOCAL);
+	if (h == NULL) {
+		pthread_mutex_unlock(&g_privacy_lock);
+		return false;
+	}
+	g_privacy_lib.is_installed =
+		(venus_fn_privacy_is_installed_t)dlsym(h, "privacy_is_installed");
+	g_privacy_lib.ping = (venus_fn_privacy_ping_t)dlsym(h, "privacy_ping");
+	g_privacy_lib.check_access =
+		(venus_fn_privacy_check_t)dlsym(h, "privacy_check_access");
+	g_privacy_lib.session_begin =
+		(venus_fn_privacy_session_begin_t)dlsym(h, "privacy_session_begin");
+	g_privacy_lib.session_end =
+		(venus_fn_privacy_session_end_t)dlsym(h, "privacy_session_end");
+	g_privacy_lib.subscribe =
+		(venus_fn_privacy_subscribe_t)dlsym(h, "privacy_subscribe");
+	g_privacy_lib.unsubscribe =
+		(venus_fn_privacy_unsubscribe_t)dlsym(h, "privacy_unsubscribe");
+	g_privacy_lib.is_verified_server_team =
+		(venus_fn_privacy_is_verified_server_team_t)dlsym(
+			h, "privacy_is_verified_server_team");
+	if (g_privacy_lib.ping == NULL || g_privacy_lib.check_access == NULL ||
+	    g_privacy_lib.session_begin == NULL || g_privacy_lib.session_end == NULL ||
+	    g_privacy_lib.subscribe == NULL || g_privacy_lib.unsubscribe == NULL) {
+		dlclose(h);
+		memset(&g_privacy_lib, 0, sizeof(g_privacy_lib));
+		pthread_mutex_unlock(&g_privacy_lock);
+		return false;
+	}
+	g_privacy_lib.handle = h;
+	pthread_mutex_unlock(&g_privacy_lock);
+	return true;
+}
+
+bool
+venus_privacy_server_available(void)
+{
+	if (!venus_privacy_ensure_loaded())
+		return false;
+	bool installed = (g_privacy_lib.is_installed != NULL)
+		? g_privacy_lib.is_installed()
+		: true;
+	int32_t ping_rc = g_privacy_lib.ping(300000);
+	return venus_privacy_should_enforce_probe(installed, ping_rc);
+}
+
+bool
+venus_privacy_check_screen_recording(uint32_t peer_pid, bool trigger_prompt)
+{
+	if (!venus_privacy_ensure_loaded() || peer_pid == 0U)
+		return false;
+	return g_privacy_lib.check_access((int32_t)peer_pid,
+		VENUS_PRIVACY_CAP_SCREEN_RECORDING, trigger_prompt) == 0;
+}
+
+bool
+venus_privacy_session_begin(uint32_t peer_pid, uint64_t *out_session_id)
+{
+	if (out_session_id != NULL)
+		*out_session_id = 0;
+	if (!venus_privacy_ensure_loaded() || peer_pid == 0U || out_session_id == NULL)
+		return false;
+	return g_privacy_lib.session_begin((int32_t)peer_pid,
+		VENUS_PRIVACY_CAP_SCREEN_RECORDING, out_session_id) == 0;
+}
+
+void
+venus_privacy_session_end(uint64_t session_id)
+{
+	if (session_id == 0)
+		return;
+	if (venus_privacy_ensure_loaded())
+		(void)g_privacy_lib.session_end(session_id);
+}
+
+int32_t
+venus_privacy_subscribe_revoked(int32_t notify_port)
+{
+	if (!venus_privacy_ensure_loaded() || notify_port < 0)
+		return -1;
+	return g_privacy_lib.subscribe(notify_port, VENUS_PRIVACY_EVENT_MASK_REVOKED);
+}
+
+void
+venus_privacy_unsubscribe(int32_t notify_port)
+{
+	if (venus_privacy_ensure_loaded() && notify_port >= 0)
+		(void)g_privacy_lib.unsubscribe(notify_port);
+}
+
+bool
+venus_privacy_is_verified_server_team(int32_t team)
+{
+	if (!venus_privacy_ensure_loaded() || team <= 0)
+		return false;
+	if (g_privacy_lib.is_verified_server_team == NULL)
+		return true;
+	return g_privacy_lib.is_verified_server_team(team);
+}
+#else
+bool
+venus_privacy_server_available(void)
+{
+	return false;
+}
+
+bool
+venus_privacy_check_screen_recording(uint32_t peer_pid, bool trigger_prompt)
+{
+	(void)peer_pid;
+	(void)trigger_prompt;
+	return false;
+}
+
+bool
+venus_privacy_session_begin(uint32_t peer_pid, uint64_t *out_session_id)
+{
+	(void)peer_pid;
+	if (out_session_id != NULL)
+		*out_session_id = 0;
+	return false;
+}
+
+void
+venus_privacy_session_end(uint64_t session_id)
+{
+	(void)session_id;
+}
+
+int32_t
+venus_privacy_subscribe_revoked(int32_t notify_port)
+{
+	(void)notify_port;
+	return -1;
+}
+
+void
+venus_privacy_unsubscribe(int32_t notify_port)
+{
+	(void)notify_port;
+}
+
+bool
+venus_privacy_is_verified_server_team(int32_t team)
+{
+	(void)team;
+	return false;
+}
+#endif

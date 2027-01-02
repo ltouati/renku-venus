@@ -155,6 +155,17 @@ main(void)
 	(void)unlink(policy);
 	(void)unlink(statepath);
 	(void)rmdir(tmpdir);
-	printf("[OK] venus_capture_policy_test passed (9/9 groups)\n");
+
+	/* 10. Privacy server availability state matrix (installed vs stock Haiku vs tamper kill) */
+	CHECK(!venus_privacy_should_enforce_probe(false, 0),
+		"not installed -> legacy mode");
+	CHECK(!venus_privacy_should_enforce_probe(true, VENUS_PRIVACY_B_UNSUPPORTED),
+		"installed on stock Haiku (B_UNSUPPORTED) -> graceful fallback to legacy mode");
+	CHECK(venus_privacy_should_enforce_probe(true, 0),
+		"installed on RenkuOS (B_OK) -> enforce via privacy_server");
+	CHECK(venus_privacy_should_enforce_probe(true, -2147483639 /* B_TIMED_OUT */),
+		"installed on RenkuOS but killed -> stay in privacy_server mode (fail closed)");
+
+	printf("[OK] venus_capture_policy_test passed (10/10 groups)\n");
 	return 0;
 }

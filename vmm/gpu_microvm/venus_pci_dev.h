@@ -69,6 +69,7 @@ struct venus_broker_client {
 	uint32_t granted_flags;
 	uint64_t connect_ms;
 	uint64_t capture_since_sec;
+	uint64_t privacy_session_id;
 	char peer_image_path[VENUS_CAPTURE_MAX_PATH_LEN];
 	uint8_t rx_buf[sizeof(struct venus_ctrl_msg)];
 	size_t rx_len;
@@ -147,6 +148,9 @@ struct venus_pci_dev {
 	pthread_t ctrl_thread;
 	bool ctrl_started;
 	bool ctrl_running;
+	int32_t privacy_notify_port;
+	pthread_t privacy_thread;
+	bool privacy_thread_started;
 	pthread_mutex_t lock;
 	pthread_mutex_t state_write_lock;
 };
